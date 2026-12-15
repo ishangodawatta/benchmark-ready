@@ -6,7 +6,8 @@ import pytest
 from benchhost import workloads
 
 MODEL = "/models/m-Q4.gguf"
-GOOD = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "8192", "-fa", "on"]
+GOOD = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "8192", "-np", "1",
+        "-fa", "on"]
 
 
 def cfg(**params):
@@ -43,13 +44,16 @@ def make(machine, prof, c, tmp_path):
 
 # prepare: the split must be frozen ---------------------------------------------------------
 @pytest.mark.parametrize("flags,msg", [
-    (["-ngl", "99", "-c", "8192"], "--fit off"),
-    (["--fit", "on", "-ngl", "99", "-c", "8192"], "--fit off"),
-    (["--fit", "off", "-c", "8192"], "-ngl"),
-    (["--fit", "off", "-ngl", "99"], "-c"),
-    (["--fit", "off", "-ngl", "99", "-c", "8192", "--n-cpu-moe"], "--n-cpu-moe"),
-    (["--fit", "off", "-ngl", "99", "-c", "8192", "-ot", "-fa"], "-ot"),
-    (["--fit", "off", "-fitt", "512", "-ngl", "99", "-c", "8192"], "-fitt"),
+    (["-ngl", "99", "-c", "8192", "-np", "1"], "--fit off"),
+    (["--fit", "on", "-ngl", "99", "-c", "8192", "-np", "1"], "--fit off"),
+    (["--fit=on", "-ngl", "99", "-c", "8192", "-np", "1"], "--fit off"),
+    (["--fit", "off", "-c", "8192", "-np", "1"], "-ngl"),
+    (["--fit", "off", "-ngl", "99", "-np", "1"], "-c"),
+    (["--fit", "off", "-ngl", "99", "-c", "8192"], "-np 1"),
+    (["--fit", "off", "-ngl", "99", "-c", "8192", "-np", "4"], "-np 1"),
+    (["--fit", "off", "-ngl", "99", "-c", "8192", "-np", "1", "--n-cpu-moe"], "--n-cpu-moe"),
+    (["--fit", "off", "-ngl", "99", "-c", "8192", "-np", "1", "-ot", "-fa"], "-ot"),
+    (["--fit", "off", "-fitt", "512", "-ngl", "99", "-c", "8192", "-np", "1"], "-fitt"),
 ])
 def test_prepare_rejects_unfrozen_flags(machine, prof, flags, msg):
     w = workloads.make(machine, prof, cfg(flags=flags), {})
@@ -184,3 +188,25 @@ def test_example_plan_flags_are_accepted(machine, prof):
     for c in pl["config"]:
         fr = workloads.make(machine, prof, c, {}).prepare()
         assert fr["flags"][:2] == ["--fit", "off"] and fr["n_ctx"] > 0
+
+
+def test_prepare_accepts_equals_forms(machine, prof):
+    flags = ["--fit=off", "--n-gpu-layers=99", "--ctx-size=4096", "--parallel=1",
+             "--n-cpu-moe=12"]
+    fr = workloads.make(machine, prof, cfg(flags=flags), {}).prepare()
+    assert fr["n_ctx"] == 4096 and fr["n_parallel"] == 1
+
+
+def test_prepare_rejects_empty_equals_value(machine, prof):
+    flags = ["--fit=off", "-ngl", "99", "-c", "4096", "-np", "1", "--override-tensor="]
+    with pytest.raises(workloads.WorkloadError, match="-ot"):
+        workloads.make(machine, prof, cfg(flags=flags), {}).prepare()
+
+
+def test_refuses_server_with_more_than_one_slot(machine, prof, tmp_path):
+    fake_server(machine)
+    props = machine.http["/props"]
+    machine.http["/props"] = lambda b: dict(props(b), total_slots=4)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    with pytest.raises(workloads.WorkloadError, match="slots"):
+        w.start(d)

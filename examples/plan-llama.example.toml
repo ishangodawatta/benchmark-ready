@@ -19,7 +19,8 @@ workload = "llama-server"
 [config.params]
 binary = "/opt/llama.cpp/bin/llama-server"
 model = "/home/USER/.cache/huggingface/hub/models--org--Model-A-GGUF/snapshots/COMMIT/model-a-Q4_K_M.gguf"
-flags = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "24", "-c", "12288", "-fa", "on", "-t", "6"]
+flags = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "24", "-c", "12288", "-np", "1", "-fa", "on",
+         "-t", "6"]
 n_predict = 128
 reps = 3
 
@@ -30,6 +31,7 @@ toggles = { gpu_clock_lock = [1500, 1500] }   # needs the root helper
 [config.params]
 binary = "/opt/llama.cpp/bin/llama-server"
 model = "/home/USER/.cache/huggingface/hub/models--org--Model-A-GGUF/snapshots/COMMIT/model-a-Q4_K_M.gguf"
-flags = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "24", "-c", "12288", "-fa", "on", "-t", "6"]
+flags = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "24", "-c", "12288", "-np", "1", "-fa", "on",
+         "-t", "6"]
 n_predict = 128
 reps = 3

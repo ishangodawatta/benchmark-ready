@@ -121,10 +121,14 @@ INVENTED = ("The Hollins family keeps a shared list of chores, school pick-ups a
 
 
 def _flag_value(flags: list[str], names: tuple[str, ...]) -> str | None:
-    """The value after the last of `names` in an argv list, '' if it has none."""
+    """The value of the last of `names` in an argv list (`-x V` or `--x=V`); '' if it has
+    none; None if absent."""
     val = None
     for i, x in enumerate(flags):
-        if x in names:
+        head, eq, tail = x.partition("=")
+        if eq and head in names:
+            val = tail
+        elif x in names:
             nxt = flags[i + 1] if i + 1 < len(flags) else ""
             val = "" if nxt.startswith("-") and not nxt.lstrip("-").isdigit() else nxt
     return val
@@ -136,8 +140,8 @@ class LlamaServer(Workload):
     request, with page-cache residency measured before the launch) and warm fixed-token
     prompt and generation rates after W uncounted warm-up requests.
 
-    params: binary, model, flags (list; must contain `--fit off`, -ngl and -c, and any MoE
-    override in full), port, n_predict, prompt_repeats, prompt_n (expected prompt tokens;
+    params: binary, model, flags (list; must contain `--fit off`, -ngl, -c and -np 1, and
+    any MoE override in full; `--flag=value` forms are accepted), port, n_predict, prompt_repeats, prompt_n (expected prompt tokens;
     else the first request fixes it), reps, cache ("warm" or "cold"), max_runtime_s,
     fit_output (optional file holding the llama-fit-params output the flags came from)."""
     kind = "llama-server"
@@ -155,19 +159,23 @@ class LlamaServer(Workload):
         if fit != "off":
             raise WorkloadError("flags must contain `--fit off`: with fitting on, free VRAM "
                                 "would decide the GPU/CPU split per launch")
-        for i, x in enumerate(flags):
-            if x.startswith(("-fit", "--fit")) and x not in ("--fit", "-fit"):
+        for x in flags:
+            head = x.partition("=")[0]
+            if head.startswith(("-fit", "--fit")) and head not in ("--fit", "-fit"):
                 raise WorkloadError(f"{x} is a fitting option; freeze the split instead")
         if not _flag_value(flags, ("-ngl", "--n-gpu-layers", "--gpu-layers")):
             raise WorkloadError("flags must set -ngl explicitly")
         ctx = _flag_value(flags, ("-c", "--ctx-size"))
         if not ctx or not ctx.isdigit() or int(ctx) == 0:
             raise WorkloadError("flags must set -c to a fixed context size")
+        # One slot: /props then reports the planned context, and no request shares it.
+        if _flag_value(flags, ("-np", "--parallel")) != "1":
+            raise WorkloadError("flags must set -np 1 (one slot holding the planned context)")
         for names in (("--n-cpu-moe", "-ncmoe"), ("-ot", "--override-tensor")):
             v = _flag_value(flags, names)
             if v == "":
                 raise WorkloadError(f"{names[0]} needs its value")
-        out = {"flags": flags, "n_ctx": int(ctx)}
+        out = {"flags": flags, "n_ctx": int(ctx), "n_parallel": 1}
         if self.p.get("fit_output"):
             with open(self.p["fit_output"], "rb") as f:
                 raw = f.read()
@@ -296,6 +304,10 @@ class LlamaServer(Workload):
         if n_ctx != frozen["n_ctx"]:
             raise WorkloadError(f"server reports n_ctx {n_ctx}, plan has {frozen['n_ctx']}")
         out["n_ctx"] = n_ctx
+        slots = props.get("total_slots")
+        if slots not in (None, 1):
+            raise WorkloadError(f"server reports {slots} slots, plan has 1")
+        out["total_slots"] = slots
         out["server_build"] = props.get("build_info")
         out["first_request"] = self._req(1)
         out["reload_first_token_s"] = self.host.monotonic() - t0

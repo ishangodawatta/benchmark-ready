@@ -517,10 +517,11 @@ def test_llama_flags_must_be_frozen(machine, prof):
            "params": {"model": "/x.gguf", "binary": "/b", "flags": ["--fit", "on"]}}
     with pytest.raises(workloads.WorkloadError, match="--fit off"):
         workloads.make(machine, prof, cfg, {}).prepare()
-    cfg["params"]["flags"] = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "4096"]
+    cfg["params"]["flags"] = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "4096",
+                              "-np", "1"]
     assert workloads.make(machine, prof, cfg, {}).prepare() == {
-        "flags": ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "4096"],
-        "n_ctx": 4096}
+        "flags": ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "4096", "-np", "1"],
+        "n_ctx": 4096, "n_parallel": 1}
 
 
 def test_launch_refused_whilst_held_leaves_nothing(machine, prof, tmp_path):
