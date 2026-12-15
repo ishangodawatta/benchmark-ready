@@ -3,6 +3,7 @@
 name = "dry"
 purpose = "test"          # "measure": 3 to 5 rounds; "one-off" (cold start): 1
 rounds = 2
+# thermal = false        # test sessions only: skip the baseline and cool-down
 # seed = 1234             # recorded in the journal; drawn at random when absent
 warmup = 1
 gate_duration_s = 120     # the gate refuses when a timer is due within this

@@ -53,6 +53,7 @@ require_ac = true
 power_profile = "performance"
 forbidden_comm = ["apt", "apt-get", "dpkg", "unattended-upgr", "gnome-software"]
 timer_margin_s = 60
+max_swap_pages = 0                           # swap pages in+out allowed per gate sample
 wait_max_s = 1800
 poll_s = 30
 

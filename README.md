@@ -29,6 +29,9 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   runners only when idle (re-checked immediately before each stop), and restores per item,
   best effort, in dependency order, waiting for each container's recorded health. The state
   is cleared only when every item is back or waived (`off --waive NAME`).
+  A runtime mask has no effect on a unit whose file is in the user's config directory
+  (that directory outranks `/run`); such a unit is stopped instead, recorded as
+  `stopped_only`, and kept stopped by reconcile and the gate.
 - **lease** (`benchhost/lease.py`): an owner record (session token plus the driver's unit or
   a pid with its start time) in the state file. `off` needs the token, a provably dead owner
   (including a different boot) or `--force`. A flock serialises every state change, and the
@@ -68,6 +71,12 @@ then judge contamination: live-service CPU above the limit, any Ollama activity 
 model, drift of the quiet state, a timer that fired, a foreign GPU process. A contaminated or
 failed iteration is kept on disk, excluded from figures and re-queued at the end of its round,
 up to the retry cap.
+
+Session purposes: `measure` (3 to 5 rounds; mean and spread), `one-off` (exactly one round,
+for example a cold start after evicting the model from the page cache) and `test` (not
+publishable; may set `thermal = false` to exercise the loop on a busy machine). The gate
+ignores the session's own dead-man timer; interactive tools, builds and other
+sessions' containers are not exempt, so a shared machine will often make the gate wait.
 
 Results go to `<results_dir>/<session>/`: `plan.toml`, `journal.jsonl` (append-only, fsync per
 record; resume replays it), `iterations/slotNNN-NNNN/` (never reused; `result.json`,
