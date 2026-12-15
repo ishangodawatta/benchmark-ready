@@ -586,7 +586,10 @@ class Quiet:
                 if c["health"] is None or cur["health"] == c["health"]:
                     break
                 if self.host.monotonic() >= deadline:
-                    results[key] += f" (health {cur['health']}, was {c['health']})"
+                    # Not restored until it is as healthy as it was: the state stays
+                    # pending and a later `quiet off` checks again.
+                    results[key] = f"health {cur['health']}, was {c['health']}" + \
+                        results[key][2:]
                     break
                 self.host.sleep(3)
         return results

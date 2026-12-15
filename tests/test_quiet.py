@@ -352,3 +352,24 @@ def test_failed_toggle_reset_failure_keeps_state(machine, tmp_path):
         if argv[0] == "sudo" else real_run(argv, timeout, stdin))
     assert q.off(token="tok1") is False
     assert q.state()["restore_results"]["toggle:cpu_turbo"] == "failed"
+
+
+def test_health_regression_keeps_state_pending(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.containers[D]["health"] = "unhealthy"  # comes back unhealthy after start
+    assert q.off(token="tok1") is False
+    st = q.state()
+    assert st["phase"] == "restore-incomplete"
+    assert "health unhealthy, was healthy" in st["restore_results"]["container:photos_db"]
+    assert not st["restore_results"]["container:photos_db"].startswith("ok")
+    # Once it recovers, a later off completes the restore.
+    machine.containers[D]["health"] = "healthy"
+    assert q.off(token="tok1") is True and q.state() is None
+
+
+def test_health_regression_can_be_waived(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.containers[D]["health"] = "unhealthy"
+    assert q.off(token="tok1", waive=["photos_db"], reason="owner waived") is True
