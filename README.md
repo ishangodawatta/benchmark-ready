@@ -13,7 +13,7 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
 | Command | What it does |
 |---|---|
 | `probe`, `identity` | Read-only snapshot of sensors, GPU, memory, containers; software and platform identity |
-| `quiet on --max 2h`, `quiet off/status/check/reconcile` | Bench mode by hand. `on` needs `--max` and prints the lease token that `off` needs; a dead-man timer restores after `--max` or once the owning shell has gone |
+| `quiet on --max 2h [--owner-pid PID]`, `quiet off/status/check/reconcile` | Bench mode by hand. `on` needs `--max` and prints the lease token that `off` needs; a dead-man timer restores after `--max` or once the owner has gone. The owner is the calling shell unless `--owner-pid` names a longer-lived process (for example a terminal's shell when `on` runs from a script) |
 | `baseline [--seconds N]` | Idle baseline, at least 600 s, accepted only when the last third is flat |
 | `cooldown` | Wait until cool against the baseline; fails closed on missing sensors |
 | `gate [--duration S] [--wait S]` | Quiet-state check: exit 0 pass, 75 wait, 2 abort |
@@ -27,12 +27,13 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   before changing it (containers by id with compose project, service, dependencies and
   health; runtime-masked user units; panel brightness and volume; root toggles), stops CI
   runners only when idle (re-checked immediately before each stop), and restores per item,
-  best effort, in dependency order, waiting for each container's recorded health. The state
-  is cleared only when every item is back or waived (`off --waive NAME`); a container that
-  returns with worse health than it had counts as not back. Brightness and volume that
-  cannot be set (no graphical session, for example after a reboot before login) stay
-  pending in `display-pending.json` and are applied by boot recovery once someone logs in,
-  or by the next `quiet off` or `quiet on`. Other benchmark processes are never killed:
+  best effort, in dependency order, waiting for each container to be at least as healthy
+  as recorded (healthy > starting > unhealthy; one not healthy when stopped passes). The
+  state is cleared only when every item is back or waived (`off --waive NAME`). Brightness
+  and volume that cannot be set (no graphical session, for example after a reboot before
+  login) stay pending in `display-pending.json` and are applied by boot recovery once
+  someone logs in, or by the next `quiet off` or `quiet on`; after 24 h they are dropped
+  and kept as a note in the history. Other benchmark processes are never killed:
   bench mode is refused whilst one runs and the driver waits. Root toggles are recorded as
   pending before the helper runs, and restore resets every recorded toggle.
   A runtime mask has no effect on a unit whose file is in the user's config directory
@@ -53,13 +54,15 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   CPU package, GPU within margin and not still falling fast, fans within margin, K
   consecutive passes and a minimum gap. A missing value is never cool; a timeout re-baselines
   and re-queues the iteration. A baseline that passes its maximum age is replaced before the
-  next slot; `thermal.rebaseline_each_round` starts every round with a fresh one.
+  next slot; `thermal.rebaseline_each_round` starts every round with a fresh one. A
+  mid-session re-baseline first cools down against the old baseline (with the minimum gap),
+  and a new baseline warmer than the old by more than the margin ends the session.
 - **sampler** (`benchhost/sampler.py`): 1 Hz series per iteration, including throttle reasons,
   system CPU idle and the CPU seconds of every live-service cgroup. Fans are read through
   the SMM interface, which stalls the CPU, so only every `sensors.fan_sample_s`.
 - **workloads** (`benchhost/workloads.py`): `dry-sleep`, `dry-cpu`, `command` (any external
-  measurement printing JSON) and `llama-server` (flags must contain `--fit off`, `-ngl`, `-c`
-  and any MoE override in full; transient unit bound to the driver; refuses a port already in
+  measurement printing JSON) and `llama-server` (flags must contain `--fit off`, `-ngl`, `-c`,
+  `-np 1` and any MoE override in full, as `-x V` or `--x=V`; transient unit bound to the driver; refuses a port already in
   use and checks `/props` reports the planned model and context; uncounted warm-up; every
   request's `prompt_n` and `predicted_n` must match the plan; reload figure with page-cache
   residency, optional cold start; full argv, build options and the llama-fit-params output
@@ -84,10 +87,14 @@ toggles, cool down, gate, launch, warm up (uncounted), snapshot, sample, measure
 then judge contamination: live-service CPU above the limit, any Ollama activity or loaded
 model, drift of the quiet state, a timer that fired, a foreign GPU process, and over the
 measured window a foreign process above the gate's busy limit (including one started during
-the window), foreign CPU-s in total, any swap page, disk traffic above the limit, or GPU
-thermal or hardware throttling (the software power cap, normal at full load on a laptop, is
-recorded but not judged). Kernel threads are recorded but not judged, as the workload drives
-them. The session's own processes are recognised by exact unit name. A contaminated or
+the window, and counting reaped children through their parent), foreign CPU-s per second of
+window, busy CPU time per second that no running process accounts for (processes that came
+and went), any swap page, physical-disk traffic beyond the session's own processes' I/O
+(`/proc/PID/io`; user units have no io controller), or GPU HW slowdown, SW or HW thermal
+slowdown or HW power brake (NVML 0x8, 0x20, 0x40, 0x80). The SW power cap (0x4), normal at
+full load on a laptop, is recorded and its share of samples published, not judged; the
+session's own page-in is published as `own_read_mib`. Kernel threads are recorded but not
+judged, as the workload drives them. The session's own processes are recognised by exact unit name. A contaminated or
 failed iteration is kept on disk, excluded from figures and re-queued at the end of its round,
 up to the retry cap.
 
