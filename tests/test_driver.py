@@ -214,3 +214,28 @@ def test_llama_flags_must_be_frozen(machine, prof):
     cfg["params"]["flags"] = ["-ngl", "99", "--n-cpu-moe", "20"]
     assert workloads.make(machine, prof, cfg, {}).prepare() == {
         "flags": ["-ngl", "99", "--n-cpu-moe", "20"]}
+
+
+def test_launch_refused_whilst_held_leaves_nothing(machine, prof, tmp_path):
+    q = Quiet(machine, prof)
+    machine.unit("bench-s.service", active=True)
+    q.on(lease.owner_for_unit("bench-s.service", "tokl", "s"))
+    plan = tmp_path / "p.toml"
+    plan.write_text(PLAN)
+    with pytest.raises(SystemExit, match="already on"):
+        driver.launch(machine, prof, None, str(plan))
+    assert not os.path.exists(prof["paths"]["results_dir"]) or \
+        os.listdir(prof["paths"]["results_dir"]) == []
+    assert not any(c[0] == "systemd-run" for c in machine.calls)
+
+
+def test_launch_builds_unit_with_stop_post_restore(machine, prof, tmp_path):
+    plan = tmp_path / "p.toml"
+    plan.write_text(PLAN)
+    info = driver.launch(machine, prof, None, str(plan))
+    run = next(c for c in machine.calls if c[0] == "systemd-run")
+    assert f"--unit={info['unit']}" in run and "--collect" in run
+    post = next(run[i + 1] for i, x in enumerate(run) if x == "-p"
+                and run[i + 1].startswith("ExecStopPost="))
+    assert "quiet off --token" in post and "stop-post" in post
+    assert os.stat(info["dir"]).st_mode & 0o777 == 0o700

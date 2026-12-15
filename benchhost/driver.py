@@ -58,6 +58,10 @@ def unit_names(prof: dict, session: str) -> dict:
 # Launch ---------------------------------------------------------------------------------------
 def launch(host: Host, prof: dict, profile_path: str | None, plan_path: str,
            resume: str | None = None, log=print) -> dict:
+    st = Quiet(host, prof).state()
+    if st is not None:
+        ok, why = lease.authorise(host, st, None, False)
+        raise SystemExit(f"bench mode is already on ({why if not ok else 'stale: run quiet off'})")
     if resume:
         sdir = os.path.join(prof["paths"]["results_dir"], resume)
         if not os.path.isdir(sdir):
@@ -72,11 +76,6 @@ def launch(host: Host, prof: dict, profile_path: str | None, plan_path: str,
         os.mkdir(sdir, 0o700)
         shutil.copyfile(plan_path, os.path.join(sdir, "plan.toml"))
         os.chmod(os.path.join(sdir, "plan.toml"), 0o600)
-    q = Quiet(host, prof)
-    st = q.state()
-    if st is not None:
-        ok, why = lease.authorise(host, st, None, False)
-        raise SystemExit(f"bench mode is already on ({why if not ok else 'stale: run quiet off'})")
     token = lease.new_token()
     names = unit_names(prof, session)
     py = _py(profile_path)
