@@ -426,6 +426,7 @@ class Driver:
                       "units": [u["unit"] for u in st.get("units", [])],
 },
             "live_services": sorted(gate.live_cgroups(self.host, self.prof)),
+            "live_identity": probe.live_identity(self.host, self.prof),
             "memory": probe.meminfo(self.host),
         }
         # A resumed session appends a new manifest record rather than replacing one.

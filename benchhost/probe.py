@@ -421,6 +421,39 @@ def software(host: Host, prof: dict, repo_dir: str | None = None) -> dict:
     return out
 
 
+def live_identity(host: Host, prof: dict) -> dict:
+    """What code each live service ran: unit file, executable path (not its arguments or
+    environment, which may hold secrets), git revision of its working directory and when
+    it started; live containers by image id."""
+    out: dict = {}
+    for units, user in ((prof["live"]["user_units"], True),
+                        (prof["live"]["system_units"], False)):
+        for u in units:
+            argv = ["systemctl"] + (["--user"] if user else []) + [
+                "show", "-p", "FragmentPath", "-p", "ExecStart", "-p", "WorkingDirectory",
+                "-p", "ActiveEnterTimestamp", u]
+            r = host.run(argv, timeout=10)
+            v = {}
+            for line in r.out.splitlines() if r.ok else []:
+                k, _, val = line.partition("=")
+                v[k] = val
+            m = re.search(r"path=([^ ;]+)", v.get("ExecStart", ""))
+            wd = v.get("WorkingDirectory") or None
+            out[u] = {"fragment": v.get("FragmentPath") or None,
+                      "exec": m.group(1) if m else None,
+                      "workdir": wd,
+                      "git": git_revision(host, wd) if wd and wd.startswith("/") else None,
+                      "active_since": v.get("ActiveEnterTimestamp") or None}
+    for c in containers(host) or []:
+        if c["project"] in prof["live"]["projects"]:
+            r = host.run(["docker", "inspect", "-f", "{{.Image}} {{.Config.Image}}", c["id"]],
+                         timeout=20)
+            img = r.out.split() if r.ok else []
+            out[f"container:{c['name']}"] = {"image_id": img[0] if img else None,
+                                             "image": img[1] if len(img) > 1 else None}
+    return out
+
+
 def git_revision(host: Host, d: str) -> dict | None:
     r = host.run(["git", "-C", d, "rev-parse", "HEAD"], timeout=10)
     if not r.ok:

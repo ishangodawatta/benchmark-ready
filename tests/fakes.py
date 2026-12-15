@@ -212,7 +212,12 @@ class FakeMachine(Host):
             vals = {"ActiveState": "active" if u["active"] else "inactive",
                     "LoadState": "masked" if u["runtime_mask"] else u["load"],
                     "UnitFileState": "masked-runtime" if u["runtime_mask"] else "static",
-                    "ControlGroup": u.get("cgroup") or "", "MainPID": str(u.get("pid", 0))}
+                    "ControlGroup": u.get("cgroup") or "", "MainPID": str(u.get("pid", 0)),
+                    "FragmentPath": u.get("fragment", ""),
+                    "ExecStart": u.get("exec", ""),
+                    "WorkingDirectory": u.get("workdir", ""),
+                    "ActiveEnterTimestamp": "Mon 2026-12-14 09:00:00 UTC"
+                    if u["active"] else ""}
             if "--value" in a:
                 return Result(0, "\n".join(vals[p] for p in props) + "\n")
             return Result(0, "".join(f"{p}={vals[p]}\n" for p in props))

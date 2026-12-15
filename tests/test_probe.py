@@ -76,3 +76,18 @@ def test_container_records(machine):
     cs = {c["name"]: c for c in probe.containers(machine)}
     assert cs["photos_server"]["depends_on"] == ["database"]
     assert cs["photos_db"]["health"] == "healthy"
+
+
+def test_live_identity_records_code_not_environment(machine, prof):
+    u = machine.units["assistant.service"]
+    u["fragment"] = "/home/u/.config/systemd/user/assistant.service"
+    u["exec"] = ("{ path=/opt/assistant/bin/serve ; argv[]=/opt/assistant/bin/serve --port 9 "
+                 "--token s3cret ; ignore_errors=no ; start_time=[n/a] }")
+    u["workdir"] = "/opt/assistant"
+    ids = probe.live_identity(machine, prof)
+    a = ids["assistant.service"]
+    assert a["exec"] == "/opt/assistant/bin/serve"
+    assert a["fragment"].endswith("assistant.service") and a["active_since"]
+    assert "s3cret" not in repr(ids), "arguments and environment are never recorded"
+    assert "ollama.service" in ids
+    assert any(k.startswith("container:") for k in ids)
