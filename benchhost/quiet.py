@@ -551,7 +551,7 @@ class Quiet:
             write_json_atomic(self.pending_path,
                               {"brightness": d.get("brightness"), "volume": d.get("volume"),
                                "muted": d.get("muted"), "session": st["owner"].get("session"),
-                               "since": utcnow()})
+                               "since": utcnow(), "since_epoch": self.host.now()})
             self.log("display left pending until a graphical session exists")
         ensure_private_dir(self.history)
         st["phase"] = "restored"
@@ -590,8 +590,25 @@ class Quiet:
             results["display"] = f"error: {e!r}"
         return results
 
+    PENDING_DISPLAY_MAX_S = 24 * 3600
+
     def display_pending(self) -> dict | None:
-        return read_json(self.pending_path, None)
+        """Brightness and volume still to put back. After a day they are dropped (kept as a
+        note in the history): by then the owner has set the panel and sound themselves."""
+        d = read_json(self.pending_path, None)
+        if d is None:
+            return None
+        if self.host.now() - float(d.get("since_epoch") or 0) > self.PENDING_DISPLAY_MAX_S:
+            ensure_private_dir(self.history)
+            stamp = utcnow().replace(":", "").replace("+0000", "Z")
+            note = os.path.join(self.history, f"{stamp}-display-expired.json")
+            if not os.path.exists(note):
+                write_json_new(note, {**d, "dropped_at": utcnow(),
+                                      "note": "pending display older than 24 h; not applied"})
+            os.unlink(self.pending_path)
+            self.log("pending display older than 24 h dropped; see the history")
+            return None
+        return d
 
     def apply_pending_display(self) -> bool:
         """True when nothing is pending (any more)."""

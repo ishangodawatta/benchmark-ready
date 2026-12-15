@@ -449,3 +449,19 @@ def test_recorded_healthy_waits_through_starting(machine, prof):
             machine.containers[D]["health"] = "healthy"
     machine.on_sleep = settle
     assert q.off(token="tok1") is True
+
+
+def test_pending_display_expires_after_a_day(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    _reboot_without_login(machine)
+    q.off(reason="boot recovery")
+    assert q.display_pending() is not None
+    machine.t += 24 * 3600 + 1
+    machine.session = "9"
+    machine.volume = {"volume": 0.7, "muted": False}  # the owner has set it since
+    assert q.display_pending() is None
+    assert q.apply_pending_display() is True
+    assert machine.volume == {"volume": 0.7, "muted": False}, "stale values never applied"
+    notes = [f for f in os.listdir(q.history) if "display-expired" in f]
+    assert notes, "the dropped values are kept as a note in the history"
