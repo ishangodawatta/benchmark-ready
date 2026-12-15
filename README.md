@@ -54,9 +54,12 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   CPU package, GPU within margin and not still falling fast, fans within margin, K
   consecutive passes and a minimum gap. A missing value is never cool; a timeout re-baselines
   and re-queues the iteration. A baseline that passes its maximum age is replaced before the
-  next slot; `thermal.rebaseline_each_round` starts every round with a fresh one. A
-  mid-session re-baseline first cools down against the old baseline (with the minimum gap),
-  and a new baseline warmer than the old by more than the margin ends the session.
+  next slot; `thermal.rebaseline_each_round` starts every round with a fresh one. Every
+  baseline (start, resume, age, per round, cool-down timeout) takes one path: a re-baseline
+  first cools down against the current baseline (with the minimum gap), and a baseline
+  warmer than the session's first (from the journal) by more than the margin is not
+  adopted. It is measured again every `thermal.warmer_retry_s` (default 1 h) for up to
+  `thermal.warmer_max_s` (4 h); then the session ends with the reason.
 - **sampler** (`benchhost/sampler.py`): 1 Hz series per iteration, including throttle reasons,
   system CPU idle and the CPU seconds of every live-service cgroup. Fans are read through
   the SMM interface, which stalls the CPU, so only every `sensors.fan_sample_s`.
@@ -86,16 +89,17 @@ two-arm infrastructure toggles): reconcile the quiet state, apply the configurat
 toggles, cool down, gate, launch, warm up (uncounted), snapshot, sample, measure, snapshot,
 then judge contamination: live-service CPU above the limit, any Ollama activity or loaded
 model, drift of the quiet state, a timer that fired, a foreign GPU process, and over the
-measured window a foreign process above the gate's busy limit (including one started during
-the window, and counting reaped children through their parent), foreign CPU-s per second of
-window, busy CPU time per second that no running process accounts for (processes that came
-and went), any swap page, physical-disk traffic beyond the session's own processes' I/O
+measured window foreign CPU-s per second of window from cgroup v2 usage (system, user and
+init cgroups minus the session's own unit cgroups and the live services, so processes that
+exited within the window count and kernel threads do not; per-process ticks and `/proc/stat`
+disagree on NO_HZ_FULL kernels and are not used for totals), any one foreign process above
+the per-process limit (named, including one started during the window), any swap page, physical-disk traffic beyond the session's own processes' I/O
 (`/proc/PID/io`; user units have no io controller), or GPU HW slowdown, SW or HW thermal
 slowdown or HW power brake (NVML 0x8, 0x20, 0x40, 0x80). The SW power cap (0x4), normal at
 full load on a laptop, is recorded and its share of samples published, not judged; the
 session's own page-in is published as `own_read_mib`. Kernel threads are recorded but not
-judged, as the workload drives them. The session's own processes are recognised by exact unit name. A contaminated or
-failed iteration is kept on disk, excluded from figures and re-queued at the end of its round,
+judged, as the workload drives them. The session's own processes are recognised by exact
+unit name. A contaminated or failed iteration is kept on disk, excluded from figures and re-queued at the end of its round,
 up to the retry cap.
 
 Session purposes: `measure` (3 to 5 rounds; mean and spread), `one-off` (exactly one round,
@@ -112,8 +116,13 @@ identity from the Hugging Face cache layout) and checked for the home directory.
 publishable only for a complete `measure` or `one-off` session whose every planned repeat is
 clean, run from a committed harness; otherwise it lists why not.
 
-### Before a sweep: clear swap
+### Before a published sweep (owner steps)
 
+Pause other agent sessions and interactive work on the machine. Their CPU counts as foreign
+(limit `foreign_cpu_rate_max`, 0.05 CPU-s per second of window), so a busy session next door
+makes iterations re-queue or the gate wait.
+
+Clear swap.
 The gate and the contamination rule allow no swap traffic (`max_swap_pages = 0`). Pages
 swapped out earlier are swapped back in on touch, so clear swap before a long sweep, with
 enough free memory to take it back: `sudo swapoff -a && sudo swapon -a` (owner step; it can
