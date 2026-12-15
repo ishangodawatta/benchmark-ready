@@ -248,29 +248,22 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
     reasons = []
     w = window if window is not None else {}
     secs = max(float(w.get("seconds") or 0), 1.0)
-    act = w.get("activity")
-    if act is None:
+    act = w.get("activity") or {"foreign": []}
+    for x in act["foreign"]:
+        if x["pct"] > c["foreign_proc_cpu_pct_max"]:
+            reasons.append(f"foreign process {x['comm']}({x['pid']}) used {x['cpu_s']} "
+                           f"CPU-s ({x['pct']}% of a core)")
+    fc = w.get("foreign_cpu_s")
+    if fc is None:
         reasons.append("foreign CPU unreadable")
     else:
-        for x in act["foreign"]:
-            if x["pct"] > c["foreign_proc_cpu_pct_max"]:
-                reasons.append(f"foreign process {x['comm']}({x['pid']}) used {x['cpu_s']} "
-                               f"CPU-s ({x['pct']}% of a core)")
-        rate = round(act["foreign_cpu_s"] / secs, 3)
+        rate = round(fc / secs, 3)
         if rate > c["foreign_cpu_rate_max"]:
             top = ", ".join(f"{x['comm']}({x['pid']})" for x in act["foreign"][:5])
-            reasons.append(f"foreign processes used {act['foreign_cpu_s']} CPU-s in "
-                           f"{secs:.0f} s ({rate} CPU-s/s, limit "
-                           f"{c['foreign_cpu_rate_max']}): {top}")
-    un = w.get("unattributed_cpu_s")
-    if un is None:
-        reasons.append("unattributed CPU unreadable")
-    else:
-        rate = round(un / secs, 3)
-        if rate > c["unattributed_cpu_rate_max"]:
-            reasons.append(f"unattributed CPU {un} CPU-s in {secs:.0f} s ({rate} CPU-s/s, "
-                           f"limit {c['unattributed_cpu_rate_max']}): processes that started "
-                           "and exited during the run")
+            reasons.append(f"foreign CPU {fc} CPU-s in {secs:.0f} s ({rate} CPU-s/s, limit "
+                           f"{c['foreign_cpu_rate_max']})"
+                           + (f"; busiest processes: {top}" if top else
+                              "; no running process to name (it exited)"))
     sw = w.get("swap_pages")
     if sw is None:
         reasons.append("swap activity unreadable")
@@ -627,8 +620,16 @@ class Driver:
             tb, lb = probe.timers(self.host), gate.cgroup_cpu(self.host, live)
             p0, sw0, d0 = (probe.proc_table(self.host), probe.swap_pages(self.host),
                            probe.disk_bytes(self.host))
-            b0 = probe.cpu_busy_ticks(self.host)
             own = gate.own_marker(self.prof, self.session)
+            # Totals from cgroup usage: per-process ticks and /proc/stat disagree on
+            # NO_HZ_FULL kernels, and exited processes are only in their cgroup.
+            own_cg0 = gate.own_cgroups(own, p0)
+            dcg = probe.unit_cgroup(self.host, self.unit, user=True)
+            if dcg:
+                own_cg0.add(dcg)
+            tot0 = probe.cgroup_total_s(self.host)
+            own0 = {cg: probe.cgroup_usage_s(self.host, cg) for cg in own_cg0}
+            live0 = gate.cgroup_cpu(self.host, live)
             io0 = {pid: probe.proc_io(self.host, pid) for pid, p in p0.items()
                    if gate.is_own_cgroup(own, p["cgroup"])}
             sampler = Sampler(self.host, self.prof, os.path.join(idir, "samples.jsonl"),
@@ -638,7 +639,15 @@ class Driver:
             result["measure_s"] = self.host.monotonic() - t0
             p1, sw1, d1 = (probe.proc_table(self.host), probe.swap_pages(self.host),
                            probe.disk_bytes(self.host))
-            b1 = probe.cpu_busy_ticks(self.host)
+            tot1 = probe.cgroup_total_s(self.host)
+            live1 = gate.cgroup_cpu(self.host, live)
+            own_cg = own_cg0 | gate.own_cgroups(own, p1)
+            own_d = sum(max(0.0, (probe.cgroup_usage_s(self.host, cg) or 0.0)
+                            - (own0.get(cg) or 0.0)) for cg in own_cg)
+            live_d = sum(max(0.0, live1[k] - live0[k]) for k in live
+                         if live0.get(k) is not None and live1.get(k) is not None)
+            foreign_cpu = None if tot0 is None or tot1 is None else \
+                round(max(0.0, (tot1 - tot0) - own_d - live_d), 3)
             # Own I/O per process (/proc/PID/io): the io controller is not delegated to user
             # units, so the units' io.stat does not exist. Own processes that exit within
             # the window are missed, which errs towards contamination.
@@ -658,11 +667,8 @@ class Driver:
             hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
             act = gate.cpu_activity(p0, p1, hz, max(result["measure_s"], 1e-3), own,
                                     live_paths, count_new=True)
-            accounted = act["own_ticks"] + act["live_ticks"] + act["kernel_ticks"] + \
-                act["foreign_ticks"]
             window = {"seconds": result["measure_s"], "activity": act,
-                      "unattributed_cpu_s": None if b0 is None or b1 is None
-                      else round(max(0, (b1 - b0) - accounted) / hz, 3),
+                      "foreign_cpu_s": foreign_cpu,
                       "swap_pages": None if sw0 is None or sw1 is None else sw1 - sw0,
                       "disk_bytes": None if d0 is None or d1 is None else d1 - d0,
                       "own_disk_bytes": own_r + own_w}
@@ -680,11 +686,13 @@ class Driver:
                     seen_bits |= bits
                     cap_samples += probe.has_sw_power_cap(bits)
             window["throttle"] = probe.throttle_judged(seen_bits)
-            result["window"] = {"foreign_cpu_s": act["foreign_cpu_s"],
+            result["window"] = {"foreign_cpu_s": foreign_cpu,
+                                "own_cpu_s_cgroup": round(own_d, 3),
+                                "own_cgroups": sorted(own_cg),
+                                "process_foreign_cpu_s": act["foreign_cpu_s"],
                                 "foreign": act["foreign"][:20],
                                 "kernel_cpu_s": round(act["kernel_ticks"] / hz, 3),
                                 "own_cpu_s": round(act["own_ticks"] / hz, 3),
-                                "unattributed_cpu_s": window["unattributed_cpu_s"],
                                 "swap_pages": window["swap_pages"],
                                 "disk_bytes": window["disk_bytes"],
                                 "own_read_bytes": own_r, "own_write_bytes": own_w,

@@ -44,6 +44,18 @@ def own_marker(prof: dict, session: str) -> str:
     return f"{prof['units']['prefix']}-{session}"
 
 
+def own_cgroups(marker: str | None, procs: dict) -> set[str]:
+    """The session's own unit cgroups, cut at the unit segment, from the processes seen."""
+    out = set()
+    for p in procs.values():
+        segs = p["cgroup"].split("/")
+        for i in range(len(segs)):
+            if is_own_cgroup(marker, "/".join(segs[i:i + 1])):
+                out.add("/".join(segs[:i + 1]))
+                break
+    return out
+
+
 def is_kernel_thread(pid: int, p: dict) -> bool:
     return pid == 2 or p.get("ppid") == 2
 

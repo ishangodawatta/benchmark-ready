@@ -43,6 +43,8 @@ class FakeMachine(Host):
         self.fans = [2000.0, 2100.0]
         self.write("/proc/sys/kernel/random/boot_id", BOOT + "\n")
         self.set_cpu(total=1000, idle=990)
+        for top in ("/system.slice", "/user.slice", "/init.scope"):
+            self.write(f"/sys/fs/cgroup{top}/cpu.stat", "usage_usec 1000000000\n")
         self.write("/proc/vmstat", "pswpin 10\npswpout 20\n")
         self.set_disk(0, 0)
         self.write("/sys/block/loop0/stat", "9 0 999999 0 0 0 999999 0 0 0 0\n")
@@ -98,8 +100,23 @@ class FakeMachine(Host):
         for f in ("stat", "cgroup"):
             self.remove(f"/proc/{pid}/{f}")
 
+    def cgroup_cpu(self, cg: str) -> float:
+        s = self.read(f"/sys/fs/cgroup{cg}/cpu.stat") or "usage_usec 0"
+        return int(s.split()[1]) / 1e6
+
     def set_cgroup_cpu(self, cg: str, seconds: float) -> None:
+        """Set a cgroup's usage; ancestors grow by the same amount, as in cgroup v2 (a
+        parent's usage includes its children's, exited ones too)."""
+        delta = seconds - self.cgroup_cpu(cg)
         self.write(f"/sys/fs/cgroup{cg}/cpu.stat", f"usage_usec {int(seconds * 1e6)}\n")
+        parts = cg.strip("/").split("/")
+        for i in range(1, len(parts)):
+            anc = "/" + "/".join(parts[:i])
+            self.write(f"/sys/fs/cgroup{anc}/cpu.stat",
+                       f"usage_usec {int((self.cgroup_cpu(anc) + delta) * 1e6)}\n")
+
+    def add_cgroup_cpu(self, cg: str, seconds: float) -> None:
+        self.set_cgroup_cpu(cg, self.cgroup_cpu(cg) + seconds)
 
     # Clock ----------------------------------------------------------------------------------
     def now(self) -> float:

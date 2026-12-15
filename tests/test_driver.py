@@ -233,35 +233,77 @@ def test_disk_io_during_measurement_contaminates(machine, prof, tmp_path, monkey
     assert bad and any("disk" in x for e in bad for x in e["reasons"])
 
 
-def test_short_lived_foreign_busy_contaminates(machine, prof, tmp_path, monkeypatch):
-    """CPU time no live process accounts for (a process that came and went) is judged."""
+SESSION_SCOPE = "/user.slice/user-1000.slice/session-2.scope"
+OWN_UNIT = "/user.slice/user-1000.slice/user@1000.service/app.slice/" \
+    "bench-20260101T000000Z-dry.service"
+
+
+def test_exited_foreign_process_counted_from_cgroups(machine, prof, tmp_path, monkeypatch):
+    """A process that ran and exited inside the window leaves its time in its cgroup."""
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    _during_measure(monkeypatch, lambda m: m.add_cgroup_cpu(SESSION_SCOPE, 30.0))
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("foreign CPU" in x and "CPU-s/s" in x for e in bad
+                       for x in e["reasons"])
+
+
+def test_own_and_live_cgroup_cpu_subtracted(machine, prof, tmp_path, monkeypatch):
+    """The session's own units (an exited child's time included) and live services within
+    their limit leave the foreign total at zero."""
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    machine.add_proc(7600, "server", 0, OWN_UNIT)
+    machine.set_cgroup_cpu(OWN_UNIT, 1.0)
+
+    def work(m):
+        m.add_cgroup_cpu(OWN_UNIT, 500.0)  # incl. children that exited
+        m.add_cgroup_cpu("/user.slice/app.slice/assistant.service", 0.5)
+    _during_measure(monkeypatch, work)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad == []
+
+
+def test_proc_stat_accounting_error_not_judged(machine, prof, tmp_path, monkeypatch):
+    """/proc/stat busy versus per-process ticks disagree on NO_HZ_FULL kernels; neither is
+    used for the totals any more."""
     ticking(machine)
     sdir = make_session(prof, tmp_path)
 
-    def burst(m):
+    def skew(m):
         v = m.read("/proc/stat").split()
         user, idle = int(v[1]), int(v[4])
-        m.set_cpu(total=user + idle + 100000, idle=idle)  # 1000 CPU-s, nobody to show for it
-    _during_measure(monkeypatch, burst)
+        m.set_cpu(total=user + idle + 100000, idle=idle)
+    _during_measure(monkeypatch, skew)
     assert drive(machine, prof, sdir) == 0
     bad, _ = _cpu_ends(sdir)
-    assert bad and any("unattributed" in x for e in bad for x in e["reasons"])
+    assert bad == []
 
 
-def test_reaped_children_count_through_parent(machine, prof, tmp_path, monkeypatch):
-    """A foreign shell's finished children show in its cutime/cstime."""
+def test_reaped_children_judged_by_cgroup_not_cutime(machine, prof, tmp_path, monkeypatch):
     ticking(machine)
     sdir = make_session(prof, tmp_path)
-    machine.add_proc(7400, "bash", 0, "/user.slice/session-2.scope")
+    machine.add_proc(7400, "bash", 0, SESSION_SCOPE)
     state = {"c": 0}
 
-    def child_done(m):
+    def cutime_only(m):  # cutime alone is not judged
         state["c"] += 100000
-        m.add_proc(7400, "bash", 0, "/user.slice/session-2.scope", child_ticks=state["c"])
-    _during_measure(monkeypatch, child_done)
+        m.add_proc(7400, "bash", 0, SESSION_SCOPE, child_ticks=state["c"])
+    _during_measure(monkeypatch, cutime_only)
     assert drive(machine, prof, sdir) == 0
     bad, _ = _cpu_ends(sdir)
-    assert bad and any("bash(7400)" in x for e in bad for x in e["reasons"])
+    assert bad == []
+
+
+def test_foreign_cpu_unreadable_fails_closed(machine, prof, tmp_path, monkeypatch):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    _during_measure(monkeypatch, lambda m: m.remove("/sys/fs/cgroup/user.slice/cpu.stat"))
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("foreign CPU unreadable" in x for e in bad for x in e["reasons"])
 
 
 def test_own_page_in_recorded_and_not_judged(machine, prof, tmp_path, monkeypatch):
@@ -341,29 +383,27 @@ def test_stop_signal_restores(machine, prof, tmp_path, monkeypatch):
     assert Quiet(machine, prof).state() is None
 
 
-QUIET_WINDOW = {"seconds": 10.0, "activity": {"foreign": [], "foreign_cpu_s": 0.0},
-                "unattributed_cpu_s": 0.0, "swap_pages": 0, "disk_bytes": 0,
-                "own_disk_bytes": 0, "throttle": []}
+QUIET_WINDOW = {"seconds": 10.0, "foreign_cpu_s": 0.0, "activity": {"foreign": []},
+                "swap_pages": 0, "disk_bytes": 0, "own_disk_bytes": 0, "throttle": []}
 
 
 def test_window_unreadable_is_contamination(prof):
     r = driver.contamination(prof, {}, {}, [], [], [], [], [], None)
-    assert set(r) == {"foreign CPU unreadable", "unattributed CPU unreadable",
-                      "swap activity unreadable", "disk I/O unreadable"}
+    assert set(r) == {"foreign CPU unreadable", "swap activity unreadable",
+                      "disk I/O unreadable"}
 
 
 def test_window_rules(prof):
-    w = {"seconds": 10.0,
+    w = {"seconds": 10.0, "foreign_cpu_s": 2.5,
          "activity": {"foreign": [{"comm": "a", "pid": 1, "cpu_s": 0.4, "pct": 4.0},
-                                  {"comm": "b", "pid": 2, "cpu_s": 0.1, "pct": 9.0}],
-                      "foreign_cpu_s": 2.5},
-         "unattributed_cpu_s": 3.0, "swap_pages": 3, "disk_bytes": 70 * 2 ** 20,
+                                  {"comm": "b", "pid": 2, "cpu_s": 0.1, "pct": 9.0}]},
+         "swap_pages": 3, "disk_bytes": 70 * 2 ** 20,
          "own_disk_bytes": 5 * 2 ** 20, "throttle": ["hw-thermal-slowdown"]}
     r = driver.contamination(prof, {}, {}, [], [], [], [], [], w)
     assert any("b(2)" in x and "9.0%" in x for x in r)
     assert not any(x.startswith("foreign process a(1)") for x in r)
-    assert any("0.25 CPU-s/s" in x for x in r), r
-    assert any("unattributed" in x and "0.3 CPU-s/s" in x for x in r), r
+    assert any("0.25 CPU-s/s" in x and "a(1)" in x for x in r), r
+    assert not any("unattributed" in x for x in r)
     assert any("swap: 3" in x for x in r)
     assert any("disk I/O: 65 MiB" in x for x in r), "own I/O is subtracted"
     assert "GPU throttled (hw-thermal-slowdown) during the run" in r
@@ -371,14 +411,21 @@ def test_window_rules(prof):
 
 def test_foreign_cpu_is_a_rate_not_a_total(prof):
     """A long window with a trickle of foreign CPU stays clean."""
-    w = dict(QUIET_WINDOW, seconds=3600.0,
-             activity={"foreign": [{"comm": "a", "pid": 1, "cpu_s": 30.0, "pct": 0.8}],
-                       "foreign_cpu_s": 30.0},
-             unattributed_cpu_s=40.0)
+    w = dict(QUIET_WINDOW, seconds=3600.0, foreign_cpu_s=30.0)
     assert driver.contamination(prof, {}, {}, [], [], [], [], [], w) == []
     w["seconds"] = 60.0
     r = driver.contamination(prof, {}, {}, [], [], [], [], [], w)
-    assert any("foreign processes" in x for x in r) and any("unattributed" in x for x in r)
+    assert any("foreign CPU" in x for x in r)
+
+
+def test_own_cgroups_from_processes():
+    from benchhost import gate
+    procs = {1: {"cgroup": "/u/app.slice/bench-s1.service"},
+             2: {"cgroup": "/u/app.slice/bench-s1-srv-2.service/sub"},
+             3: {"cgroup": "/u/app.slice/bench-s10.service"},
+             4: {"cgroup": "/u/session-2.scope"}}
+    assert gate.own_cgroups("bench-s1", procs) == {"/u/app.slice/bench-s1.service",
+                                                   "/u/app.slice/bench-s1-srv-2.service"}
 
 
 def test_own_model_page_in_is_not_foreign_io(prof):
