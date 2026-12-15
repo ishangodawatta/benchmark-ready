@@ -70,6 +70,8 @@ DEFAULTS: dict = {
         # Processes that must not exist during a measurement (downloads, package managers).
         "forbidden_comm": [],
         "timer_margin_s": 60,
+        # Swap pages in plus out allowed during the gate's sample (0: none).
+        "max_swap_pages": 0,
         "wait_max_s": 1800,
         "poll_s": 30,
     },

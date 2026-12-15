@@ -151,7 +151,7 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     swap = None if s0 is None or s1 is None else s1 - s0
     if swap is None:
         add(WAIT, "cannot read swap activity")
-    elif swap > 0:
+    elif swap > g["max_swap_pages"]:
         add(WAIT, f"swapping ({swap} pages in {dt:.0f}s)")
 
     # GPU: only live or own compute processes, idle, the expected free memory.
