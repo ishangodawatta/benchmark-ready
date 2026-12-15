@@ -204,19 +204,31 @@ def deadman(host: Host, prof: dict, sdir: str, token: str, unit: str, log=print)
 def recover(host: Host, prof: dict, log=print) -> int:
     """Boot-time recovery: restore a bench mode whose owner is gone."""
     q = Quiet(host, prof, log)
-    st = q.state()
-    if st is None:
+    rc = 0
+    rp = prof["recover"]
+    if q.state() is None:
         log("recover: bench mode is off")
-        return 0
-    for _ in range(60):
-        if host.run(["docker", "info"], timeout=20).ok:
+    else:
+        deadline = host.monotonic() + rp["docker_wait_s"]
+        while not host.run(["docker", "info"], timeout=20).ok:
+            if host.monotonic() >= deadline:
+                log("recover: docker still unavailable; restoring what can be")
+                break
+            host.sleep(3)
+        try:
+            rc = 0 if q.off(reason="boot recovery") else 1
+        except lease.LeaseError as e:
+            log(f"recover: {e}; left alone")
+            return 0
+    # Brightness and volume need a graphical session: wait for the owner to log in.
+    deadline = host.monotonic() + rp["display_wait_s"]
+    while not q.apply_pending_display():
+        if host.monotonic() >= deadline:
+            log("recover: no graphical session yet; display stays pending "
+                "(applied by the next quiet off or quiet on)")
             break
-        host.sleep(3)
-    try:
-        return 0 if q.off(reason="boot recovery") else 1
-    except lease.LeaseError as e:
-        log(f"recover: {e}; left alone")
-        return 0
+        host.sleep(rp["poll_s"])
+    return rc
 
 
 # Contamination -----------------------------------------------------------------------------

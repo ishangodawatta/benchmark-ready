@@ -33,6 +33,7 @@ class FakeMachine(Host):
         self.evicted: list[str] = []
         self.residency: float | None = 0.9
         self.started_units: list = []
+        self.docker_down = 0  # `docker info` fails this many more times
         self.session = "7"
         self.fail_start: set[str] = set()
         self.killed: list[int] = []
@@ -188,6 +189,9 @@ class FakeMachine(Host):
                 return Result(1, "", "not running")
             return Result(0, "PID COMMAND\n" + "".join(f"{p} {args}\n" for p, args in c["procs"]))
         if a[0] == "info":
+            if self.docker_down > 0:
+                self.docker_down -= 1
+                return Result(1, "", "Cannot connect to the Docker daemon")
             return Result(0, "ok")
         return Result(1, "", f"fake docker: {a}")
 
@@ -279,6 +283,8 @@ class FakeMachine(Host):
                 self.write("/sys/class/backlight/panel/brightness", argv[-1] + "\n")
                 return Result(0)
         if cmd == "wpctl":
+            if self.session is None:  # no user audio session before login
+                return Result(1, "", "Could not connect to PipeWire")
             if argv[1] == "get-volume":
                 v = self.volume
                 return Result(0, f"Volume: {v['volume']:.2f}" + (" [MUTED]" if v["muted"]

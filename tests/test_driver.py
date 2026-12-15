@@ -390,6 +390,36 @@ def test_recover_at_boot(machine, prof):
     assert q.state() is None
 
 
+def test_recover_waits_long_for_docker_and_a_login(machine, prof):
+    q = Quiet(machine, prof)
+    machine.unit("bench-s.service", active=True)
+    q.on(lease.owner_for_unit("bench-s.service", "tokr", "s"))
+    machine.write("/proc/sys/kernel/random/boot_id", "new-boot\n")
+    machine.session = None
+    machine.docker_down = 100  # five minutes at 3 s polls: past the old one-minute wait
+    start = machine.t
+
+    def login_later(t):
+        if t - start > 1200:
+            machine.session = "9"
+    machine.on_sleep = login_later
+    assert driver.recover(machine, prof) == 0
+    assert q.state() is None
+    assert machine.containers["d" * 64]["running"]
+    assert q.display_pending() is None
+    assert machine.volume == {"volume": 0.4, "muted": False}
+
+
+def test_recover_gives_up_on_display_but_keeps_it_pending(machine, prof):
+    q = Quiet(machine, prof)
+    machine.unit("bench-s.service", active=True)
+    q.on(lease.owner_for_unit("bench-s.service", "tokr", "s"))
+    machine.write("/proc/sys/kernel/random/boot_id", "new-boot\n")
+    machine.session = None
+    assert driver.recover(machine, prof) == 0
+    assert q.state() is None and q.display_pending() is not None
+
+
 def test_llama_flags_must_be_frozen(machine, prof):
     cfg = {"id": "m", "workload": "llama-server",
            "params": {"model": "/x.gguf", "binary": "/b", "flags": ["--fit", "on"]}}

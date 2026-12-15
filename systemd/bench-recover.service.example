@@ -8,9 +8,12 @@
 Description=Restore a benchmark quiet state left behind by a crash or reboot
 
 [Service]
-Type=oneshot
+# exec, not oneshot: it may wait up to recover.docker_wait_s for docker and then
+# recover.display_wait_s for a login to put brightness and volume back, without holding up
+# the rest of the user session.
+Type=exec
 ExecStart=/usr/bin/python3 -I /path/to/eval/host/bench.py --profile /path/to/host-profile.toml recover
-TimeoutStartSec=900
+RuntimeMaxSec=3600
 
 [Install]
 WantedBy=default.target

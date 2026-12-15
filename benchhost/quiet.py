@@ -38,6 +38,9 @@ class Quiet:
         self.dir = prof["paths"]["state_dir"]
         self.state_path = os.path.join(self.dir, "state.json")
         self.history = os.path.join(self.dir, "history")
+        # Brightness and volume that could not be put back yet (no graphical session, e.g.
+        # after a reboot before login). Kept apart from the state so the lease is released.
+        self.pending_path = os.path.join(self.dir, "display-pending.json")
         self.log = log or (lambda m: None)
 
     # State ---------------------------------------------------------------------------------
@@ -170,6 +173,9 @@ class Quiet:
         if cls["unknown"] and self.prof["containers"]["unknown"] == "refuse":
             raise QuietError("running containers in no profile list: "
                              + ", ".join(sorted(x["name"] for x in cls["unknown"])))
+        pending = None
+        if not self.apply_pending_display():
+            pending = self.display_pending()  # the real originals: the panel is still quiet
         vol = probe.volume(self.host)
         st = {
             "version": 1, "owner": owner, "boot_id": probe.boot_id(self.host),
@@ -181,7 +187,13 @@ class Quiet:
                         "session": probe.graphical_session(self.host)},
             "events": [],
         }
+        if pending:
+            for k in ("brightness", "volume", "muted"):
+                if pending.get(k) is not None:
+                    st["display"][k] = pending[k]
         write_json_new(self.state_path, st)  # O_EXCL: two sessions cannot both enter
+        if pending:
+            os.unlink(self.pending_path)  # the new state carries the originals now
         try:
             self._stop_ci(st, cls["ci"])
             self._stop_containers(st, cls["stop"] + (
@@ -461,7 +473,11 @@ class Quiet:
         with self._lock():
             st = self.state()
             if st is None:
-                self.log("bench mode is off; nothing to restore")
+                if self.display_pending() and not self.apply_pending_display():
+                    self.log("bench mode is off; display still pending (no graphical "
+                             "session)")
+                else:
+                    self.log("bench mode is off; nothing to restore")
                 return True
             ok, why = lease.authorise(self.host, st, token, force)
             if not ok:
@@ -507,20 +523,7 @@ class Quiet:
         except Exception as e:  # noqa: BLE001
             results["containers"] = f"error: {e!r}"
 
-        d = st["display"]
-        try:
-            if d.get("brightness") is not None and d.get("session"):
-                if probe.graphical_session(self.host) is None:
-                    results["display:brightness"] = "ok (no graphical session now)"
-                elif self._set_brightness(d["brightness"], d["session"]):
-                    results["display:brightness"] = "ok"
-                else:
-                    results["display:brightness"] = "SetBrightness refused"
-            if d.get("volume") is not None:
-                results["display:volume"] = "ok" if self._set_volume(d["volume"], d["muted"]) \
-                    else "not applied (read back differs)"
-        except Exception as e:  # noqa: BLE001
-            results["display"] = f"error: {e!r}"
+        results.update(self._restore_display(st["display"]))
 
         st["restore_results"] = results
         failed = {k: v for k, v in results.items()
@@ -532,6 +535,13 @@ class Quiet:
             self._save(st)
             self.log("restore incomplete: " + "; ".join(f"{k}: {v}" for k, v in failed.items()))
             return False
+        d = st["display"]
+        if any(k.startswith("display") and not v.startswith("ok") for k, v in results.items()):
+            write_json_atomic(self.pending_path,
+                              {"brightness": d.get("brightness"), "volume": d.get("volume"),
+                               "muted": d.get("muted"), "session": st["owner"].get("session"),
+                               "since": utcnow()})
+            self.log("display left pending until a graphical session exists")
         ensure_private_dir(self.history)
         st["phase"] = "restored"
         stamp = utcnow().replace(":", "").replace("+0000", "Z")
@@ -544,6 +554,45 @@ class Quiet:
         os.unlink(self.state_path)
         self.log("off: restored " + ", ".join(sorted(results)) if results else "off: restored")
         return True
+
+    def _restore_display(self, d: dict) -> dict[str, str]:
+        """Brightness and volume as recorded, through the current graphical session (the
+        recorded one may be gone after a reboot). Without one: pending."""
+        results: dict[str, str] = {}
+        try:
+            sess = probe.graphical_session(self.host)
+            if d.get("brightness") is not None:
+                if sess is None:
+                    results["display:brightness"] = "pending (no graphical session)"
+                elif self._set_brightness(d["brightness"], sess):
+                    results["display:brightness"] = "ok"
+                else:
+                    results["display:brightness"] = "SetBrightness refused"
+            if d.get("volume") is not None:
+                if self._set_volume(d["volume"], d.get("muted")):
+                    results["display:volume"] = "ok"
+                elif sess is None:
+                    results["display:volume"] = "pending (no graphical session)"
+                else:
+                    results["display:volume"] = "not applied (read back differs)"
+        except Exception as e:  # noqa: BLE001
+            results["display"] = f"error: {e!r}"
+        return results
+
+    def display_pending(self) -> dict | None:
+        return read_json(self.pending_path, None)
+
+    def apply_pending_display(self) -> bool:
+        """True when nothing is pending (any more)."""
+        d = self.display_pending()
+        if d is None:
+            return True
+        res = self._restore_display(d)
+        if all(v.startswith("ok") for v in res.values()):
+            os.unlink(self.pending_path)
+            self.log("pending display restored")
+            return True
+        return False
 
     def _restore_containers(self, st: dict) -> dict[str, str]:
         results: dict[str, str] = {}
@@ -598,7 +647,8 @@ class Quiet:
     def status(self) -> dict:
         st = self.state()
         if st is None:
-            return {"bench_mode": "off"}
+            pend = self.display_pending()
+            return {"bench_mode": "off", **({"display_pending": pend} if pend else {})}
         alive = lease.owner_alive(self.host, st["owner"], st.get("boot_id"))
         return {"bench_mode": st["phase"], "owner": {k: v for k, v in st["owner"].items()
                                                       if k != "token"},

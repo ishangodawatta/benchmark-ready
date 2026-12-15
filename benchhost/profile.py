@@ -112,6 +112,13 @@ DEFAULTS: dict = {
         "disk_mib_max": 64,
         "retry_cap": 2,
     },
+    "recover": {
+        # Boot recovery: how long to wait for docker, then for a graphical session to put
+        # brightness and volume back (they stay pending in the state directory after that).
+        "docker_wait_s": 900,
+        "display_wait_s": 1800,
+        "poll_s": 15,
+    },
     "root": {
         # Narrow root helper (installed by the owner). Empty: root toggles unavailable.
         "helper": "",

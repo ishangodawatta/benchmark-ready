@@ -373,3 +373,51 @@ def test_health_regression_can_be_waived(machine, prof):
     q.on(owner())
     machine.containers[D]["health"] = "unhealthy"
     assert q.off(token="tok1", waive=["photos_db"], reason="owner waived") is True
+
+
+def _reboot_without_login(machine):
+    machine.write("/proc/sys/kernel/random/boot_id", "boot-bbbb\n")
+    machine.session = None
+
+
+def test_display_kept_pending_after_reboot(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    _reboot_without_login(machine)
+    assert q.off(reason="boot recovery") is True, "the lease is released"
+    pend = q.display_pending()
+    assert pend["brightness"] == 300 and pend["volume"] == 0.4 and pend["muted"] is False
+    assert q.apply_pending_display() is False, "still no graphical session"
+    machine.session = "9"  # the owner logs in
+    assert q.apply_pending_display() is True
+    assert q.display_pending() is None
+    assert machine.read("/sys/class/backlight/panel/brightness").strip() == "300"
+    assert machine.volume == {"volume": 0.4, "muted": False}
+
+
+def test_off_applies_pending_display(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    _reboot_without_login(machine)
+    q.off(reason="boot recovery")
+    machine.session = "9"
+    q.off()  # bench mode is off: still settles the pending display
+    assert q.display_pending() is None and machine.volume["volume"] == 0.4
+
+
+def test_on_takes_originals_from_pending_display(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    _reboot_without_login(machine)
+    q.off(reason="boot recovery")
+    machine.session = "9"
+    machine.volume = {"volume": 0.0, "muted": True}  # still quiet, not yet restored
+    machine.write("/sys/class/backlight/panel/brightness", "0\n")
+    real = q.apply_pending_display
+    q.apply_pending_display = lambda: False  # say it could not be applied yet
+    st = q.on(owner(token="tok2", session="s2"))
+    q.apply_pending_display = real
+    assert st["display"]["brightness"] == 300 and st["display"]["volume"] == 0.4
+    assert q.display_pending() is None, "the new state now carries the originals"
+    assert q.off(token="tok2")
+    assert machine.volume == {"volume": 0.4, "muted": False}
