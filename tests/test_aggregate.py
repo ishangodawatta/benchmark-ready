@@ -105,3 +105,17 @@ def test_dirty_harness_not_publishable(tmp_path):
 def test_test_purpose_not_publishable(tmp_path):
     agg = aggregate.collect(_all_clean(tmp_path))
     assert aggregate.public(agg, "test")["publishable"] is False
+
+
+def test_sw_power_cap_fraction_published(tmp_path):
+    sdir = _all_clean(tmp_path)
+    for d in sorted(os.listdir(os.path.join(sdir, "iterations"))):
+        f = os.path.join(sdir, "iterations", d, "result.json")
+        r = json.load(open(f))
+        r["window"] = {"sw_power_cap_fraction": 0.5}
+        os.chmod(f, 0o600)
+        with open(f, "w") as fh:
+            json.dump(r, fh)
+    agg = aggregate.collect(sdir)
+    fig = aggregate.public(agg, "measure")["configs"]["a"]["figures"]
+    assert fig["sw_power_cap_fraction"]["mean"] == 0.5

@@ -590,8 +590,8 @@ class Driver:
                 if bits is not None:
                     gpu_samples += 1
                     seen_bits |= bits
-                    cap_samples += bool(bits & probe.SW_POWER_CAP)
-            window["throttle"] = [n for b, n in probe.THROTTLE_BITS.items() if seen_bits & b]
+                    cap_samples += probe.has_sw_power_cap(bits)
+            window["throttle"] = probe.throttle_judged(seen_bits)
             result["window"] = {"foreign_cpu_s": act["foreign_cpu_s"],
                                 "foreign": act["foreign"][:20],
                                 "kernel_cpu_s": round(act["kernel_ticks"] / hz, 3),

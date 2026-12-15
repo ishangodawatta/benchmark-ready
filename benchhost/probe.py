@@ -200,12 +200,24 @@ def disk_bytes(host: Host) -> int | None:
     return total if seen else None
 
 
-# NVML clock-event reasons that mean the GPU was held back by heat or a hardware power
-# limit. 0x4 (software power cap) is the normal steady state of a laptop GPU at full load,
-# so it is recorded but not judged.
-THROTTLE_BITS = {0x8: "hw-slowdown", 0x40: "sw-thermal", 0x80: "hw-thermal",
-                 0x100: "hw-power-brake"}
+# NVML clock-event reasons (nvml.h nvmlClocksEventReason*; nvidia-smi -q -d PERFORMANCE
+# "Clocks Event Reasons"): 0x1 idle, 0x2 applications clocks setting, 0x4 SW power cap,
+# 0x8 HW slowdown, 0x10 sync boost, 0x20 SW thermal slowdown, 0x40 HW thermal slowdown,
+# 0x80 HW power brake slowdown, 0x100 display clock setting. Heat or a hardware power limit
+# holding the GPU back contaminates a measurement. The SW power cap is the normal steady
+# state of a laptop GPU at full load, so it is recorded (and its share of samples
+# published) but not judged; the others are never judged.
+THROTTLE_BITS = {0x8: "hw-slowdown", 0x20: "sw-thermal-slowdown",
+                 0x40: "hw-thermal-slowdown", 0x80: "hw-power-brake-slowdown"}
 SW_POWER_CAP = 0x4
+
+
+def throttle_judged(bits: int | None) -> list[str]:
+    return [] if bits is None else [n for b, n in THROTTLE_BITS.items() if bits & b]
+
+
+def has_sw_power_cap(bits: int | None) -> bool:
+    return bits is not None and bool(bits & SW_POWER_CAP)
 
 
 def clock_event_bits(raw: str | None) -> int | None:

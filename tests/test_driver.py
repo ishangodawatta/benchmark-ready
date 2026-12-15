@@ -301,14 +301,14 @@ def test_window_rules(prof):
     w = {"activity": {"foreign": [{"comm": "a", "pid": 1, "cpu_s": 0.4, "pct": 4.0},
                                   {"comm": "b", "pid": 2, "cpu_s": 0.1, "pct": 9.0}],
                       "foreign_cpu_s": 2.5},
-         "swap_pages": 3, "disk_bytes": 65 * 2 ** 20, "throttle": ["hw-thermal"]}
+         "swap_pages": 3, "disk_bytes": 65 * 2 ** 20, "throttle": ["hw-thermal-slowdown"]}
     r = driver.contamination(prof, {}, {}, [], [], [], [], [], w)
     assert any("b(2)" in x and "9.0%" in x for x in r)
     assert not any(x.startswith("foreign process a(1)") for x in r)
     assert any("2.5 CPU-s" in x for x in r)
     assert any("swap: 3" in x for x in r)
     assert any("disk I/O: 65 MiB" in x for x in r)
-    assert "GPU throttled (hw-thermal) during the run" in r
+    assert "GPU throttled (hw-thermal-slowdown) during the run" in r
 
 
 def test_cpu_activity_splits_own_live_kernel_foreign():
@@ -332,6 +332,23 @@ def test_clock_event_bits():
     from benchhost import probe
     assert probe.clock_event_bits("0x0000000000000084") == 0x84
     assert probe.clock_event_bits("[N/A]") is None and probe.clock_event_bits(None) is None
+
+
+@pytest.mark.parametrize("raw,judged", [
+    ("0x0000000000000001", []),                               # idle
+    ("0x0000000000000004", []),                               # sw power cap: recorded only
+    ("0x0000000000000104", []),                               # + display clock: never judged
+    ("0x0000000000000012", []),                               # app clocks + sync boost
+    ("0x0000000000000024", ["sw-thermal-slowdown"]),
+    ("0x0000000000000048", ["hw-slowdown", "hw-thermal-slowdown"]),
+    ("0x0000000000000088", ["hw-slowdown", "hw-power-brake-slowdown"]),
+    ("0x00000000000001FF", ["hw-slowdown", "sw-thermal-slowdown", "hw-thermal-slowdown",
+                            "hw-power-brake-slowdown"]),
+])
+def test_throttle_judged_with_nvml_bits(raw, judged):
+    from benchhost import probe
+    assert probe.throttle_judged(probe.clock_event_bits(raw)) == judged
+    assert probe.has_sw_power_cap(probe.clock_event_bits(raw)) == bool(int(raw, 16) & 0x4)
 
 
 def test_contamination_rule():

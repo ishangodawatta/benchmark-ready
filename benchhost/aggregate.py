@@ -42,6 +42,10 @@ def per_launch(result: dict) -> dict[str, float]:
         x = (result.get("launch") or {}).get(k)
         if x is not None:
             out[k] = x
+    # Share of GPU samples held at the software power cap (recorded, not judged).
+    x = (result.get("window") or {}).get("sw_power_cap_fraction")
+    if x is not None:
+        out["sw_power_cap_fraction"] = x
     return out
 
 
