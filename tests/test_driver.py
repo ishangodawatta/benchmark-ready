@@ -266,3 +266,9 @@ def test_test_session_without_thermal(machine, prof, tmp_path):
     recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
     assert any(r["kind"] == "baseline" and r.get("skipped") for r in recs)
     assert [r["status"] for r in recs if r["kind"] == "end"] == ["clean"] * 4
+
+
+def test_own_deadman_firing_is_not_contamination(prof):
+    t0 = [{"unit": "bench-x-deadman.timer", "user": True, "last": 1}]
+    t1 = [{"unit": "bench-x-deadman.timer", "user": True, "last": 2}]
+    assert driver.contamination(prof, {}, {}, [], t0, t1, [], []) == []

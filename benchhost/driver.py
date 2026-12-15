@@ -210,7 +210,10 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
         reasons.append("timers unreadable")
     else:
         last = {(t["unit"], t["user"]): t["last"] for t in timers_before}
+        own_prefix = f"{prof['units']['prefix']}-"
         for t in timers_after:
+            if (t["unit"] or "").startswith(own_prefix):
+                continue  # the session's own dead-man timer
             if t["last"] and t["last"] != last.get((t["unit"], t["user"])):
                 reasons.append(f"timer fired: {t['unit']}")
     reasons += [f"foreign GPU process: {g}" for g in foreign_gpu]

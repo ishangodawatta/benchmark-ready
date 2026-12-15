@@ -85,7 +85,10 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     else:
         now = host.now()
         horizon = now + duration_s + g["timer_margin_s"]
+        own_prefix = f"{prof['units']['prefix']}-"
         for t in tm:
+            if (t["unit"] or "").startswith(own_prefix):
+                continue  # the session's own dead-man timer
             if t["next"] is not None and now - 5 <= t["next"] <= horizon:
                 add(WAIT, f"timer {t['unit']} due in {t['next'] - now:.0f}s")
                 wait_until = max(wait_until or 0, t["next"] + g["timer_margin_s"])

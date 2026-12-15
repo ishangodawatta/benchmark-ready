@@ -144,3 +144,10 @@ def test_drift_waits(machine, prof):
     advance(machine)
     machine.containers["d" * 64]["running"] = True
     assert run(machine, prof, q)["verdict"] == "wait"
+
+
+def test_own_deadman_timer_ignored(machine, prof):
+    q = setup(machine, prof)
+    advance(machine)
+    machine.timers = [{"unit": "bench-s1-deadman.timer", "next": machine.t + 30, "user": True}]
+    assert run(machine, prof, q)["verdict"] == "pass"
