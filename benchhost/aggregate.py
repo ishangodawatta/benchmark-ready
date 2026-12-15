@@ -76,6 +76,13 @@ def collect(sdir: str) -> dict:
         keys = sorted({k for launch in c["launches"] for k in launch["values"]})
         c["figures"] = {k: summarise([launch["values"].get(k) for launch in c["launches"]])
                         for k in keys}
+    planned: dict[str, int] = {}
+    for o in (session or {}).get("order", []):
+        planned[o["config"]] = planned.get(o["config"], 0) + 1
+    for cid, n in planned.items():
+        configs.setdefault(cid, {"launches": [], "excluded": {}, "identity": None,
+                                 "workload": None, "toggles": None, "params": None,
+                                 "figures": {}})["planned"] = n
     return {"session": os.path.basename(sdir.rstrip("/")),
             "seed": (session or {}).get("seed"), "design": (session or {}).get("design"),
             "order": [(s["round"], s["config"]) for s in (session or {}).get("order", [])],
@@ -117,10 +124,12 @@ def public(agg: dict, purpose: str | None) -> dict:
     m = agg["manifest"] or {}
     sw = m.get("software") or {}
     harness = sw.get("harness") or {}
+    why = publish_blockers(agg, purpose, harness)
     return {
         "session": agg["session"], "purpose": purpose, "complete": agg["complete"],
-        # Repeated figures (mean and spread) or a labelled one-off such as a cold start.
-        "publishable": purpose in ("measure", "one-off") and agg["complete"],
+        # Repeated figures (mean and spread) or a labelled one-off such as a cold start,
+        # every planned repeat clean, from a committed harness.
+        "publishable": not why, "not_publishable_because": why,
         "seed": agg["seed"], "design": agg["design"], "order": agg["order"],
         "plan_sha256": m.get("plan_sha256"),
         "harness_commit": harness.get("commit"), "harness_dirty": harness.get("dirty"),
@@ -138,6 +147,22 @@ def public(agg: dict, purpose: str | None) -> dict:
                           "figures": c["figures"], "excluded": c["excluded"]}
                     for cid, c in agg["configs"].items()},
     }
+
+
+def publish_blockers(agg: dict, purpose: str | None, harness: dict) -> list[str]:
+    why = []
+    if purpose not in ("measure", "one-off"):
+        why.append(f"purpose is {purpose}")
+    if not agg["complete"]:
+        why.append("session not complete")
+    if harness.get("dirty") is not False:
+        why.append("harness had uncommitted changes" if harness.get("dirty")
+                   else "harness revision unknown")
+    for cid, c in agg["configs"].items():
+        n, want = len(c["launches"]), c.get("planned")
+        if want is None or n != want:
+            why.append(f"{cid}: {n} clean of {want} planned")
+    return why
 
 
 class LeakError(ValueError):

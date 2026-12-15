@@ -58,7 +58,9 @@ def test_public_output_sanitised(tmp_path):
     assert d["quiet"]["background_containers_stopped"] == 3
     assert d["configs"]["a"]["params"] == {"reps": 3}
     assert d["configs"]["a"]["identity"]["model"][0]["sha256"] == "s"
-    assert d["publishable"] is True
+    # config a lost a repeat to contamination and b ran once of a planned one: a has 2 of 3
+    assert d["publishable"] is False
+    assert d["not_publishable_because"] == ["a: 2 clean of 3 planned"]
     # private keeps everything; a second aggregation never overwrites the first
     out2 = aggregate.write(sdir)
     assert out2 != out and os.path.exists(os.path.join(out, "private.json"))
@@ -67,3 +69,39 @@ def test_public_output_sanitised(tmp_path):
 def test_leak_check():
     with pytest.raises(aggregate.LeakError):
         aggregate.leak_check("path " + os.path.expanduser("~") + "/x")
+
+
+def _all_clean(tmp_path, dirty=False):
+    sdir = tmp_path / "20260101T000000Z-y"
+    (sdir / "iterations").mkdir(parents=True)
+    j = Journal(str(sdir / "journal.jsonl"))
+    j.append("session", order=initial_order([(1, "a"), (2, "a"), (3, "a")]), seed=1,
+             design="rcb")
+    j.append("manifest", purpose="measure", software={"harness": {"commit": "abc",
+                                                                   "dirty": dirty}})
+    for slot in (1, 2, 3):
+        d = f"slot{slot:03d}-0001"
+        os.mkdir(sdir / "iterations" / d)
+        write_json_new(str(sdir / "iterations" / d / "result.json"), {
+            "slot": {"slot": slot, "round": slot}, "status": "clean", "workload": "x",
+            "toggles": {}, "params": {}, "metrics": {"gen_tps": [float(slot)]}})
+        j.append("end", slot=slot, status="clean", dir=d)
+    j.append("session-end")
+    return str(sdir)
+
+
+def test_publishable_when_every_repeat_clean_and_harness_committed(tmp_path):
+    agg = aggregate.collect(_all_clean(tmp_path))
+    assert aggregate.public(agg, "measure")["publishable"] is True
+
+
+def test_dirty_harness_not_publishable(tmp_path):
+    agg = aggregate.collect(_all_clean(tmp_path, dirty=True))
+    p = aggregate.public(agg, "measure")
+    assert p["publishable"] is False
+    assert p["not_publishable_because"] == ["harness had uncommitted changes"]
+
+
+def test_test_purpose_not_publishable(tmp_path):
+    agg = aggregate.collect(_all_clean(tmp_path))
+    assert aggregate.public(agg, "test")["publishable"] is False
