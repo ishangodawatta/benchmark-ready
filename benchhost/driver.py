@@ -346,6 +346,11 @@ class Driver:
         self.journal.append("manifest", **rec)
 
     def _ensure_baseline(self) -> None:
+        if not self.plan["session"]["thermal"]:
+            self.baseline = None
+            self.journal.append("baseline", skipped="test session: thermal = false")
+            self.log("thermal control skipped (test session)")
+            return
         path = thermal.baseline_path(self.prof)
         b, why = thermal.usable_baseline(self.host, self.prof, path)
         for attempt in range(2):
@@ -404,8 +409,11 @@ class Driver:
             self.log(f"reconciled before the iteration: {drift}")
         self.q.set_toggles(self.token, {k: v for k, v in cfg["toggles"].items()})
 
-        cool = thermal.cooldown(self.host, self.prof, self.baseline, self.last_end,
-                                log=self.log)
+        if self.baseline is None:
+            cool = {"result": "skipped", "reason": "test session"}
+        else:
+            cool = thermal.cooldown(self.host, self.prof, self.baseline, self.last_end,
+                                    log=self.log)
         if cool["result"] == "sensor-missing":
             raise SessionAbort(f"sensors missing during cool-down: {cool['reason']}")
         if cool["result"] == "timeout":

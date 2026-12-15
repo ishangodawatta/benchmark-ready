@@ -94,3 +94,9 @@ def test_torn_last_line_ignored_and_never_rewritten(tmp_path):
     size = (tmp_path / "j.jsonl").stat().st_size
     assert len(j.records()) == 1
     assert (tmp_path / "j.jsonl").stat().st_size == size
+
+
+def test_only_test_sessions_may_skip_thermal():
+    with pytest.raises(plan.PlanError, match="skip"):
+        plan.validate(_plan(rounds=3, thermal=False))
+    assert plan.validate(_plan(rounds=1, purpose="test", thermal=False))

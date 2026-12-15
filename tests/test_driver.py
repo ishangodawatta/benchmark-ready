@@ -256,3 +256,13 @@ def test_driver_waits_for_transient_refusal(machine, prof, tmp_path):
     sdir = make_session(prof, tmp_path)
     assert drive(machine, prof, sdir) == 0
     assert "c" * 64 not in machine.containers  # never stopped by us, it ended on its own
+
+
+def test_test_session_without_thermal(machine, prof, tmp_path):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, PLAN.replace('purpose = "test"',
+                                                     'purpose = "test"\nthermal = false'))
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    assert any(r["kind"] == "baseline" and r.get("skipped") for r in recs)
+    assert [r["status"] for r in recs if r["kind"] == "end"] == ["clean"] * 4

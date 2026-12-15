@@ -44,6 +44,9 @@ def validate(plan: dict) -> dict:
         s["seed"] = secrets.randbits(32)
     if s["purpose"] not in ("measure", "one-off", "test"):
         raise PlanError("session.purpose must be measure, one-off or test")
+    s.setdefault("thermal", True)
+    if not s["thermal"] and s["purpose"] != "test":
+        raise PlanError("only a test session may skip the baseline and cool-down")
     if s["purpose"] == "one-off" and int(s["rounds"]) != 1:
         raise PlanError("a one-off session (for example a cold start) has exactly one round")
     if s["purpose"] == "measure" and not 3 <= int(s["rounds"]) <= 5:
