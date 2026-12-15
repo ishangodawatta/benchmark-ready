@@ -692,26 +692,100 @@ def test_rebaseline_cools_down_against_old_baseline_first(machine, tmp_path, mon
             assert kinds[i - 1] == "cool" and calls[i - 1][1] is True
 
 
-def test_warmer_rebaseline_rejected(machine, tmp_path, monkeypatch):
+WARM_THERMAL = {"rebaseline_each_round": True, "warmer_retry_s": 600, "warmer_max_s": 1800}
+
+
+def _warm_after(machine, monkeypatch, first_warm, back_after=None):
+    """Baselines from call `first_warm` on are warmer than the margin; from call
+    `back_after` on the machine is back to its first temperature."""
     from benchhost import thermal
-    from fakes import make_profile
-    prof = make_profile(str(tmp_path), thermal={"rebaseline_each_round": True})
-    ticking(machine)
-    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
     real_base = thermal.baseline
     n = {"i": 0}
 
-    def warmer(host, prof_, path, *a, **k):
+    def base(host, prof_, path, *a, **k):
         n["i"] += 1
-        if n["i"] > 1:
-            machine.cpu_temp = 50.0 + prof_["thermal"]["margin_c"] + 2
-            machine.sync_sensors()
+        warm = n["i"] >= first_warm and (back_after is None or n["i"] < back_after)
+        machine.cpu_temp = 50.0 + (prof_["thermal"]["margin_c"] + 2 if warm else 0)
+        machine.sync_sensors()
         return real_base(host, prof_, path, *a, **k)
-    monkeypatch.setattr(thermal, "baseline", warmer)
+    monkeypatch.setattr(thermal, "baseline", base)
+    return n
+
+
+def test_warmer_rebaseline_retried_then_session_ends(machine, tmp_path, monkeypatch):
+    from benchhost import thermal
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal=WARM_THERMAL)
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    _warm_after(machine, monkeypatch, 2)
     monkeypatch.setattr(thermal, "cooldown", lambda *a, **k: {"result": "cool", "reason": None})
+    t0 = machine.t
     assert drive(machine, prof, sdir) == 1
     recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
-    assert any(r["kind"] == "aborted" and "warmer" in r["error"] for r in recs)
+    rej = [r for r in recs if r["kind"] == "baseline-rejected"]
+    assert len(rej) >= 2, "retried after warmer_retry_s until warmer_max_s"
+    ab = next(r for r in recs if r["kind"] == "aborted")
+    assert "warmer" in ab["error"] and "first baseline" in ab["error"]
+    assert machine.t - t0 >= 1800
     saved = json.load(open(thermal.baseline_path(prof)))
     assert saved["valid"] is False, "a rejected baseline is never left marked valid"
     assert Quiet(machine, prof).state() is None
+
+
+def test_warmer_rebaseline_accepted_once_back_within_margin(machine, tmp_path, monkeypatch):
+    from benchhost import thermal
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal=WARM_THERMAL)
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    _warm_after(machine, monkeypatch, 2, back_after=3)
+    monkeypatch.setattr(thermal, "cooldown", lambda *a, **k: {"result": "cool", "reason": None})
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    assert sum(r["kind"] == "baseline-rejected" for r in recs) == 1
+    assert any(r["kind"] == "session-end" for r in recs)
+
+
+def test_cooldown_timeout_rebaseline_is_guarded(machine, tmp_path, monkeypatch):
+    """The re-baseline after a cool-down timeout goes through the same checks."""
+    from benchhost import thermal
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal={"warmer_retry_s": 600, "warmer_max_s": 1200})
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    _warm_after(machine, monkeypatch, 2)
+    monkeypatch.setattr(thermal, "cooldown",
+                        lambda *a, **k: {"result": "timeout", "reason": "still warm"})
+    assert drive(machine, prof, sdir) == 1
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    assert any(r["kind"] == "baseline-rejected" for r in recs)
+    assert sum(r["kind"] == "baseline" and r.get("cpu") is not None for r in recs) == 1
+
+
+def test_resume_compares_against_the_sessions_first_baseline(machine, tmp_path):
+    from benchhost import thermal
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal={"warmer_retry_s": 600, "warmer_max_s": 1200})
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    for first_cpu, want in ((40.0, 1), (49.0, 0)):
+        os.unlink(thermal.baseline_path(prof))  # resume must measure a new one
+        sdir2 = os.path.join(prof["paths"]["results_dir"], f"20260101T000000Z-r{want}")
+        os.makedirs(sdir2)
+        with open(os.path.join(sdir2, "plan.toml"), "w") as f:
+            f.write(THERMAL_PLAN)
+        j = Journal(os.path.join(sdir2, "journal.jsonl"))
+        j.append("session", **{k: v for k, v in recs[0].items() if k not in ("kind", "at")})
+        j.append("baseline", cpu=first_cpu, gpu=45.0, fan=2100.0, at="x")
+        j.append("start", slot=1, dir="slot001-0001")
+        unit = f"bench-20260101T000000Z-r{want}.service"
+        machine.unit(unit, active=True)
+        d = driver.Driver(machine, prof, None, sdir2, f"tok{want}", unit)
+        assert d.run() == want
+        if want:
+            recs2 = read_jsonl(os.path.join(sdir2, "journal.jsonl"))
+            ab = next(r for r in recs2 if r["kind"] == "aborted")
+            assert "warmer" in ab["error"]

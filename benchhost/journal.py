@@ -8,6 +8,8 @@ Records:
   requeue        a replacement slot was added for a non-clean attempt
   dropped        a slot reached the retry cap and gets no replacement
   session-end    every slot is settled
+  baseline       an adopted idle baseline (the first one is the session's reference)
+  baseline-rejected  a new baseline warmer than the first by more than the margin
 
 Nothing is ever rewritten. A driver restarted on the same session replays the journal:
 an attempt with a start but no end is closed as `interrupted` and re-queued.

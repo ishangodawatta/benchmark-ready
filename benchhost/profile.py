@@ -91,6 +91,11 @@ DEFAULTS: dict = {
         "baseline_max_age_s": 4 * 3600,
         # Measure a fresh baseline at the start of every round, not only when it ages.
         "rebaseline_each_round": False,
+        # A new baseline warmer than the session's first by more than margin_c is not
+        # adopted: wait warmer_retry_s and measure again, for up to warmer_max_s, then end
+        # the session.
+        "warmer_retry_s": 3600,
+        "warmer_max_s": 4 * 3600,
         "margin_c": 3.0,
         "fan_margin_rpm": 300,
         "window_s": 60,

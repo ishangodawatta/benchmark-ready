@@ -460,61 +460,89 @@ class Driver:
         if why != "ok":
             self._ensure_baseline(force=why, round_=slot["round"])
 
-    def _ensure_baseline(self, force: str | None = None, round_: int | None = None) -> None:
+    def _first_baseline(self) -> dict | None:
+        """The session's first adopted baseline, from the journal (so a resume compares
+        against it too)."""
+        return next((r for r in self.journal.records()
+                     if r["kind"] == "baseline" and r.get("cpu") is not None), None)
+
+    def _ensure_baseline(self, force: str | None = None, round_: int | None = None,
+                         cooled: bool = False) -> None:
+        """The one path to a baseline: at the start, on resume, when it ages, per round and
+        after a cool-down timeout. Unless `cooled`, a re-baseline first cools down against
+        the current baseline. Nothing warmer than the session's first baseline by more than
+        the margin is adopted; that is retried after a wait, then ends the session."""
         self.baseline_round = round_ if round_ is not None else self.baseline_round
         if not self.plan["session"]["thermal"]:
             self.baseline = None
             self.journal.append("baseline", skipped="test session: thermal = false")
             self.log("thermal control skipped (test session)")
             return
+        th = self.prof["thermal"]
         path = thermal.baseline_path(self.prof)
-        old = self.baseline if force else None
+        first = self._first_baseline()
         if force:
             b, why = None, force
             self.log(f"re-baselining mid-session ({force})")
-            if old is not None:
-                # Idle means idle: cool down against the old baseline (and keep the minimum
-                # gap after the last measurement) before measuring a new one.
-                heartbeat(self.sdir, self.prof["thermal"]["timeout_s"] + 600, "cool-down")
-                cool = thermal.cooldown(self.host, self.prof, old, self.last_end,
-                                        log=self.log)
-                if cool["result"] == "sensor-missing":
-                    raise SessionAbort(f"sensors missing before re-baselining: "
-                                       f"{cool['reason']}")
         else:
             b, why = thermal.usable_baseline(self.host, self.prof, path)
+            warm = self._warmer(first, b) if b else None
+            if warm:
+                b, why = None, f"stored baseline: {warm}"
         reason = why
-        for attempt in range(3 if force else 2):
-            if b:
+        if b is None and self.baseline is not None and not cooled:
+            # Idle means idle: cool down against the current baseline (and keep the
+            # minimum gap after the last measurement) before measuring a new one.
+            heartbeat(self.sdir, th["timeout_s"] + 600, "cool-down")
+            cool = thermal.cooldown(self.host, self.prof, self.baseline, self.last_end,
+                                    log=self.log)
+            if cool["result"] == "sensor-missing":
+                raise SessionAbort(f"sensors missing before re-baselining: {cool['reason']}")
+        give_up = self.host.monotonic() + th["warmer_max_s"]
+        while b is None:
+            rec = None
+            for attempt in range(3 if force else 2):
+                self.log(f"baseline needed ({why})")
+                heartbeat(self.sdir, th["baseline_min_s"] * 2 + 600, "baseline")
+                rec = thermal.baseline(self.host, self.prof, path, log=self.log)
+                if rec["valid"]:
+                    break
+                why = rec["reasons"]
+            if not rec or not rec["valid"]:
+                raise SessionAbort(f"no valid idle baseline: {why}")
+            warm = self._warmer(first, rec)
+            if not warm:
+                b = rec
                 break
-            self.log(f"baseline needed ({why})")
-            heartbeat(self.sdir, self.prof["thermal"]["baseline_min_s"] * 2 + 600, "baseline")
-            rec = thermal.baseline(self.host, self.prof, path, log=self.log)
-            warmer = self._warmer(old, rec) if rec["valid"] else None
-            if warmer:
-                # Never leave it on disk as valid: a later session would pick it up.
-                rec.update(valid=False, reasons=list(rec.get("reasons") or []) + [warmer])
-                write_json_atomic(path, rec)
-                raise SessionAbort(f"new baseline rejected: {warmer}")
-            b = rec if rec["valid"] else None
-            why = rec["reasons"]
-        if not b:
-            raise SessionAbort(f"no valid idle baseline: {why}")
+            # Never leave it on disk as valid: a later session would pick it up.
+            rec.update(valid=False, reasons=list(rec.get("reasons") or []) + [warm])
+            write_json_atomic(path, rec)
+            self.journal.append("baseline-rejected", cpu=rec.get("cpu"), gpu=rec.get("gpu"),
+                                why=warm)
+            if self.host.monotonic() + th["warmer_retry_s"] > give_up:
+                raise SessionAbort(f"new baseline {warm}; it did not come back within the "
+                                   f"margin in {th['warmer_max_s']} s")
+            self.log(f"baseline rejected ({warm}); measuring again in "
+                     f"{th['warmer_retry_s']} s")
+            heartbeat(self.sdir, th["warmer_retry_s"] + th["baseline_min_s"] * 2 + 600,
+                      "waiting for the room to cool")
+            self.host.sleep(th["warmer_retry_s"])
+            why = "retry after a warmer baseline"
         self.baseline = b
         self.journal.append("baseline", cpu=b["cpu"], gpu=b["gpu"], fan=b.get("fan"),
-                            at=b["at"], why=reason if reason != "ok" else None, slopes=[b.get("cpu_slope_per_min"),
-                                                b.get("gpu_slope_per_min")])
+                            at=b["at"], why=reason if reason != "ok" else None,
+                            slopes=[b.get("cpu_slope_per_min"), b.get("gpu_slope_per_min")])
 
     def _warmer(self, old: dict | None, new: dict) -> str | None:
-        """Why a mid-session baseline is warmer than the one it replaces by more than the
-        margin (the machine did not get back to idle), else None."""
+        """Why a baseline is warmer than the session's first baseline by more than the
+        margin (the machine or the room did not get back to its idle), else None."""
         if old is None:
             return None
         m = self.prof["thermal"]["margin_c"]
         for k in ("cpu", "gpu"):
             if old.get(k) is not None and new.get(k) is not None and new[k] > old[k] + m:
-                return f"{k.upper()} {new[k]} C is warmer than the previous {old[k]} C by " \
-                    f"more than {m} C"
+                return f"{k.upper()} {new[k]} C is warmer than the session's first baseline " \
+                    f"{old[k]} C by more than {m} C"
         return None
 
     def _schedule(self) -> Schedule:
@@ -568,10 +596,8 @@ class Driver:
         if cool["result"] == "timeout":
             self.log("cool-down timed out; re-baselining")
             self.last_end = self.host.now()
-            rec = thermal.baseline(self.host, self.prof, thermal.baseline_path(self.prof),
-                                   log=self.log)
-            if rec["valid"]:
-                self.baseline = rec
+            # The timed-out cool-down was the idle wait; the same guarded path follows.
+            self._ensure_baseline(force="cool-down timed out", cooled=True)
             return {"status": "cool-timeout", "reasons": [cool["reason"]], "cool": cool}
 
         g = gate.wait_for(self.host, self.prof, self.q, self.token, self.session,
