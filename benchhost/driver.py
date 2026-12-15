@@ -201,7 +201,9 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
             reasons.append(f"live service {k}: CPU unreadable")
             continue
         limit = c["ollama_cpu_s_max"] if k == ollama_unit else c["live_cpu_s_max"]
-        if a - b > limit:
+        if a < b:  # the cgroup counter went back: the service restarted mid-run
+            reasons.append(f"live service {k} restarted during the run")
+        elif a - b > limit:
             reasons.append(f"live service {k} used {a - b:.2f} CPU-s (limit {limit})")
     if ollama_after:
         reasons.append(f"Ollama loaded a model during the run: {ollama_after}")

@@ -148,7 +148,9 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
                 add(WAIT, f"cannot read CPU of live service {k}")
             continue
         live_pct[k] = round(100.0 * (l1[k] - l0[k]) / dt, 2)
-        if live_pct[k] > prof["live"]["idle_cpu_pct"]:
+        if live_pct[k] < 0:
+            add(WAIT, f"live service {k} restarted during the sample")
+        elif live_pct[k] > prof["live"]["idle_cpu_pct"]:
             add(WAIT, f"live service {k} busy ({live_pct[k]}% of a core)")
 
     swap = None if s0 is None or s1 is None else s1 - s0

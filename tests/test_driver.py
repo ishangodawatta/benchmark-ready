@@ -272,3 +272,9 @@ def test_own_deadman_firing_is_not_contamination(prof):
     t0 = [{"unit": "bench-x-deadman.timer", "user": True, "last": 1}]
     t1 = [{"unit": "bench-x-deadman.timer", "user": True, "last": 2}]
     assert driver.contamination(prof, {}, {}, [], t0, t1, [], []) == []
+
+
+def test_live_service_restart_is_contamination(prof):
+    r = driver.contamination(prof, {"assistant.service": 17.0}, {"assistant.service": 0.2},
+                             [], [], [], [], [])
+    assert r == ["live service assistant.service restarted during the run"]

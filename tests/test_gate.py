@@ -151,3 +151,10 @@ def test_own_deadman_timer_ignored(machine, prof):
     advance(machine)
     machine.timers = [{"unit": "bench-s1-deadman.timer", "next": machine.t + 30, "user": True}]
     assert run(machine, prof, q)["verdict"] == "pass"
+
+
+def test_live_service_restart_waits(machine, prof):
+    q = setup(machine, prof)
+    advance(machine, live={"/user.slice/app.slice/assistant.service": 0.1})
+    r = run(machine, prof, q)
+    assert r["verdict"] == "wait" and any("restarted" in x for x in r["reasons"])
