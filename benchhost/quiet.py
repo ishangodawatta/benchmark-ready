@@ -265,7 +265,15 @@ class Quiet:
             r = self.host.run(["systemctl", "--user", "mask", "--runtime", "--now", u])
             if not r.ok:
                 raise QuietError(f"cannot mask {u}: {r.err.strip()}")
-            rec["masked"] = True
+            # A unit file in the user's config directory outranks the runtime mask, which
+            # then has no effect: record that and rely on the stop (checked by the gate).
+            after = probe.unit_state(self.host, u)
+            rec["masked"] = after["LoadState"] == "masked"
+            if not rec["masked"]:
+                self.host.run(["systemctl", "--user", "unmask", "--runtime", u])
+                self.host.run(["systemctl", "--user", "stop", u], timeout=90)
+                rec["stopped_only"] = True
+                self._event(st, "mask-ineffective", unit=u)
             self._save(st)
 
     def _set_brightness(self, value: int, session: str | None) -> bool:
@@ -393,7 +401,7 @@ class Quiet:
                 dev.append(f"new container running: {x['name']}")
         for u in st["units"]:
             s = probe.unit_state(self.host, u["unit"])
-            if s["ActiveState"] in ("active", "activating") or (
+            if s["ActiveState"] in ("active", "activating", "reloading") or (
                     u["masked"] and s["LoadState"] not in ("masked", None)):
                 dev.append(f"unit not quiet: {u['unit']} ({s['ActiveState']}, "
                            f"{s['LoadState']})")
@@ -427,8 +435,11 @@ class Quiet:
                                              else "ci-support")
                 rec["stopped"] = self._docker_stop(x["id"])
         for u in st["units"]:
-            self.host.run(["systemctl", "--user", "mask", "--runtime", "--now", u["unit"]])
-            u["masked"] = True
+            if u.get("stopped_only"):
+                self.host.run(["systemctl", "--user", "stop", u["unit"]], timeout=90)
+            else:
+                self.host.run(["systemctl", "--user", "mask", "--runtime", "--now", u["unit"]])
+                u["masked"] = True
         if self.prof["other_bench"]["action"] == "kill":
             own = f"{self.prof['units']['prefix']}-{st['owner'].get('session')}"
             for p in self.other_bench(own):

@@ -193,7 +193,8 @@ class FakeMachine(Host):
         if verb == "mask":
             u = self.units.setdefault(a[-1], {"active": False, "load": "loaded",
                                               "runtime_mask": False, "cgroup": None})
-            u["runtime_mask"] = True
+            if not u.get("user_config"):  # a unit in ~/.config outranks /run
+                u["runtime_mask"] = True
             if "--now" in a:
                 u["active"] = False
             return Result(0)

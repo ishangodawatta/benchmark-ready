@@ -267,3 +267,19 @@ def test_live_service_never_treated_as_other_benchmark(machine, tmp_path):
     machine.add_proc(950, "assistant", 10, "/user.slice/app.slice/assistant.service")
     st = Quiet(machine, prof).on(owner())
     assert 950 not in machine.killed and st["killed"] == []
+
+
+def test_runtime_mask_ineffective_for_user_config_unit(machine, tmp_path):
+    prof = make_profile(str(tmp_path), units={"mask_runtime": ["worker.service"]})
+    u = machine.unit("worker.service", active=True)
+    u["user_config"] = True
+    q = Quiet(machine, prof)
+    st = q.on(owner())
+    rec = st["units"][0]
+    assert rec["masked"] is False and rec["stopped_only"] and not u["active"]
+    assert q.check() == []
+    u["active"] = True  # restarted by someone
+    assert any("worker.service" in d for d in q.check())
+    q.reconcile("tok1")
+    assert not u["active"]
+    assert q.off(token="tok1") and u["active"]
