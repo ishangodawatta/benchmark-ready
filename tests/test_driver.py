@@ -652,3 +652,65 @@ def test_rebaseline_between_rounds_when_asked(machine, tmp_path):
     assert drive(machine, prof, sdir) == 0
     b = _baselines(sdir)
     assert len(b) == 3 and [r.get("why") for r in b[1:]] == ["new round"] * 2
+
+
+def test_rebaseline_cools_down_against_old_baseline_first(machine, tmp_path, monkeypatch):
+    from benchhost import thermal
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal={"rebaseline_each_round": True})
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    calls = []
+    real_cool, real_base = thermal.cooldown, thermal.baseline
+
+    def cool(host, prof_, base, last_end, log=None):
+        calls.append(("cool", last_end is not None and
+                      host.now() - last_end >= prof_["thermal"]["min_gap_s"] or None))
+        r = real_cool(host, prof_, base, last_end, log=log or (lambda m: None))
+        calls[-1] = ("cool", host.now() - (last_end or 0) >= prof_["thermal"]["min_gap_s"])
+        return r
+
+    def base(*a, **k):
+        calls.append(("baseline", None))
+        return real_base(*a, **k)
+    real_slot = driver.Driver._slot
+
+    def slot(self, sl):
+        r = real_slot(self, sl)
+        calls.append(("slot", None))
+        return r
+    monkeypatch.setattr(thermal, "cooldown", cool)
+    monkeypatch.setattr(thermal, "baseline", base)
+    monkeypatch.setattr(driver.Driver, "_slot", slot)
+    assert drive(machine, prof, sdir) == 0
+    kinds = [c[0] for c in calls]
+    assert kinds.count("baseline") == 3
+    # every baseline after the first is preceded by a cool-down that kept the minimum gap
+    for i, k in enumerate(kinds):
+        if k == "baseline" and i > 0:
+            assert kinds[i - 1] == "cool" and calls[i - 1][1] is True
+
+
+def test_warmer_rebaseline_rejected(machine, tmp_path, monkeypatch):
+    from benchhost import thermal
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal={"rebaseline_each_round": True})
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    real_base = thermal.baseline
+    n = {"i": 0}
+
+    def warmer(host, prof_, path, *a, **k):
+        n["i"] += 1
+        if n["i"] > 1:
+            machine.cpu_temp = 50.0 + prof_["thermal"]["margin_c"] + 2
+            machine.sync_sensors()
+        return real_base(host, prof_, path, *a, **k)
+    monkeypatch.setattr(thermal, "baseline", warmer)
+    monkeypatch.setattr(thermal, "cooldown", lambda *a, **k: {"result": "cool", "reason": None})
+    assert drive(machine, prof, sdir) == 1
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    assert any(r["kind"] == "aborted" and "warmer" in r["error"] for r in recs)
+    saved = json.load(open(thermal.baseline_path(prof)))
+    assert saved["valid"] is False, "a rejected baseline is never left marked valid"
+    assert Quiet(machine, prof).state() is None

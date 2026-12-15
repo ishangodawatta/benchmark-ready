@@ -468,9 +468,19 @@ class Driver:
             self.log("thermal control skipped (test session)")
             return
         path = thermal.baseline_path(self.prof)
+        old = self.baseline if force else None
         if force:
             b, why = None, force
             self.log(f"re-baselining mid-session ({force})")
+            if old is not None:
+                # Idle means idle: cool down against the old baseline (and keep the minimum
+                # gap after the last measurement) before measuring a new one.
+                heartbeat(self.sdir, self.prof["thermal"]["timeout_s"] + 600, "cool-down")
+                cool = thermal.cooldown(self.host, self.prof, old, self.last_end,
+                                        log=self.log)
+                if cool["result"] == "sensor-missing":
+                    raise SessionAbort(f"sensors missing before re-baselining: "
+                                       f"{cool['reason']}")
         else:
             b, why = thermal.usable_baseline(self.host, self.prof, path)
         reason = why
@@ -480,6 +490,12 @@ class Driver:
             self.log(f"baseline needed ({why})")
             heartbeat(self.sdir, self.prof["thermal"]["baseline_min_s"] * 2 + 600, "baseline")
             rec = thermal.baseline(self.host, self.prof, path, log=self.log)
+            warmer = self._warmer(old, rec) if rec["valid"] else None
+            if warmer:
+                # Never leave it on disk as valid: a later session would pick it up.
+                rec.update(valid=False, reasons=list(rec.get("reasons") or []) + [warmer])
+                write_json_atomic(path, rec)
+                raise SessionAbort(f"new baseline rejected: {warmer}")
             b = rec if rec["valid"] else None
             why = rec["reasons"]
         if not b:
@@ -488,6 +504,18 @@ class Driver:
         self.journal.append("baseline", cpu=b["cpu"], gpu=b["gpu"], fan=b.get("fan"),
                             at=b["at"], why=reason if reason != "ok" else None, slopes=[b.get("cpu_slope_per_min"),
                                                 b.get("gpu_slope_per_min")])
+
+    def _warmer(self, old: dict | None, new: dict) -> str | None:
+        """Why a mid-session baseline is warmer than the one it replaces by more than the
+        margin (the machine did not get back to idle), else None."""
+        if old is None:
+            return None
+        m = self.prof["thermal"]["margin_c"]
+        for k in ("cpu", "gpu"):
+            if old.get(k) is not None and new.get(k) is not None and new[k] > old[k] + m:
+                return f"{k.upper()} {new[k]} C is warmer than the previous {old[k]} C by " \
+                    f"more than {m} C"
+        return None
 
     def _schedule(self) -> Schedule:
         recs = self.journal.records()
