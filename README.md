@@ -122,11 +122,10 @@ Pause other agent sessions and interactive work on the machine. Their CPU counts
 (limit `foreign_cpu_rate_max`, 0.05 CPU-s per second of window), so a busy session next door
 makes iterations re-queue or the gate wait.
 
-Clear swap.
-The gate and the contamination rule allow no swap traffic (`max_swap_pages = 0`). Pages
-swapped out earlier are swapped back in on touch, so clear swap before a long sweep, with
-enough free memory to take it back: `sudo swapoff -a && sudo swapon -a` (owner step; it can
-take minutes and is left out of the root helper because it can fail under memory pressure).
+Clear swap. The gate and the contamination rule allow no swap traffic
+(`max_swap_pages = 0`), and pages swapped out earlier are swapped back in on touch. With
+enough free memory to take it back: `sudo swapoff -a && sudo swapon -a`. It can take minutes
+and is left out of the root helper because it can fail under memory pressure.
 
 ## Root toggles
 
