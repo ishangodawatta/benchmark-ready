@@ -312,6 +312,8 @@ class Driver:
         self.frozen: dict[str, dict] = {}
         self.vram_ref: float | None = None
         self.last_end: float | None = None
+        self.baseline: dict | None = None
+        self.baseline_round: int | None = None
         self.gpu_lock = lease.GpuLock(prof["paths"]["gpu_lock"])
 
     def log(self, m: str) -> None:
@@ -343,12 +345,14 @@ class Driver:
             self._enter()
             sched = self._schedule()
             self._manifest()
-            self._ensure_baseline()
+            first = sched.pending()
+            self._ensure_baseline(round_=first[0]["round"] if first else None)
             while True:
                 pending = sched.pending()
                 if not pending:
                     break
                 slot = pending[0]
+                self._maybe_rebaseline(slot)
                 status = self._slot(slot)
                 rec = self.journal.append("end", slot=slot["slot"], **status)
                 sched.apply(rec)
@@ -424,15 +428,35 @@ class Driver:
         # A resumed session appends a new manifest record rather than replacing one.
         self.journal.append("manifest", **rec)
 
-    def _ensure_baseline(self) -> None:
+    def _maybe_rebaseline(self, slot: dict) -> None:
+        """Before a slot: replace a baseline that has aged past its limit (or left this
+        boot) mid-session, and start each round with a fresh one if the profile asks."""
+        if self.baseline is None:
+            return
+        new_round = self.prof["thermal"]["rebaseline_each_round"] and \
+            self.baseline_round is not None and slot["round"] != self.baseline_round
+        if new_round:
+            self._ensure_baseline(force="new round", round_=slot["round"])
+            return
+        _, why = thermal.usable_baseline(self.host, self.prof, thermal.baseline_path(self.prof))
+        if why != "ok":
+            self._ensure_baseline(force=why, round_=slot["round"])
+
+    def _ensure_baseline(self, force: str | None = None, round_: int | None = None) -> None:
+        self.baseline_round = round_ if round_ is not None else self.baseline_round
         if not self.plan["session"]["thermal"]:
             self.baseline = None
             self.journal.append("baseline", skipped="test session: thermal = false")
             self.log("thermal control skipped (test session)")
             return
         path = thermal.baseline_path(self.prof)
-        b, why = thermal.usable_baseline(self.host, self.prof, path)
-        for attempt in range(2):
+        if force:
+            b, why = None, force
+            self.log(f"re-baselining mid-session ({force})")
+        else:
+            b, why = thermal.usable_baseline(self.host, self.prof, path)
+        reason = why
+        for attempt in range(3 if force else 2):
             if b:
                 break
             self.log(f"baseline needed ({why})")
@@ -444,7 +468,7 @@ class Driver:
             raise SessionAbort(f"no valid idle baseline: {why}")
         self.baseline = b
         self.journal.append("baseline", cpu=b["cpu"], gpu=b["gpu"], fan=b.get("fan"),
-                            at=b["at"], slopes=[b.get("cpu_slope_per_min"),
+                            at=b["at"], why=reason if reason != "ok" else None, slopes=[b.get("cpu_slope_per_min"),
                                                 b.get("gpu_slope_per_min")])
 
     def _schedule(self) -> Schedule:

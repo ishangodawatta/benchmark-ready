@@ -89,6 +89,8 @@ DEFAULTS: dict = {
         "baseline_min_s": 600,
         "baseline_slope_max": 0.3,
         "baseline_max_age_s": 4 * 3600,
+        # Measure a fresh baseline at the start of every round, not only when it ages.
+        "rebaseline_each_round": False,
         "margin_c": 3.0,
         "fan_margin_rpm": 300,
         "window_s": 60,

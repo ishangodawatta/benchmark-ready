@@ -493,3 +493,58 @@ def test_live_service_restart_is_contamination(prof):
     r = driver.contamination(prof, {"assistant.service": 17.0}, {"assistant.service": 0.2},
                              [], [], [], [], [], QUIET_WINDOW)
     assert r == ["live service assistant.service restarted during the run"]
+
+
+THERMAL_PLAN = """
+[session]
+name = "thermal"
+purpose = "measure"
+rounds = 3
+seed = 5
+warmup = 0
+gate_duration_s = 60
+iteration_budget_s = 120
+
+[[config]]
+id = "a"
+workload = "dry-sleep"
+params = { seconds = 1 }
+
+[[config]]
+id = "b"
+workload = "dry-sleep"
+params = { seconds = 1 }
+"""
+
+
+def _baselines(sdir):
+    return [r for r in read_jsonl(os.path.join(sdir, "journal.jsonl"))
+            if r["kind"] == "baseline"]
+
+
+def test_rebaseline_mid_session_when_baseline_ages(machine, tmp_path):
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal={"baseline_max_age_s": 300})
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    b = _baselines(sdir)
+    assert len(b) >= 2, "an aged baseline is replaced during the session"
+    assert any(r.get("why", "").startswith("baseline is") for r in b[1:])
+
+
+def test_no_rebaseline_whilst_fresh(machine, prof, tmp_path):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    assert len(_baselines(sdir)) == 1
+
+
+def test_rebaseline_between_rounds_when_asked(machine, tmp_path):
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal={"rebaseline_each_round": True})
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    b = _baselines(sdir)
+    assert len(b) == 3 and [r.get("why") for r in b[1:]] == ["new round"] * 2
