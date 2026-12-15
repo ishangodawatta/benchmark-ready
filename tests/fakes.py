@@ -43,6 +43,8 @@ class FakeMachine(Host):
         self.write("/proc/sys/kernel/random/boot_id", BOOT + "\n")
         self.set_cpu(total=1000, idle=990)
         self.write("/proc/vmstat", "pswpin 10\npswpout 20\n")
+        self.set_disk(0, 0)
+        self.write("/sys/block/loop0/stat", "9 0 999999 0 0 0 999999 0 0 0 0\n")
         self.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 1000 kB\n"
                    "SwapFree: 1000 kB\n")
         self.write("/sys/class/hwmon/hwmon0/name", "coretemp\n")
@@ -75,6 +77,10 @@ class FakeMachine(Host):
             self.remove(f"/sys/class/hwmon/hwmon1/fan{i + 1}_input")
         for i, f in enumerate(self.fans or []):
             self.write(f"/sys/class/hwmon/hwmon1/fan{i + 1}_input", f"{int(f)}\n")
+
+    def set_disk(self, read_sectors: int, written_sectors: int) -> None:
+        self.write("/sys/block/nvme0n1/stat",
+                   f"1 0 {read_sectors} 0 1 0 {written_sectors} 0 0 0 0 0 0 0 0 0 0\n")
 
     def set_cpu(self, total: int, idle: int) -> None:
         user = total - idle

@@ -10,10 +10,21 @@ restored, and the state is cleared only when every item is back or explicitly wa
 from __future__ import annotations
 
 import os
+import re
 
 from . import lease, probe
 from .hostio import Host
 from .store import ensure_private_dir, read_json, utcnow, write_json_atomic, write_json_new
+
+
+def is_own_cgroup(marker: str | None, cg: str) -> bool:
+    """True if the cgroup belongs to one of the session's own units: the driver
+    (`<marker>.service`), its servers (`<marker>-srv-N.service`) or its dead-man. Matched
+    on whole path segments, so session s1 never exempts session s10."""
+    if not marker:
+        return False
+    pat = re.compile(re.escape(marker) + r"(-srv-\d+|-deadman)?\.service")
+    return any(pat.fullmatch(seg) for seg in cg.split("/"))
 
 
 class QuietError(RuntimeError):
@@ -93,7 +104,7 @@ class Quiet:
                    for u in self.prof["live"]["system_units"]] if cg]
         return [{"pid": pid, "comm": p["comm"]}
                 for pid, p in probe.proc_table(self.host).items()
-                if p["comm"] in names and pid != me and not (own and own in p["cgroup"])
+                if p["comm"] in names and pid != me and not is_own_cgroup(own, p["cgroup"])
                 and not any(p["cgroup"] == cg or p["cgroup"].startswith(cg + "/")
                             for cg in live)]
 

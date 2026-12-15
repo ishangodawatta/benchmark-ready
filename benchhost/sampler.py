@@ -2,8 +2,10 @@
 
 GPU values come from one long-running `nvidia-smi -lms 1000` (not a process per second).
 Each record: GPU temperature, power, SM clock, utilisation, memory and throttle reasons;
-CPU package temperature; per-core frequency summary; fans; swap pages; the cumulative CPU
-seconds of every live-service cgroup; major faults of the measured process if known.
+CPU package temperature; per-core frequency summary; system CPU idle since the previous
+sample; swap pages; the cumulative CPU seconds of every live-service cgroup; major faults of
+the measured process if known. Fans are read through the laptop's SMM interface, which
+stalls the CPU, so they are sampled only every `sensors.fan_sample_s` (0: never).
 """
 from __future__ import annotations
 
@@ -25,6 +27,8 @@ class Sampler:
         self._smi = None
         self.count = 0
         self.live = gate.live_cgroups(host, prof)
+        fs = float(prof["sensors"].get("fan_sample_s", 10))
+        self.fan_every = 0 if fs <= 0 else max(1, round(fs / interval))
 
     def _read_smi(self) -> None:
         f = probe.GPU_SAMPLE_FIELDS
@@ -51,17 +55,25 @@ class Sampler:
     def _loop(self) -> None:
         with open(self.path, "a", encoding="utf-8") as out:
             n = 0
+            prev = probe.cpu_times(self.host)
             while not self._stop.is_set():
+                cur = probe.cpu_times(self.host)
+                idle = None
+                if prev and cur and cur[0] > prev[0]:
+                    idle = round(100.0 * (cur[1] - prev[1]) / (cur[0] - prev[0]), 1)
+                prev = cur
                 rec = {
                     "t": round(self.host.now(), 3),
                     "gpu": dict(self._gpu_latest),
                     "cpu_package_c": probe.cpu_package_c(self.host, self.prof),
                     "core_mhz": probe.core_freqs_mhz(self.host),
-                    "fans_rpm": probe.fans_rpm(self.host, self.prof),
+                    "cpu_idle_pct": idle,
                     "swap_pages": probe.swap_pages(self.host),
                     "live_cpu_s": gate.cgroup_cpu(self.host, self.live),
                     "major_faults": self._major_faults(),
                 }
+                if self.fan_every and n % self.fan_every == 0:
+                    rec["fans_rpm"] = probe.fans_rpm(self.host, self.prof)
                 if n % 5 == 0:
                     rec["gpu_apps"] = probe.gpu_apps(self.host)
                 out.write(json.dumps(rec, sort_keys=True) + "\n")

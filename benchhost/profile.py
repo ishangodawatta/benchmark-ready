@@ -81,6 +81,8 @@ DEFAULTS: dict = {
         "cpu_label": "Package id 0",
         "fan_hwmon": "",
         "gpu": "nvidia",
+        # Seconds between fan reads whilst measuring (SMM reads stall the CPU); 0: never.
+        "fan_sample_s": 10,
     },
     "thermal": {
         "interval_s": 5,
@@ -100,6 +102,14 @@ DEFAULTS: dict = {
         # CPU seconds a live service may use during one measured iteration.
         "live_cpu_s_max": 1.0,
         "ollama_cpu_s_max": 0.5,
+        # Over the measured window, outside the session's own units and the live services:
+        # user-space CPU seconds in total and per process (% of one core), swap pages in
+        # plus out, and MiB read or written on physical disks. Kernel threads are recorded
+        # but not judged (the workload itself drives them).
+        "foreign_cpu_s_max": 2.0,
+        "foreign_proc_cpu_pct_max": 5.0,
+        "max_swap_pages": 0,
+        "disk_mib_max": 64,
         "retry_cap": 2,
     },
     "root": {

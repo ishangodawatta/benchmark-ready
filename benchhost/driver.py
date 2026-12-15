@@ -190,11 +190,41 @@ def recover(host: Host, prof: dict, log=print) -> int:
 # Contamination -----------------------------------------------------------------------------
 def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[str],
                   timers_before: list | None, timers_after: list | None,
-                  ollama_after: list | None, foreign_gpu: list[str]) -> list[str]:
-    """Pure: why a measured iteration is not clean (empty list = clean)."""
+                  ollama_after: list | None, foreign_gpu: list[str],
+                  window: dict | None = None) -> list[str]:
+    """Pure: why a measured iteration is not clean (empty list = clean).
+
+    `window` describes the measured window: `activity` (gate.cpu_activity with new
+    processes counted), `swap_pages`, `disk_bytes` and `throttle` (NVML reasons seen)."""
     c = prof["contamination"]
     ollama_unit = prof["live"]["ollama_unit"]
     reasons = []
+    w = window if window is not None else {}
+    act = w.get("activity")
+    if act is None:
+        reasons.append("foreign CPU unreadable")
+    else:
+        for x in act["foreign"]:
+            if x["pct"] > c["foreign_proc_cpu_pct_max"]:
+                reasons.append(f"foreign process {x['comm']}({x['pid']}) used {x['cpu_s']} "
+                               f"CPU-s ({x['pct']}% of a core)")
+        if act["foreign_cpu_s"] > c["foreign_cpu_s_max"]:
+            top = ", ".join(f"{x['comm']}({x['pid']})" for x in act["foreign"][:5])
+            reasons.append(f"foreign processes used {act['foreign_cpu_s']} CPU-s "
+                           f"(limit {c['foreign_cpu_s_max']}): {top}")
+    sw = w.get("swap_pages")
+    if sw is None:
+        reasons.append("swap activity unreadable")
+    elif sw > c["max_swap_pages"]:
+        reasons.append(f"swap: {sw} pages in or out during the run")
+    db = w.get("disk_bytes")
+    if db is None:
+        reasons.append("disk I/O unreadable")
+    elif db > c["disk_mib_max"] * 2 ** 20:
+        reasons.append(f"disk I/O: {db / 2 ** 20:.0f} MiB during the run "
+                       f"(limit {c['disk_mib_max']})")
+    for name in w.get("throttle") or []:
+        reasons.append(f"GPU throttled ({name}) during the run")
     for k, a in live_after.items():
         b = live_before.get(k)
         if a is None or b is None:
@@ -455,27 +485,54 @@ class Driver:
             live = gate.live_cgroups(self.host, self.prof)
             result["snapshot_before"] = probe.snapshot(self.host, self.prof)
             tb, lb = probe.timers(self.host), gate.cgroup_cpu(self.host, live)
+            p0, sw0, d0 = (probe.proc_table(self.host), probe.swap_pages(self.host),
+                           probe.disk_bytes(self.host))
             sampler = Sampler(self.host, self.prof, os.path.join(idir, "samples.jsonl"),
                               pid_fn=w.pid).start()
             t0 = self.host.monotonic()
             m = w.measure()
             result["measure_s"] = self.host.monotonic() - t0
+            p1, sw1, d1 = (probe.proc_table(self.host), probe.swap_pages(self.host),
+                           probe.disk_bytes(self.host))
             sampler.stop()
             la, ta = gate.cgroup_cpu(self.host, live), probe.timers(self.host)
             result["snapshot_after"] = probe.snapshot(self.host, self.prof)
             result.update(m)
             own = gate.own_marker(self.prof, self.session)
-            procs = probe.proc_table(self.host)
-            foreign = []
+            live_paths = {v for v in live.values() if v}
+            hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+            act = gate.cpu_activity(p0, p1, hz, max(result["measure_s"], 1e-3), own,
+                                    live_paths, count_new=True)
+            window = {"activity": act,
+                      "swap_pages": None if sw0 is None or sw1 is None else sw1 - sw0,
+                      "disk_bytes": None if d0 is None or d1 is None else d1 - d0}
+            foreign, seen_bits, cap_samples, gpu_samples = [], 0, 0, 0
             for line in read_jsonl(os.path.join(idir, "samples.jsonl")):
                 for a in line.get("gpu_apps") or []:
-                    cg = procs.get(a["pid"], {}).get("cgroup", "")
-                    if own not in cg and not any(cg.startswith(v) for v in live.values() if v):
+                    cg = p1.get(a["pid"], {}).get("cgroup", "")
+                    if not gate.is_own_cgroup(own, cg) and not any(
+                            cg == v or cg.startswith(v + "/") for v in live_paths):
                         foreign.append(f"{a['name']}({a['pid']})")
+                bits = probe.clock_event_bits(
+                    (line.get("gpu") or {}).get("clocks_event_reasons_active"))
+                if bits is not None:
+                    gpu_samples += 1
+                    seen_bits |= bits
+                    cap_samples += bool(bits & probe.SW_POWER_CAP)
+            window["throttle"] = [n for b, n in probe.THROTTLE_BITS.items() if seen_bits & b]
+            result["window"] = {"foreign_cpu_s": act["foreign_cpu_s"],
+                                "foreign": act["foreign"][:20],
+                                "kernel_cpu_s": round(act["kernel_ticks"] / hz, 3),
+                                "own_cpu_s": round(act["own_ticks"] / hz, 3),
+                                "swap_pages": window["swap_pages"],
+                                "disk_bytes": window["disk_bytes"],
+                                "gpu_clock_event_bits": hex(seen_bits),
+                                "sw_power_cap_fraction": round(cap_samples / gpu_samples, 3)
+                                if gpu_samples else None}
             reasons = contamination(self.prof, lb, la, self.q.check(), tb, ta,
                                     probe.ollama_loaded(self.host,
                                                         self.prof["live"]["ollama_url"]),
-                                    sorted(set(foreign)))
+                                    sorted(set(foreign)), window)
             result["live_cpu_s"] = {k: (None if la.get(k) is None or lb.get(k) is None
                                         else round(la[k] - lb[k], 3)) for k in la}
             result["samples"] = sampler.count

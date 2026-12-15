@@ -125,6 +125,124 @@ def test_type_error_in_workload_is_an_iteration_failure(machine, prof, tmp_path,
     assert Quiet(machine, prof).state() is None
 
 
+def _during_measure(monkeypatch, fn):
+    """Run `fn(machine)` inside every dry-cpu measurement."""
+    real = workloads.DryCpu.measure
+
+    def measure(self):
+        fn(self.host)
+        return real(self)
+    monkeypatch.setattr(workloads.DryCpu, "measure", measure)
+
+
+def _cpu_ends(sdir):
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    ends = [r for r in recs if r["kind"] == "end"]
+    return [e for e in ends if e["status"] != "clean"], recs
+
+
+def test_foreign_cpu_during_measurement_contaminates(machine, prof, tmp_path, monkeypatch):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    machine.add_proc(7000, "compiler", 0, "/user.slice/user-1000.slice/session-2.scope")
+    state = {"ticks": 0}
+
+    def burn(m):  # a foreign process uses a whole core across the window
+        state["ticks"] += 100000
+        m.add_proc(7000, "compiler", state["ticks"], "/user.slice/user-1000.slice/session-2.scope")
+    _during_measure(monkeypatch, burn)
+    assert drive(machine, prof, sdir) == 0
+    bad, recs = _cpu_ends(sdir)
+    assert bad and all(e["status"] == "contaminated" for e in bad)
+    assert any("compiler(7000)" in x for e in bad for x in e["reasons"])
+    assert any(r["kind"] == "requeue" for r in recs)
+
+
+def test_new_foreign_process_during_measurement_contaminates(machine, prof, tmp_path,
+                                                             monkeypatch):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    pids = iter(range(7100, 7200))
+
+    def spawn(m):  # started and ran within the window: no "before" reading
+        m.add_proc(next(pids), "indexer", 100000, "/user.slice/x.scope")
+    _during_measure(monkeypatch, spawn)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("indexer" in x for e in bad for x in e["reasons"])
+
+
+def test_own_and_live_cpu_during_measurement_is_clean(machine, prof, tmp_path, monkeypatch):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    own = "/user.slice/user-1000.slice/user@1000.service/app.slice/" \
+          "bench-20260101T000000Z-dry.service"
+    state = {"ticks": 0}
+
+    def burn(m):
+        state["ticks"] += 100000
+        m.add_proc(7200, "python3", state["ticks"], own)
+    _during_measure(monkeypatch, burn)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad == []
+
+
+def test_session_with_similar_name_is_not_own(machine, prof, tmp_path, monkeypatch):
+    """Own processes are matched by exact unit name, not by a substring."""
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    other = "/user.slice/user-1000.slice/user@1000.service/app.slice/" \
+            "bench-20260101T000000Z-dry2.service"
+    state = {"ticks": 0}
+
+    def burn(m):
+        state["ticks"] += 100000
+        m.add_proc(7300, "python3", state["ticks"], other)
+    _during_measure(monkeypatch, burn)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("python3(7300)" in x for e in bad for x in e["reasons"])
+
+
+def test_swap_during_measurement_contaminates(machine, prof, tmp_path, monkeypatch):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    state = {"n": 30}
+
+    def swap(m):
+        state["n"] += 50
+        m.write("/proc/vmstat", f"pswpin 10\npswpout {state['n']}\n")
+    _during_measure(monkeypatch, swap)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("swap" in x for e in bad for x in e["reasons"])
+
+
+def test_disk_io_during_measurement_contaminates(machine, prof, tmp_path, monkeypatch):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    state = {"s": 0}
+
+    def io(m):
+        state["s"] += 1_000_000  # ~490 MiB written
+        m.set_disk(0, state["s"])
+    _during_measure(monkeypatch, io)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("disk" in x for e in bad for x in e["reasons"])
+
+
+def test_samples_record_system_idle(machine, prof, tmp_path):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    assert drive(machine, prof, sdir) == 0
+    it = os.path.join(sdir, "iterations")
+    lines = [json.loads(x) for d in os.listdir(it)
+             for x in open(os.path.join(it, d, "samples.jsonl"))]
+    assert lines and all("cpu_idle_pct" in x for x in lines)
+
+
 def test_resume_after_kill_mid_iteration(machine, prof, tmp_path):
     ticking(machine)
     sdir = make_session(prof, tmp_path)
@@ -169,6 +287,53 @@ def test_stop_signal_restores(machine, prof, tmp_path, monkeypatch):
     assert Quiet(machine, prof).state() is None
 
 
+QUIET_WINDOW = {"activity": {"foreign": [], "foreign_cpu_s": 0.0}, "swap_pages": 0,
+                "disk_bytes": 0, "throttle": []}
+
+
+def test_window_unreadable_is_contamination(prof):
+    r = driver.contamination(prof, {}, {}, [], [], [], [], [], None)
+    assert set(r) == {"foreign CPU unreadable", "swap activity unreadable",
+                      "disk I/O unreadable"}
+
+
+def test_window_rules(prof):
+    w = {"activity": {"foreign": [{"comm": "a", "pid": 1, "cpu_s": 0.4, "pct": 4.0},
+                                  {"comm": "b", "pid": 2, "cpu_s": 0.1, "pct": 9.0}],
+                      "foreign_cpu_s": 2.5},
+         "swap_pages": 3, "disk_bytes": 65 * 2 ** 20, "throttle": ["hw-thermal"]}
+    r = driver.contamination(prof, {}, {}, [], [], [], [], [], w)
+    assert any("b(2)" in x and "9.0%" in x for x in r)
+    assert not any(x.startswith("foreign process a(1)") for x in r)
+    assert any("2.5 CPU-s" in x for x in r)
+    assert any("swap: 3" in x for x in r)
+    assert any("disk I/O: 65 MiB" in x for x in r)
+    assert "GPU throttled (hw-thermal) during the run" in r
+
+
+def test_cpu_activity_splits_own_live_kernel_foreign():
+    from benchhost import gate
+    own = "/a/bench-s1.service"
+    p0 = {10: {"comm": "x", "ticks": 0, "cgroup": own, "ppid": 1},
+          11: {"comm": "kworker", "ticks": 0, "cgroup": "/", "ppid": 2},
+          12: {"comm": "svc", "ticks": 0, "cgroup": "/live/a.service", "ppid": 1},
+          13: {"comm": "f", "ticks": 0, "cgroup": "/u/s.scope", "ppid": 1}}
+    p1 = {k: dict(v, ticks=100) for k, v in p0.items()}
+    p1[14] = {"comm": "new", "ticks": 50, "cgroup": "/u/t.scope", "ppid": 1}
+    a = gate.cpu_activity(p0, p1, 100, 10.0, "bench-s1", {"/live/a.service"}, count_new=True)
+    assert (a["own_ticks"], a["live_ticks"], a["kernel_ticks"]) == (100, 100, 100)
+    assert a["foreign_cpu_s"] == 1.5
+    assert [x["comm"] for x in a["foreign"]] == ["f", "new"]
+    b = gate.cpu_activity(p0, p1, 100, 10.0, "bench-s1", {"/live/a.service"}, count_new=False)
+    assert b["foreign_cpu_s"] == 1.0
+
+
+def test_clock_event_bits():
+    from benchhost import probe
+    assert probe.clock_event_bits("0x0000000000000084") == 0x84
+    assert probe.clock_event_bits("[N/A]") is None and probe.clock_event_bits(None) is None
+
+
 def test_contamination_rule():
     import tempfile
 
@@ -176,10 +341,12 @@ def test_contamination_rule():
     prof = make_profile(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
     before = {"assistant.service": 1.0, "ollama.service": 5.0}
     assert driver.contamination(prof, before, {"assistant.service": 1.5,
-                                               "ollama.service": 5.1}, [], [], [], [], []) == []
+                                               "ollama.service": 5.1}, [], [], [], [], [],
+                                QUIET_WINDOW) == []
     r = driver.contamination(prof, before, {"assistant.service": 3.0, "ollama.service": 6.0},
                              ["x"], [{"unit": "t", "user": False, "last": 1}],
-                             [{"unit": "t", "user": False, "last": 2}], ["m"], ["g(1)"])
+                             [{"unit": "t", "user": False, "last": 2}], ["m"], ["g(1)"],
+                             QUIET_WINDOW)
     assert len(r) == 6
     assert driver.contamination(prof, before, {"assistant.service": None,
                                                "ollama.service": 5.0}, [], [], [], [], [])
@@ -289,10 +456,10 @@ def test_test_session_without_thermal(machine, prof, tmp_path):
 def test_own_deadman_firing_is_not_contamination(prof):
     t0 = [{"unit": "bench-x-deadman.timer", "user": True, "last": 1}]
     t1 = [{"unit": "bench-x-deadman.timer", "user": True, "last": 2}]
-    assert driver.contamination(prof, {}, {}, [], t0, t1, [], []) == []
+    assert driver.contamination(prof, {}, {}, [], t0, t1, [], [], QUIET_WINDOW) == []
 
 
 def test_live_service_restart_is_contamination(prof):
     r = driver.contamination(prof, {"assistant.service": 17.0}, {"assistant.service": 0.2},
-                             [], [], [], [], [])
+                             [], [], [], [], [], QUIET_WINDOW)
     assert r == ["live service assistant.service restarted during the run"]

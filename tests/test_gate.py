@@ -158,3 +158,14 @@ def test_live_service_restart_waits(machine, prof):
     advance(machine, live={"/user.slice/app.slice/assistant.service": 0.1})
     r = run(machine, prof, q)
     assert r["verdict"] == "wait" and any("restarted" in x for x in r["reasons"])
+
+
+def test_similar_session_name_is_not_exempt(machine, prof):
+    """Own processes are matched by exact unit name: session s1 does not exempt s10."""
+    from benchhost import gate
+    assert gate.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1.service")
+    assert gate.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1-srv-3.service")
+    assert gate.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1-deadman.service")
+    assert not gate.is_own_cgroup("bench-s1", "/u/app.slice/bench-s10.service")
+    assert not gate.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1-x.service")
+    assert not gate.is_own_cgroup("bench-s1", "/u/app.slice/other.service")

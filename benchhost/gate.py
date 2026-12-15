@@ -16,7 +16,7 @@ import os
 
 from . import probe
 from .hostio import Host
-from .quiet import Quiet
+from .quiet import Quiet, is_own_cgroup  # noqa: F401 - re-exported
 
 PASS, WAIT, ABORT = "pass", "wait", "abort"
 EXIT = {PASS: 0, WAIT: 75, ABORT: 2}
@@ -42,6 +42,43 @@ def cgroup_cpu(host: Host, cgs: dict[str, str | None]) -> dict[str, float | None
 
 def own_marker(prof: dict, session: str) -> str:
     return f"{prof['units']['prefix']}-{session}"
+
+
+def is_kernel_thread(pid: int, p: dict) -> bool:
+    return pid == 2 or p.get("ppid") == 2
+
+
+def cpu_activity(p0: dict, p1: dict, hz: float, dt: float, marker: str | None,
+                 live_paths: set[str], count_new: bool) -> dict:
+    """Pure: CPU use between two process tables, split into own, live, kernel and foreign.
+    With count_new, a process absent from p0 counts with all its ticks (it started within
+    the window)."""
+    out = {"own_ticks": 0, "live_ticks": 0, "kernel_ticks": 0, "foreign_ticks": 0,
+           "foreign": []}
+    for pid, p in p1.items():
+        before = p0.get(pid)
+        if before is not None and before["comm"] != p["comm"]:
+            before = None  # pid reused
+        if before is None and not count_new:
+            continue
+        d = p["ticks"] - (before["ticks"] if before else 0)
+        if d <= 0:
+            continue
+        cg = p["cgroup"]
+        if is_own_cgroup(marker, cg):
+            out["own_ticks"] += d
+        elif any(cg == lp or cg.startswith(lp + "/") for lp in live_paths):
+            out["live_ticks"] += d
+        elif is_kernel_thread(pid, p):
+            out["kernel_ticks"] += d
+            out["kernel"] = out.get("kernel", []) + [(p["comm"], pid, d / hz)]
+        else:
+            out["foreign_ticks"] += d
+            out["foreign"].append({"comm": p["comm"], "pid": pid, "cpu_s": round(d / hz, 3),
+                                   "pct": round(100.0 * d / hz / dt, 1)})
+    out["foreign"].sort(key=lambda x: -x["cpu_s"])
+    out["foreign_cpu_s"] = round(out["foreign_ticks"] / hz, 3)
+    return out
 
 
 def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str | None,
@@ -107,25 +144,19 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     dt = max(host.monotonic() - t0, 1e-3)
 
     def is_own(cg: str) -> bool:
-        return bool(marker) and marker in cg
+        return is_own_cgroup(marker, cg)
 
     def is_live(cg: str) -> bool:
         return any(cg == lp or cg.startswith(lp + "/") for lp in live_paths)
 
-    own_ticks = 0
-    busy = []
-    for pid, p in p1.items():
-        before = p0.get(pid)
-        if before is None or before["comm"] != p["comm"]:
-            continue
-        pct = 100.0 * (p["ticks"] - before["ticks"]) / hz / dt
-        if is_own(p["cgroup"]):
-            own_ticks += p["ticks"] - before["ticks"]
-            continue
-        if is_live(p["cgroup"]):
-            continue
-        if pct > g["max_proc_cpu_pct"]:
-            busy.append(f"{p['comm']}({pid}) {pct:.0f}%")
+    act = cpu_activity(p0, p1, hz, dt, marker, live_paths, count_new=False)
+    own_ticks = act["own_ticks"]
+    # The gate judges kernel threads too: before a measurement nothing should make them busy.
+    busy = [f"{x['comm']}({x['pid']}) {x['pct']:.0f}%" for x in act["foreign"]
+            if x["pct"] > g["max_proc_cpu_pct"]]
+    for comm, pid, cpu_s in act.get("kernel", []):
+        if 100.0 * cpu_s / dt > g["max_proc_cpu_pct"]:
+            busy.append(f"{comm}({pid}) {100.0 * cpu_s / dt:.0f}%")
     if busy:
         add(WAIT, "busy processes: " + ", ".join(busy[:10]))
     forbidden = sorted({p["comm"] for p in p1.values() if p["comm"] in g["forbidden_comm"]})

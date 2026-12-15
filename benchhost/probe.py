@@ -183,6 +183,38 @@ def swap_pages(host: Host) -> int | None:
     return v["pswpin"] + v["pswpout"] if len(v) == 2 else None
 
 
+def disk_bytes(host: Host) -> int | None:
+    """Bytes read plus written on whole physical disks since boot (/sys/block/*/stat).
+    Device-mapper, md, loop, RAM and zram devices are skipped: they would count the same
+    I/O twice or are not disks."""
+    total, seen = 0, False
+    for st in host.glob("/sys/block/*/stat"):
+        dev = st.split("/")[-2]
+        if dev.startswith(("loop", "ram", "zram", "dm-", "md", "sr")):
+            continue
+        v = (host.read(st) or "").split()
+        if len(v) < 7:
+            continue
+        total += (int(v[2]) + int(v[6])) * 512
+        seen = True
+    return total if seen else None
+
+
+# NVML clock-event reasons that mean the GPU was held back by heat or a hardware power
+# limit. 0x4 (software power cap) is the normal steady state of a laptop GPU at full load,
+# so it is recorded but not judged.
+THROTTLE_BITS = {0x8: "hw-slowdown", 0x40: "sw-thermal", 0x80: "hw-thermal",
+                 0x100: "hw-power-brake"}
+SW_POWER_CAP = 0x4
+
+
+def clock_event_bits(raw: str | None) -> int | None:
+    try:
+        return int(raw, 16) if raw else None
+    except ValueError:
+        return None
+
+
 def loadavg(host: Host) -> list[float] | None:
     s = host.read("/proc/loadavg")
     return [float(x) for x in s.split()[:3]] if s else None
