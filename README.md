@@ -28,7 +28,13 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   health; runtime-masked user units; panel brightness and volume; root toggles), stops CI
   runners only when idle (re-checked immediately before each stop), and restores per item,
   best effort, in dependency order, waiting for each container's recorded health. The state
-  is cleared only when every item is back or waived (`off --waive NAME`).
+  is cleared only when every item is back or waived (`off --waive NAME`); a container that
+  returns with worse health than it had counts as not back. Brightness and volume that
+  cannot be set (no graphical session, for example after a reboot before login) stay
+  pending in `display-pending.json` and are applied by boot recovery once someone logs in,
+  or by the next `quiet off` or `quiet on`. Other benchmark processes are never killed:
+  bench mode is refused whilst one runs and the driver waits. Root toggles are recorded as
+  pending before the helper runs, and restore resets every recorded toggle.
   A runtime mask has no effect on a unit whose file is in the user's config directory
   (that directory outranks `/run`); such a unit is stopped instead, recorded as
   `stopped_only`, and kept stopped by reconcile and the gate.
@@ -46,12 +52,18 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
 - **thermal** (`benchhost/thermal.py`): the only definition of "cool". Rolling median of the
   CPU package, GPU within margin and not still falling fast, fans within margin, K
   consecutive passes and a minimum gap. A missing value is never cool; a timeout re-baselines
-  and re-queues the iteration.
-- **sampler** (`benchhost/sampler.py`): 1 Hz series per iteration, including throttle reasons
-  and the CPU seconds of every live-service cgroup.
+  and re-queues the iteration. A baseline that passes its maximum age is replaced before the
+  next slot; `thermal.rebaseline_each_round` starts every round with a fresh one.
+- **sampler** (`benchhost/sampler.py`): 1 Hz series per iteration, including throttle reasons,
+  system CPU idle and the CPU seconds of every live-service cgroup. Fans are read through
+  the SMM interface, which stalls the CPU, so only every `sensors.fan_sample_s`.
 - **workloads** (`benchhost/workloads.py`): `dry-sleep`, `dry-cpu`, `command` (any external
-  measurement printing JSON) and `llama-server` (frozen offload flags, transient unit bound to
-  the driver, uncounted warm-up, reload figure with page-cache residency, optional cold start).
+  measurement printing JSON) and `llama-server` (flags must contain `--fit off`, `-ngl`, `-c`
+  and any MoE override in full; transient unit bound to the driver; refuses a port already in
+  use and checks `/props` reports the planned model and context; uncounted warm-up; every
+  request's `prompt_n` and `predicted_n` must match the plan; reload figure with page-cache
+  residency, optional cold start; full argv, build options and the llama-fit-params output
+  recorded).
 - **driver** (`benchhost/driver.py`): plan, order, journal, retries, contamination rule and
   manifest. **aggregate** (`benchhost/aggregate.py`): per-launch medians, then mean, SD,
   min-max and every value across launches; exclusions counted by reason.
@@ -62,13 +74,20 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
 `ExecStopPost=… quiet off --token …`, so the machine is restored after any exit of the
 driver, SIGKILL included. The driver also arms `<prefix>-<session>-deadman.timer`, which
 every minute restores if the driver is gone and stops it if it misses its per-iteration
-deadline. A reboot is covered by the recovery user unit.
+deadline. A reboot is covered by the recovery user unit. A manual `quiet on` needs
+`--max DURATION` and arms the same kind of timer, which restores once the duration passes or
+the owning process has gone.
 
 For each slot of the plan (randomised complete blocks, seed recorded; `design = "abba"` for
 two-arm infrastructure toggles): reconcile the quiet state, apply the configuration's root
 toggles, cool down, gate, launch, warm up (uncounted), snapshot, sample, measure, snapshot,
 then judge contamination: live-service CPU above the limit, any Ollama activity or loaded
-model, drift of the quiet state, a timer that fired, a foreign GPU process. A contaminated or
+model, drift of the quiet state, a timer that fired, a foreign GPU process, and over the
+measured window a foreign process above the gate's busy limit (including one started during
+the window), foreign CPU-s in total, any swap page, disk traffic above the limit, or GPU
+thermal or hardware throttling (the software power cap, normal at full load on a laptop, is
+recorded but not judged). Kernel threads are recorded but not judged, as the workload drives
+them. The session's own processes are recognised by exact unit name. A contaminated or
 failed iteration is kept on disk, excluded from figures and re-queued at the end of its round,
 up to the retry cap.
 
@@ -82,7 +101,16 @@ Results go to `<results_dir>/<session>/`: `plan.toml`, `journal.jsonl` (append-o
 record; resume replays it), `iterations/slotNNN-NNNN/` (never reused; `result.json`,
 `samples.jsonl`), `frozen-<config>.json`, `driver.log` and `aggregates/<time>/`.
 `public.*` is built from an allow-list (counts instead of container names, no paths, model
-identity from the Hugging Face cache layout) and checked for the home directory.
+identity from the Hugging Face cache layout) and checked for the home directory. It is marked
+publishable only for a complete `measure` or `one-off` session whose every planned repeat is
+clean, run from a committed harness; otherwise it lists why not.
+
+### Before a sweep: clear swap
+
+The gate and the contamination rule allow no swap traffic (`max_swap_pages = 0`). Pages
+swapped out earlier are swapped back in on touch, so clear swap before a long sweep, with
+enough free memory to take it back: `sudo swapoff -a && sudo swapon -a` (owner step; it can
+take minutes and is left out of the root helper because it can fail under memory pressure).
 
 ## Root toggles
 
