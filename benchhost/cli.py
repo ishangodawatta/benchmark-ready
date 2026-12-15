@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -14,6 +15,21 @@ from .quiet import Quiet, QuietError
 
 def _log(m: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} bench: {m}", file=sys.stderr, flush=True)
+
+
+MAX_MANUAL_S = 24 * 3600
+
+
+def parse_duration(text: str) -> int:
+    """'90m', '2h', '1h30m', '45s' or plain seconds; between 1 s and 24 h."""
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", text.strip())
+    if not text.strip() or not m:
+        raise ValueError(f"not a duration: {text!r}")
+    h, mi, s = (int(x) if x else 0 for x in m.groups())
+    secs = h * 3600 + mi * 60 + s
+    if not 0 < secs <= MAX_MANUAL_S:
+        raise ValueError(f"duration must be between 1 s and 24 h, not {text!r}")
+    return secs
 
 
 def build() -> argparse.ArgumentParser:
@@ -34,6 +50,8 @@ def build() -> argparse.ArgumentParser:
     q.add_argument("--waive", nargs="*", default=[],
                    help="off: items (container or unit names) that may stay unrestored")
     q.add_argument("--reason", default="manual")
+    q.add_argument("--max", help="manual on (required): restore after this long, e.g. 2h; "
+                   "a dead-man timer also restores if the owner process goes away")
 
     g = sub.add_parser("gate", help="is the machine quiet? exit 0 pass, 75 wait, 2 abort")
     g.add_argument("--token")
@@ -68,6 +86,10 @@ def build() -> argparse.ArgumentParser:
     dm.add_argument("--session-dir", required=True)
     dm.add_argument("--token", required=True)
     dm.add_argument("--unit", required=True)
+    dmm = sub.add_parser("deadman-manual", help=argparse.SUPPRESS)
+    dmm.add_argument("--token", required=True)
+    dmm.add_argument("--session", required=True)
+    dmm.add_argument("--deadline", type=float, required=True)
     return ap
 
 
@@ -141,6 +163,9 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
         elif args.cmd == "deadman":
             return driver.deadman(host, prof, args.session_dir, args.token, args.unit,
                                   log=_log)
+        elif args.cmd == "deadman-manual":
+            return driver.manual_deadman(host, prof, args.token, args.session, args.deadline,
+                                         log=_log)
     except (QuietError, lease.LeaseError, aggregate.LeakError) as e:
         _log(str(e))
         return 3
@@ -155,15 +180,33 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
         out({"deviations": dev})
         return 1 if dev else 0
     elif args.action == "on":
+        try:
+            max_s = parse_duration(args.max or "")
+        except ValueError as e:
+            _log(f"quiet on needs --max DURATION (e.g. 2h): {e}")
+            return 2
         token = lease.new_token()
-        session = f"manual-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+        session = f"manual-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(host.now()))}"
         owner = lease.owner_for_pid(host, args.owner_pid or os.getppid(), token, session)
+        deadline = host.now() + max_s
         q.on(owner)
+        try:
+            driver.arm_manual_deadman(host, prof, args.profile, token, session, deadline)
+        except BaseException as e:
+            _log("cannot arm the dead-man timer; restoring")
+            q.off(token=token, reason="dead-man not armed")
+            if isinstance(e, driver.SessionAbort):
+                raise QuietError(str(e)) from e
+            raise
         out({"token": token, "session": session, "owner_pid": owner["pid"],
+             "until": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(deadline)),
              "note": "end with: quiet off --token TOKEN"})
     elif args.action == "off":
-        return 0 if q.off(token=args.token, force=args.force, waive=args.waive,
-                          reason=args.reason) else 1
+        st = q.state()
+        ok = q.off(token=args.token, force=args.force, waive=args.waive, reason=args.reason)
+        if ok and st and str(st["owner"].get("session", "")).startswith("manual-"):
+            driver.disarm_deadman(host, prof, st["owner"]["session"])
+        return 0 if ok else 1
     elif args.action == "reconcile":
         out({"deviations": q.reconcile(args.token)})
     return 0

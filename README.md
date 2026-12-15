@@ -13,7 +13,7 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
 | Command | What it does |
 |---|---|
 | `probe`, `identity` | Read-only snapshot of sensors, GPU, memory, containers; software and platform identity |
-| `quiet on/off/status/check/reconcile` | Bench mode by hand (`on` prints the lease token that `off` needs) |
+| `quiet on --max 2h`, `quiet off/status/check/reconcile` | Bench mode by hand. `on` needs `--max` and prints the lease token that `off` needs; a dead-man timer restores after `--max` or once the owning shell has gone |
 | `baseline [--seconds N]` | Idle baseline, at least 600 s, accepted only when the last third is flat |
 | `cooldown` | Wait until cool against the baseline; fails closed on missing sensors |
 | `gate [--duration S] [--wait S]` | Quiet-state check: exit 0 pass, 75 wait, 2 abort |

@@ -135,6 +135,38 @@ def arm_deadman(host: Host, prof: dict, profile_path, sdir: str, token: str,
         raise SessionAbort(f"cannot arm the dead-man timer: {r.err.strip()}")
 
 
+def arm_manual_deadman(host: Host, prof: dict, profile_path, token: str, session: str,
+                       deadline: float) -> None:
+    """Manual bench mode: every minute, restore if the owner process has gone or the
+    maximum duration has passed."""
+    n = unit_names(prof, session)
+    argv = ["systemd-run", "--user", f"--unit={n['deadman']}", "--quiet",
+            "--on-active=60", "--on-unit-active=60", "--timer-property=AccuracySec=5s",
+            *_py(profile_path), "deadman-manual", "--token", token, "--session", session,
+            "--deadline", str(int(deadline))]
+    r = host.run(argv, timeout=60)
+    if not r.ok:
+        raise SessionAbort(f"cannot arm the dead-man timer: {r.err.strip()}")
+
+
+def manual_deadman(host: Host, prof: dict, token: str, session: str, deadline: float,
+                   log=print) -> int:
+    q = Quiet(host, prof, log)
+    st = q.state()
+    if st is None or st["owner"].get("token") != token:
+        log("dead-man: manual bench mode is over; disarming")
+        disarm_deadman(host, prof, session)
+        return 0
+    if lease.owner_alive(host, st["owner"], st.get("boot_id")) and host.now() < deadline:
+        return 0
+    why = "maximum duration passed" if host.now() >= deadline else "owner process gone"
+    log(f"dead-man: {why}; restoring manual bench mode")
+    if q.off(token=token, reason=f"dead-man: {why}"):
+        disarm_deadman(host, prof, session)
+        return 0
+    return 1
+
+
 def disarm_deadman(host: Host, prof: dict, session: str) -> None:
     host.run(["systemctl", "--user", "stop", f"{unit_names(prof, session)['deadman']}.timer"])
 
