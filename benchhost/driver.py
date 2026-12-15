@@ -20,7 +20,7 @@ from . import gate, lease, probe, thermal
 from . import plan as plan_mod
 from .hostio import Host
 from .journal import CLEAN, Journal, Schedule, initial_order
-from .quiet import Quiet
+from .quiet import Quiet, QuietError
 from .sampler import Sampler
 from .store import (
     ensure_private_dir,
@@ -261,7 +261,7 @@ class Driver:
                                          poll=5):
                 raise SessionAbort("GPU benchmark lock held by another tool")
             heartbeat(self.sdir, self.prof["containers"]["ci_wait_max_s"] + 900, "quiet on")
-            self.q.on(lease.owner_for_unit(self.unit, self.token, self.session))
+            self._enter()
             sched = self._schedule()
             self._manifest()
             self._ensure_baseline()
@@ -305,6 +305,21 @@ class Driver:
             except Exception as e:  # noqa: BLE001 - ExecStopPost and the dead-man retry
                 self.log(f"restore error {e!r}; ExecStopPost and the dead-man will retry")
             self.gpu_lock.release()
+
+    def _enter(self) -> None:
+        """quiet on, retried whilst it is refused for a transient reason (for example another
+        session's short-lived container); nothing has been changed when it refuses."""
+        waited = 0.0
+        while True:
+            try:
+                self.q.on(lease.owner_for_unit(self.unit, self.token, self.session))
+                return
+            except QuietError as e:
+                if waited >= self.prof["gate"]["wait_max_s"]:
+                    raise SessionAbort(f"cannot enter bench mode: {e}") from e
+                self.log(f"bench mode refused ({e}); retrying")
+                self.host.sleep(self.prof["gate"]["poll_s"])
+                waited += self.prof["gate"]["poll_s"]
 
     def _manifest(self) -> None:
         st = self.q.state() or {}

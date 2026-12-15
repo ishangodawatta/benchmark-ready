@@ -239,3 +239,20 @@ def test_launch_builds_unit_with_stop_post_restore(machine, prof, tmp_path):
                 and run[i + 1].startswith("ExecStopPost="))
     assert "quiet off --token" in post and "stop-post" in post
     assert os.stat(info["dir"]).st_mode & 0o777 == 0o700
+
+
+def test_driver_waits_for_transient_refusal(machine, prof, tmp_path):
+    ticking(machine)
+    machine.add_container("c" * 64, "adhoc-build", None, "x")
+    hook = machine.on_sleep
+    state = {"n": 0}
+
+    def gone_later(t):
+        hook(t)
+        state["n"] += 1
+        if state["n"] == 3:
+            machine.containers.pop("c" * 64, None)
+    machine.on_sleep = gone_later
+    sdir = make_session(prof, tmp_path)
+    assert drive(machine, prof, sdir) == 0
+    assert "c" * 64 not in machine.containers  # never stopped by us, it ended on its own
