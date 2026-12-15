@@ -1,0 +1,156 @@
+"""Host profile: everything machine-specific (containers, units, sensors, thresholds).
+
+The tools contain no names of a particular machine; a profile supplies them. Unknown keys
+are an error, so a typo cannot silently disable a check.
+"""
+from __future__ import annotations
+
+import copy
+import os
+import tomllib
+
+DEFAULTS: dict = {
+    "paths": {
+        "state_dir": "~/.local/state/bench-host",
+        "results_dir": "~/bench-results/host",
+        # Shared with any other GPU benchmark tooling on the machine: held for a whole session.
+        "gpu_lock": "~/.local/state/bench-host/gpu-bench.lock",
+        # Files whose presence means another tool has the machine in bench mode.
+        "foreign_state": [],
+    },
+    "units": {
+        # Prefix for transient systemd --user units (driver, dead-man timer, servers).
+        "prefix": "bench",
+        # Runtime-masked (blocks D-Bus activation; disappears at reboot), restarted after.
+        "mask_runtime": [],
+        # Must already be masked permanently; the gate flags them if not.
+        "expect_masked": [],
+    },
+    "containers": {
+        "stop_projects": [],
+        "ci_projects": [],
+        "keep_projects": [],
+        # What to do with a running container in none of the lists: "refuse" or "stop".
+        "unknown": "refuse",
+        "ci_listener": "Runner.Listener",
+        "ci_worker": "Runner.Worker",
+        "ci_wait_max_s": 1800,
+        "ci_poll_s": 15,
+        "stop_timeout_s": 30,
+        "health_wait_s": 240,
+    },
+    "live": {
+        # Never stopped; may exist, must be idle. User units, system units, compose projects.
+        "user_units": [],
+        "system_units": [],
+        "projects": [],
+        "idle_cpu_pct": 2.0,
+        # Live Ollama: must have no model loaded; any activity during a run contaminates it.
+        "ollama_url": "",
+        "ollama_unit": "",
+    },
+    "display": {
+        "backlight": "",
+        "brightness": 0,
+        "volume": 0.0,
+    },
+    "other_bench": {
+        # Exact process names (comm) of benchmark programs not started by this session.
+        "comm": [],
+        # "refuse" (bench mode is not entered) or "kill" (SIGTERM, then SIGKILL; recorded).
+        "action": "refuse",
+    },
+    "gate": {
+        "sample_s": 10,
+        "min_idle_pct": 90.0,
+        "max_proc_cpu_pct": 5.0,
+        "vram_tolerance_mib": 64,
+        "require_ac": True,
+        "power_profile": "performance",
+        # Processes that must not exist during a measurement (downloads, package managers).
+        "forbidden_comm": [],
+        "timer_margin_s": 60,
+        "wait_max_s": 1800,
+        "poll_s": 30,
+    },
+    "sensors": {
+        "cpu_hwmon": "coretemp",
+        "cpu_label": "Package id 0",
+        "fan_hwmon": "",
+        "gpu": "nvidia",
+    },
+    "thermal": {
+        "interval_s": 5,
+        "baseline_min_s": 600,
+        "baseline_slope_max": 0.3,
+        "baseline_max_age_s": 4 * 3600,
+        "margin_c": 3.0,
+        "fan_margin_rpm": 300,
+        "window_s": 60,
+        "consecutive": 3,
+        "gpu_slope_min": -0.2,
+        "min_gap_s": 120,
+        "timeout_s": 1800,
+        "missing_max_s": 60,
+    },
+    "contamination": {
+        # CPU seconds a live service may use during one measured iteration.
+        "live_cpu_s_max": 1.0,
+        "ollama_cpu_s_max": 0.5,
+        "retry_cap": 2,
+    },
+    "root": {
+        # Narrow root helper (installed by the owner). Empty: root toggles unavailable.
+        "helper": "",
+    },
+}
+
+
+class ProfileError(ValueError):
+    pass
+
+
+def _merge(base: dict, over: dict, where: str) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if k not in base:
+            raise ProfileError(f"unknown profile key {where}{k}")
+        if isinstance(base[k], dict):
+            if not isinstance(v, dict):
+                raise ProfileError(f"{where}{k} must be a table")
+            out[k] = _merge(base[k], v, f"{where}{k}.")
+        else:
+            out[k] = v
+    return out
+
+
+def expand(p: str) -> str:
+    return os.path.expandvars(os.path.expanduser(p)) if p else p
+
+
+def load(path: str | None) -> dict:
+    data: dict = {}
+    if path:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    prof = _merge(DEFAULTS, data, "")
+    for k in ("state_dir", "results_dir", "gpu_lock"):
+        prof["paths"][k] = expand(prof["paths"][k])
+    prof["paths"]["foreign_state"] = [expand(p) for p in prof["paths"]["foreign_state"]]
+    prof["root"]["helper"] = expand(prof["root"]["helper"])
+    if prof["containers"]["unknown"] not in ("refuse", "stop"):
+        raise ProfileError("containers.unknown must be refuse or stop")
+    if prof["other_bench"]["action"] not in ("refuse", "kill"):
+        raise ProfileError("other_bench.action must be refuse or kill")
+    overlap = set(prof["containers"]["keep_projects"]) & (
+        set(prof["containers"]["stop_projects"]) | set(prof["containers"]["ci_projects"]))
+    overlap |= set(prof["live"]["projects"]) & (
+        set(prof["containers"]["stop_projects"]) | set(prof["containers"]["ci_projects"]))
+    if overlap:
+        raise ProfileError(f"projects both kept and stopped: {sorted(overlap)}")
+    live_units = set(prof["live"]["user_units"])
+    if live_units & set(prof["units"]["mask_runtime"]):
+        raise ProfileError("a live unit is in units.mask_runtime")
+    if prof["thermal"]["baseline_min_s"] < 600:
+        raise ProfileError("thermal.baseline_min_s must be at least 600")
+    return prof

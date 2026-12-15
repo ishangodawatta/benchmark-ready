@@ -1,0 +1,89 @@
+"""sampler: a 1 Hz time series for one iteration.
+
+GPU values come from one long-running `nvidia-smi -lms 1000` (not a process per second).
+Each record: GPU temperature, power, SM clock, utilisation, memory and throttle reasons;
+CPU package temperature; per-core frequency summary; fans; swap pages; the cumulative CPU
+seconds of every live-service cgroup; major faults of the measured process if known.
+"""
+from __future__ import annotations
+
+import json
+import threading
+
+from . import gate, probe
+from .hostio import Host
+
+
+class Sampler:
+    def __init__(self, host: Host, prof: dict, path: str, interval: float = 1.0,
+                 pid_fn=None):
+        self.host, self.prof, self.path, self.interval = host, prof, path, interval
+        self.pid_fn = pid_fn
+        self._stop = threading.Event()
+        self._gpu_latest: dict = {}
+        self._threads: list[threading.Thread] = []
+        self._smi = None
+        self.count = 0
+        self.live = gate.live_cgroups(host, prof)
+
+    def _read_smi(self) -> None:
+        f = probe.GPU_SAMPLE_FIELDS
+        try:
+            self._smi = self.host.popen(["nvidia-smi", f"--query-gpu={','.join(f)}",
+                                         "--format=csv,noheader,nounits", "-lms", "1000"])
+        except OSError:
+            return
+        for line in self._smi.stdout:
+            if self._stop.is_set():
+                break
+            self._gpu_latest = probe.parse_gpu_csv(line, f)
+
+    def _major_faults(self) -> int | None:
+        pid = self.pid_fn() if self.pid_fn else None
+        s = self.host.read(f"/proc/{pid}/stat") if pid else None
+        if not s:
+            return None
+        try:
+            return int(s.rsplit(")", 1)[1].split()[9])
+        except (IndexError, ValueError):
+            return None
+
+    def _loop(self) -> None:
+        with open(self.path, "a", encoding="utf-8") as out:
+            n = 0
+            while not self._stop.is_set():
+                rec = {
+                    "t": round(self.host.now(), 3),
+                    "gpu": dict(self._gpu_latest),
+                    "cpu_package_c": probe.cpu_package_c(self.host, self.prof),
+                    "core_mhz": probe.core_freqs_mhz(self.host),
+                    "fans_rpm": probe.fans_rpm(self.host, self.prof),
+                    "swap_pages": probe.swap_pages(self.host),
+                    "live_cpu_s": gate.cgroup_cpu(self.host, self.live),
+                    "major_faults": self._major_faults(),
+                }
+                if n % 5 == 0:
+                    rec["gpu_apps"] = probe.gpu_apps(self.host)
+                out.write(json.dumps(rec, sort_keys=True) + "\n")
+                out.flush()
+                self.count += 1
+                n += 1
+                self._stop.wait(self.interval)
+
+    def start(self) -> Sampler:
+        for fn in (self._read_smi, self._loop):
+            t = threading.Thread(target=fn, daemon=True)
+            t.start()
+            self._threads.append(t)
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._smi is not None:
+            self._smi.terminate()
+            try:
+                self._smi.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                self._smi.kill()
+        for t in self._threads:
+            t.join(timeout=5)

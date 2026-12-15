@@ -1,0 +1,466 @@
+"""driver: the plan, ordering, journal, retries, contamination rule and manifest.
+
+`launch` starts the driver as a transient systemd --user service whose ExecStopPost runs
+`quiet off` with the session's token, so restore happens after any exit of the driver:
+normal end, exception, SIGINT, SIGHUP, SIGTERM or SIGKILL. The driver also arms a dead-man
+timer (a separate transient unit) that restores if the driver stops renewing its
+per-iteration deadline or disappears, and a boot-time user unit covers reboots.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import signal
+import sys
+import time
+
+from . import gate, lease, probe, thermal
+from . import plan as plan_mod
+from .hostio import Host
+from .journal import CLEAN, Journal, Schedule, initial_order
+from .quiet import Quiet
+from .sampler import Sampler
+from .store import (
+    ensure_private_dir,
+    exclusive_dir,
+    read_json,
+    read_jsonl,
+    utcnow,
+    write_json_atomic,
+    write_json_new,
+)
+from .workloads import WorkloadError, make
+
+BENCH_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "bench.py")
+
+
+class SessionAbort(RuntimeError):
+    pass
+
+
+class Stopped(BaseException):
+    """Raised from a signal handler so cleanup runs."""
+
+
+def _py(profile_path: str | None) -> list[str]:
+    argv = [sys.executable, "-I", BENCH_PY]
+    return argv + (["--profile", os.path.abspath(profile_path)] if profile_path else [])
+
+
+def unit_names(prof: dict, session: str) -> dict:
+    base = f"{prof['units']['prefix']}-{session}"
+    return {"base": base, "driver": f"{base}.service", "deadman": f"{base}-deadman"}
+
+
+# Launch ---------------------------------------------------------------------------------------
+def launch(host: Host, prof: dict, profile_path: str | None, plan_path: str,
+           resume: str | None = None, log=print) -> dict:
+    if resume:
+        sdir = os.path.join(prof["paths"]["results_dir"], resume)
+        if not os.path.isdir(sdir):
+            raise SystemExit(f"no session {resume}")
+        session = resume
+    else:
+        p = plan_mod.load(plan_path)
+        name = re.sub(r"[^A-Za-z0-9_.-]", "-", p["session"]["name"])[:40]
+        session = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{name}"
+        ensure_private_dir(prof["paths"]["results_dir"])
+        sdir = os.path.join(prof["paths"]["results_dir"], session)
+        os.mkdir(sdir, 0o700)
+        shutil.copyfile(plan_path, os.path.join(sdir, "plan.toml"))
+        os.chmod(os.path.join(sdir, "plan.toml"), 0o600)
+    q = Quiet(host, prof)
+    st = q.state()
+    if st is not None:
+        ok, why = lease.authorise(host, st, None, False)
+        raise SystemExit(f"bench mode is already on ({why if not ok else 'stale: run quiet off'})")
+    token = lease.new_token()
+    names = unit_names(prof, session)
+    py = _py(profile_path)
+    stop_post = shlex.join(py + ["quiet", "off", "--token", token, "--reason", "stop-post"])
+    budget = int(plan_mod.load(os.path.join(sdir, "plan.toml"))["session"].get("max_s", 86400))
+    argv = ["systemd-run", "--user", f"--unit={names['driver']}", "--collect", "--quiet",
+            "-p", f"ExecStopPost={stop_post}", "-p", f"RuntimeMaxSec={budget}",
+            "-p", "TimeoutStopSec=180", "-p", "KillMode=mixed",
+            *py, "drive", "--session-dir", sdir, "--token", token, "--unit",
+            names["driver"]]
+    r = host.run(argv, timeout=60)
+    if not r.ok:
+        raise SystemExit(f"systemd-run failed: {r.err.strip()}")
+    log(f"session {session} started as {names['driver']}; results in {sdir}")
+    return {"session": session, "dir": sdir, "unit": names["driver"]}
+
+
+def follow(host: Host, unit: str, log=print) -> int:
+    """Show the driver's log; Ctrl-C or a closed terminal stops the run (and restores)."""
+    def stop(*_):
+        log(f"stopping {unit}; restore runs in its ExecStopPost")
+        host.run(["systemctl", "--user", "stop", unit], timeout=300)
+        raise SystemExit(130)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGHUP, stop)
+    signal.signal(signal.SIGTERM, stop)
+    p = host.popen(["journalctl", "--user", "-f", "-o", "cat", "-u", unit])
+    while True:
+        line = p.stdout.readline()
+        if line:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        st = probe.unit_state(host, unit)["ActiveState"]
+        if not line and st not in ("active", "activating", "deactivating"):
+            p.terminate()
+            return 0
+
+
+# Dead-man ----------------------------------------------------------------------------------
+def heartbeat(sdir: str, deadline_s: float, what: str) -> None:
+    write_json_atomic(os.path.join(sdir, "heartbeat.json"),
+                      {"deadline": time.time() + deadline_s, "what": what, "pid": os.getpid(),
+                       "at": utcnow()})
+
+
+def arm_deadman(host: Host, prof: dict, profile_path, sdir: str, token: str,
+                session: str) -> None:
+    n = unit_names(prof, session)
+    if probe.unit_state(host, f"{n['deadman']}.timer")["ActiveState"] == "active":
+        return
+    argv = ["systemd-run", "--user", f"--unit={n['deadman']}", "--quiet",
+            "--on-active=60", "--on-unit-active=60", "--timer-property=AccuracySec=5s",
+            *_py(profile_path), "deadman", "--session-dir", sdir, "--token", token,
+            "--unit", n["driver"]]
+    r = host.run(argv, timeout=60)
+    if not r.ok:
+        raise SessionAbort(f"cannot arm the dead-man timer: {r.err.strip()}")
+
+
+def disarm_deadman(host: Host, prof: dict, session: str) -> None:
+    host.run(["systemctl", "--user", "stop", f"{unit_names(prof, session)['deadman']}.timer"])
+
+
+def deadman(host: Host, prof: dict, sdir: str, token: str, unit: str, log=print) -> int:
+    q = Quiet(host, prof, log)
+    st = q.state()
+    session = os.path.basename(sdir.rstrip("/"))
+    active = probe.unit_state(host, unit)["ActiveState"] in ("active", "activating",
+                                                              "deactivating")
+    if st is None or st["owner"].get("token") != token:
+        if not active:
+            log("dead-man: session over and restored; disarming")
+            disarm_deadman(host, prof, session)
+        return 0
+    hb = read_json(os.path.join(sdir, "heartbeat.json"), {})
+    if active and hb.get("deadline") and time.time() > hb["deadline"]:
+        log(f"dead-man: deadline passed during {hb.get('what')}; stopping {unit}")
+        host.run(["systemctl", "--user", "stop", unit], timeout=300)
+        active = False
+    if not active:
+        tries_path = os.path.join(sdir, "deadman-tries.json")
+        tries = read_json(tries_path, {"n": 0})["n"] + 1
+        write_json_atomic(tries_path, {"n": tries})
+        log(f"dead-man: driver gone and bench mode still on; restoring (attempt {tries})")
+        if q.off(token=token, reason="dead-man"):
+            disarm_deadman(host, prof, session)
+        elif tries >= 60:
+            log("dead-man: giving up after 60 attempts; see `quiet status`")
+            disarm_deadman(host, prof, session)
+            return 1
+    return 0
+
+
+def recover(host: Host, prof: dict, log=print) -> int:
+    """Boot-time recovery: restore a bench mode whose owner is gone."""
+    q = Quiet(host, prof, log)
+    st = q.state()
+    if st is None:
+        log("recover: bench mode is off")
+        return 0
+    for _ in range(60):
+        if host.run(["docker", "info"], timeout=20).ok:
+            break
+        host.sleep(3)
+    try:
+        return 0 if q.off(reason="boot recovery") else 1
+    except lease.LeaseError as e:
+        log(f"recover: {e}; left alone")
+        return 0
+
+
+# Contamination -----------------------------------------------------------------------------
+def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[str],
+                  timers_before: list | None, timers_after: list | None,
+                  ollama_after: list | None, foreign_gpu: list[str]) -> list[str]:
+    """Pure: why a measured iteration is not clean (empty list = clean)."""
+    c = prof["contamination"]
+    ollama_unit = prof["live"]["ollama_unit"]
+    reasons = []
+    for k, a in live_after.items():
+        b = live_before.get(k)
+        if a is None or b is None:
+            reasons.append(f"live service {k}: CPU unreadable")
+            continue
+        limit = c["ollama_cpu_s_max"] if k == ollama_unit else c["live_cpu_s_max"]
+        if a - b > limit:
+            reasons.append(f"live service {k} used {a - b:.2f} CPU-s (limit {limit})")
+    if ollama_after:
+        reasons.append(f"Ollama loaded a model during the run: {ollama_after}")
+    reasons += [f"quiet state drifted: {d}" for d in drift]
+    if timers_before is None or timers_after is None:
+        reasons.append("timers unreadable")
+    else:
+        last = {(t["unit"], t["user"]): t["last"] for t in timers_before}
+        for t in timers_after:
+            if t["last"] and t["last"] != last.get((t["unit"], t["user"])):
+                reasons.append(f"timer fired: {t['unit']}")
+    reasons += [f"foreign GPU process: {g}" for g in foreign_gpu]
+    return reasons
+
+
+# The driver --------------------------------------------------------------------------------
+class Driver:
+    def __init__(self, host: Host, prof: dict, profile_path: str | None, sdir: str,
+                 token: str, unit: str):
+        self.host, self.prof, self.profile_path = host, prof, profile_path
+        self.sdir, self.token, self.unit = sdir, token, unit
+        self.session = os.path.basename(sdir.rstrip("/"))
+        self.names = unit_names(prof, self.session)
+        self.logf = open(os.path.join(sdir, "driver.log"), "a", encoding="utf-8")
+        self.q = Quiet(host, prof, self.log)
+        self.journal = Journal(os.path.join(sdir, "journal.jsonl"))
+        self.plan = plan_mod.load(os.path.join(sdir, "plan.toml"))
+        self.cfgs = {c["id"]: c for c in self.plan["config"]}
+        self.frozen: dict[str, dict] = {}
+        self.vram_ref: float | None = None
+        self.last_end: float | None = None
+        self.gpu_lock = lease.GpuLock(prof["paths"]["gpu_lock"])
+
+    def log(self, m: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')} {m}"
+        print(line, file=sys.stderr, flush=True)
+        self.logf.write(line + "\n")
+        self.logf.flush()
+
+    def _signals(self) -> None:
+        def stop(sig, _):
+            raise Stopped(signal.Signals(sig).name)
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, stop)
+
+    def run(self) -> int:
+        self._signals()
+        s = self.plan["session"]
+        retry_cap = s["retry_cap"] if s["retry_cap"] is not None else \
+            self.prof["contamination"]["retry_cap"]
+        try:
+            arm_deadman(self.host, self.prof, self.profile_path, self.sdir, self.token,
+                        self.session)
+            heartbeat(self.sdir, self.prof["gate"]["wait_max_s"] + 600, "lock and quiet")
+            self.log("waiting for the GPU benchmark lock")
+            if not self.gpu_lock.acquire(self.host, timeout=self.prof["gate"]["wait_max_s"],
+                                         poll=5):
+                raise SessionAbort("GPU benchmark lock held by another tool")
+            heartbeat(self.sdir, self.prof["containers"]["ci_wait_max_s"] + 900, "quiet on")
+            self.q.on(lease.owner_for_unit(self.unit, self.token, self.session))
+            sched = self._schedule()
+            self._manifest()
+            self._ensure_baseline()
+            while True:
+                pending = sched.pending()
+                if not pending:
+                    break
+                slot = pending[0]
+                status = self._slot(slot)
+                rec = self.journal.append("end", slot=slot["slot"], **status)
+                sched.apply(rec)
+                if status["status"] != CLEAN:
+                    rep = sched.replacement(slot, retry_cap)
+                    if rep:
+                        sched.apply(self.journal.append("requeue", slot=slot["slot"],
+                                                        new=rep))
+                        self.log(f"slot {slot['slot']} re-queued as {rep['slot']}")
+                    else:
+                        sched.apply(self.journal.append("dropped", slot=slot["slot"]))
+                        self.log(f"slot {slot['slot']} dropped at the retry cap")
+            self.journal.append("session-end")
+            self.log("session complete")
+            return 0
+        except Stopped as e:
+            self.log(f"stopped by {e}")
+            self.journal.append("stopped", signal=str(e))
+            return 130
+        except (SessionAbort, thermal.ThermalError, lease.LeaseError, Exception) as e:
+            self.log(f"session aborted: {e!r}")
+            self.journal.append("aborted", error=repr(e))
+            return 1
+        finally:
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_IGN)  # ExecStopPost covers SIGKILL
+            heartbeat(self.sdir, 900, "restore")
+            try:
+                restored = self.q.off(token=self.token, reason="driver end")
+                self.log(f"restore {'complete' if restored else 'INCOMPLETE'}")
+                if restored:
+                    disarm_deadman(self.host, self.prof, self.session)
+            except Exception as e:  # noqa: BLE001 - ExecStopPost and the dead-man retry
+                self.log(f"restore error {e!r}; ExecStopPost and the dead-man will retry")
+            self.gpu_lock.release()
+
+    def _manifest(self) -> None:
+        st = self.q.state() or {}
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        g = probe.gpu(self.host)
+        self.vram_ref = g.get("memory_free")
+        rec = {
+            "at": utcnow(), "session": self.session, "plan_sha256": self.plan["_sha256"],
+            "seed": self.plan["session"]["seed"], "design": self.plan["session"]["design"],
+            "purpose": self.plan["session"]["purpose"],
+            "software": probe.software(self.host, self.prof, repo),
+            "platform": probe.platform(self.host), "gpu": g,
+            "vram_free_reference_mib": self.vram_ref,
+            "quiet": {"containers_stopped": len([c for c in st.get("containers", [])
+                                                 if c["stopped"]]),
+                      "units_masked": len(st.get("units", [])),
+                      "containers": [c["name"] for c in st.get("containers", [])],
+                      "units": [u["unit"] for u in st.get("units", [])],
+                      "killed": st.get("killed", [])},
+            "live_services": sorted(gate.live_cgroups(self.host, self.prof)),
+            "memory": probe.meminfo(self.host),
+        }
+        # A resumed session appends a new manifest record rather than replacing one.
+        self.journal.append("manifest", **rec)
+
+    def _ensure_baseline(self) -> None:
+        path = thermal.baseline_path(self.prof)
+        b, why = thermal.usable_baseline(self.host, self.prof, path)
+        for attempt in range(2):
+            if b:
+                break
+            self.log(f"baseline needed ({why})")
+            heartbeat(self.sdir, self.prof["thermal"]["baseline_min_s"] * 2 + 600, "baseline")
+            rec = thermal.baseline(self.host, self.prof, path, log=self.log)
+            b = rec if rec["valid"] else None
+            why = rec["reasons"]
+        if not b:
+            raise SessionAbort(f"no valid idle baseline: {why}")
+        self.baseline = b
+        self.journal.append("baseline", cpu=b["cpu"], gpu=b["gpu"], fan=b.get("fan"),
+                            at=b["at"], slopes=[b.get("cpu_slope_per_min"),
+                                                b.get("gpu_slope_per_min")])
+
+    def _schedule(self) -> Schedule:
+        recs = self.journal.records()
+        sched = Schedule(recs)
+        if sched.session is None:
+            s = self.plan["session"]
+            order = plan_mod.order(list(self.cfgs), int(s["rounds"]), int(s["seed"]),
+                                   s["design"])
+            sched.apply(self.journal.append("session", order=initial_order(order),
+                                            seed=s["seed"], design=s["design"]))
+        else:
+            self.plan["session"]["seed"] = sched.session["seed"]  # a resume keeps its order
+        for o in sched.interrupted():
+            self.log(f"slot {o['slot']} was interrupted; closing it")
+            sched.apply(self.journal.append("end", slot=o["slot"], status="interrupted",
+                                            reasons=["driver ended mid-iteration"]))
+            slot = next(s for s in sched.slots if s["slot"] == o["slot"])
+            cap = self.plan["session"]["retry_cap"]
+            rep = sched.replacement(slot, cap if cap is not None
+                                    else self.prof["contamination"]["retry_cap"])
+            if rep:
+                sched.apply(self.journal.append("requeue", slot=o["slot"], new=rep))
+        for cid, cfg in self.cfgs.items():
+            fpath = os.path.join(self.sdir, f"frozen-{cid}.json")
+            frozen = read_json(fpath)
+            if frozen is None:
+                frozen = make(self.host, self.prof, cfg, {"log": self.log}).prepare()
+                write_json_new(fpath, frozen)
+            self.frozen[cid] = frozen
+        return sched
+
+    def _slot(self, slot: dict) -> dict:
+        cfg = self.cfgs[slot["config"]]
+        s = self.plan["session"]
+        heartbeat(self.sdir, self.prof["thermal"]["timeout_s"] + self.prof["gate"]["wait_max_s"]
+                  + s["iteration_budget_s"] + 600, f"slot {slot['slot']}")
+        self.log(f"slot {slot['slot']}: round {slot['round']} {cfg['id']} (try {slot['try']})")
+        drift = self.q.reconcile(self.token)
+        if drift:
+            self.log(f"reconciled before the iteration: {drift}")
+        self.q.set_toggles(self.token, {k: v for k, v in cfg["toggles"].items()})
+
+        cool = thermal.cooldown(self.host, self.prof, self.baseline, self.last_end,
+                                log=self.log)
+        if cool["result"] == "sensor-missing":
+            raise SessionAbort(f"sensors missing during cool-down: {cool['reason']}")
+        if cool["result"] == "timeout":
+            self.log("cool-down timed out; re-baselining")
+            self.last_end = self.host.now()
+            rec = thermal.baseline(self.host, self.prof, thermal.baseline_path(self.prof),
+                                   log=self.log)
+            if rec["valid"]:
+                self.baseline = rec
+            return {"status": "cool-timeout", "reasons": [cool["reason"]], "cool": cool}
+
+        g = gate.wait_for(self.host, self.prof, self.q, self.token, self.session,
+                          s["gate_duration_s"], self.vram_ref, log=self.log)
+        if g["verdict"] == gate.ABORT:
+            raise SessionAbort("gate: " + "; ".join(g["reasons"]))
+        if g["verdict"] == gate.WAIT:
+            return {"status": "gate-timeout", "reasons": g["reasons"]}
+
+        idir = exclusive_dir(os.path.join(self.sdir, "iterations"), f"slot{slot['slot']:03d}")
+        self.journal.append("start", slot=slot["slot"], dir=os.path.basename(idir),
+                            config=cfg["id"], round=slot["round"], attempt=slot["try"])
+        heartbeat(self.sdir, s["iteration_budget_s"], f"slot {slot['slot']} measuring")
+        w = make(self.host, self.prof, cfg, {
+            "log": self.log, "frozen": self.frozen[cfg["id"]], "slot": slot["slot"],
+            "unit_base": self.names["base"], "driver_unit": self.unit})
+        result: dict = {"slot": slot, "config": cfg["id"], "workload": cfg["workload"],
+                        "params": cfg["params"], "toggles": cfg["toggles"],
+                        "frozen": self.frozen[cfg["id"]], "cool": cool, "gate": g}
+        sampler = None
+        try:
+            result["identity"] = w.identity()
+            result["launch"] = w.start(idir)
+            w.warmup(int(s["warmup"]))
+            live = gate.live_cgroups(self.host, self.prof)
+            result["snapshot_before"] = probe.snapshot(self.host, self.prof)
+            tb, lb = probe.timers(self.host), gate.cgroup_cpu(self.host, live)
+            sampler = Sampler(self.host, self.prof, os.path.join(idir, "samples.jsonl"),
+                              pid_fn=w.pid).start()
+            t0 = self.host.monotonic()
+            m = w.measure()
+            result["measure_s"] = self.host.monotonic() - t0
+            sampler.stop()
+            la, ta = gate.cgroup_cpu(self.host, live), probe.timers(self.host)
+            result["snapshot_after"] = probe.snapshot(self.host, self.prof)
+            result.update(m)
+            own = gate.own_marker(self.prof, self.session)
+            procs = probe.proc_table(self.host)
+            foreign = []
+            for line in read_jsonl(os.path.join(idir, "samples.jsonl")):
+                for a in line.get("gpu_apps") or []:
+                    cg = procs.get(a["pid"], {}).get("cgroup", "")
+                    if own not in cg and not any(cg.startswith(v) for v in live.values() if v):
+                        foreign.append(f"{a['name']}({a['pid']})")
+            reasons = contamination(self.prof, lb, la, self.q.check(), tb, ta,
+                                    probe.ollama_loaded(self.host,
+                                                        self.prof["live"]["ollama_url"]),
+                                    sorted(set(foreign)))
+            result["live_cpu_s"] = {k: (None if la.get(k) is None or lb.get(k) is None
+                                        else round(la[k] - lb[k], 3)) for k in la}
+            result["samples"] = sampler.count
+            status = CLEAN if not reasons else "contaminated"
+        except (WorkloadError, OSError, ValueError, KeyError) as e:
+            reasons, status = [f"workload error: {e!r}"], "failed"
+        finally:
+            if sampler:
+                sampler.stop()
+            w.stop()
+            self.last_end = self.host.now()
+        result.update(status=status, reasons=reasons, ended=utcnow())
+        write_json_new(os.path.join(idir, "result.json"), result)
+        self.log(f"slot {slot['slot']}: {status} {reasons if reasons else ''}")
+        return {"status": status, "reasons": reasons, "dir": os.path.basename(idir)}

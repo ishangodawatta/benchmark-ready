@@ -1,0 +1,269 @@
+import os
+
+import pytest
+from benchhost import lease
+from benchhost.quiet import Quiet, QuietError
+from fakes import make_profile
+
+B, D, E, F, A = ("b" * 64, "d" * 64, "e" * 64, "f" * 64, "a" * 64)
+
+
+def owner(token="tok1", session="s1"):
+    return lease.owner_for_unit("bench-s1.service", token, session)
+
+
+def running(m, cid):
+    return m.containers[cid]["running"]
+
+
+def unit_active(m, name):
+    m.units[name]["active"] = True
+
+
+def test_on_off_round_trip(machine, prof):
+    machine.units["bench-s1.service"] = {"active": True, "load": "loaded",
+                                         "runtime_mask": False, "cgroup": None}
+    q = Quiet(machine, prof)
+    st = q.on(owner())
+    assert not running(machine, D) and not running(machine, E)
+    assert not running(machine, F) and not running(machine, A)
+    assert running(machine, B), "kept project must never be stopped"
+    assert machine.units["calendar-data.service"]["runtime_mask"]
+    assert not machine.units["calendar-data.service"]["active"]
+    assert machine.volume == {"volume": 0.0, "muted": True}
+    assert machine.read("/sys/class/backlight/panel/brightness").strip() == "0"
+    assert {c["role"] for c in st["containers"]} == {"background", "ci-runner", "ci-support"}
+    # live services untouched
+    assert machine.units["assistant.service"]["active"]
+    assert q.off(token="tok1")
+    for cid in (D, E, F, A, B):
+        assert running(machine, cid)
+    assert machine.units["calendar-data.service"]["active"]
+    assert not machine.units["calendar-data.service"]["runtime_mask"]
+    assert machine.volume == {"volume": 0.4, "muted": False}
+    assert machine.read("/sys/class/backlight/panel/brightness").strip() == "300"
+    assert q.state() is None
+    assert len(os.listdir(q.history)) == 1
+
+
+def test_stop_order_dependents_first_and_start_order_dependencies_first(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    stops = [c[-1] for c in machine.calls if c[:2] == ["docker", "stop"]]
+    assert stops.index(E) < stops.index(D), "server stopped before its database"
+    assert stops.index(F) < stops.index(A), "CI runner stopped before its support"
+    machine.calls.clear()
+    q.off(token="tok1")
+    starts = [c[-1] for c in machine.calls if c[:2] == ["docker", "start"]]
+    assert starts.index(D) < starts.index(E)
+
+
+def test_lease_conflict(machine, prof):
+    machine.unit("bench-s1.service", active=True)
+    q = Quiet(machine, prof)
+    q.on(owner())
+    with pytest.raises(lease.LeaseError):
+        q.on(lease.owner_for_unit("bench-s2.service", "tok2", "s2"))
+    with pytest.raises(lease.LeaseError):
+        q.off(token="wrong")
+    with pytest.raises(lease.LeaseError):
+        q.off()
+    assert q.state() is not None
+    assert q.off(token="tok1")
+
+
+def test_dead_owner_may_be_ended_and_force(machine, prof):
+    machine.unit("bench-s1.service", active=True)
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.units["bench-s1.service"]["active"] = False
+    assert q.off()  # owner dead
+    q.on(owner("tok3"))
+    machine.units["bench-s1.service"]["active"] = True
+    assert q.off(force=True)
+
+
+def test_other_boot_means_owner_dead(machine, prof):
+    machine.unit("bench-s1.service", active=True)
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.write("/proc/sys/kernel/random/boot_id", "boot-bbbb\n")
+    assert lease.owner_alive(machine, q.state()["owner"], q.state()["boot_id"]) is False
+    assert q.off(reason="boot recovery")
+    # after a reboot the units are left to their session, not started blind
+    assert not machine.units["calendar-data.service"]["active"]
+
+
+def test_pid_owner(machine, prof):
+    machine.add_proc(555, "bash", 0, "/user.slice/x", start=777)
+    o = lease.owner_for_pid(machine, 555, "tokp", "m")
+    assert lease.owner_alive(machine, o, None)
+    machine.drop_proc(555)
+    assert not lease.owner_alive(machine, o, None)
+    machine.add_proc(555, "bash", 0, "/user.slice/x", start=999)  # pid reused
+    assert not lease.owner_alive(machine, o, None)
+
+
+def test_same_session_on_is_idempotent(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.containers[D]["running"] = True  # something restarted it
+    q.on(owner())
+    assert not running(machine, D)
+
+
+def test_restore_is_per_item_and_keeps_state_on_failure(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    del machine.containers[D]  # removed, and no container for its service exists
+    machine.brightness_ok = False
+    assert q.off(token="tok1") is False
+    # everything else still restored
+    assert running(machine, E) and running(machine, F) and running(machine, A)
+    assert machine.units["calendar-data.service"]["active"]
+    assert machine.volume["volume"] == 0.4
+    st = q.state()
+    assert st["phase"] == "restore-incomplete"
+    assert st["restore_results"]["container:photos_db"].startswith("missing")
+    # retry with the missing item waived clears the state
+    assert q.off(token="tok1", waive=["photos_db"])
+    assert q.state() is None
+
+
+def test_restore_falls_back_to_compose_service(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    old = machine.containers.pop(D)
+    machine.add_container("9" * 64, "photos_db", "photos", "database", running=False,
+                          health="healthy")
+    assert q.off(token="tok1")
+    assert running(machine, "9" * 64)
+    assert old["Id"] not in machine.containers
+
+
+def test_start_failure_does_not_stop_others(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.fail_start.add(E)
+    assert q.off(token="tok1") is False
+    assert running(machine, D) and running(machine, F)
+    assert "start failed" in q.state()["restore_results"]["container:photos_server"]
+
+
+def test_ci_runner_never_stopped_mid_job(machine, prof):
+    machine.write("/proc/4001/task/4001/children", "5000\n")  # listener has a job child
+    q = Quiet(machine, prof)
+    seen = []
+
+    def finish_job(t):
+        seen.append(running(machine, F))
+        if len(seen) == 3:
+            machine.write("/proc/4001/task/4001/children", "\n")
+    machine.on_sleep = finish_job
+    q.on(owner())
+    assert all(seen[:3]), "runner kept running whilst busy"
+    assert not running(machine, F)
+    # support container stopped only after the runner
+    stops = [c[-1] for c in machine.calls if c[:2] == ["docker", "stop"]]
+    assert stops.index(F) < stops.index(A)
+
+
+def test_ci_busy_timeout_rolls_back(machine, prof):
+    machine.containers[F]["procs"].append((4003, "Runner.Worker spawnclient"))
+    q = Quiet(machine, prof)
+    with pytest.raises(QuietError, match="still busy"):
+        q.on(owner())
+    assert q.state() is None, "failed entry restores and clears"
+    for cid in (D, E, F, A):
+        assert running(machine, cid)
+    assert machine.volume["volume"] == 0.4
+
+
+def test_unknown_container_refused_before_any_change(machine, prof):
+    machine.add_container("c" * 64, "mystery", None, "x")
+    q = Quiet(machine, prof)
+    with pytest.raises(QuietError, match="mystery"):
+        q.on(owner())
+    assert running(machine, D) and q.state() is None
+    assert not any(c[:2] == ["docker", "stop"] for c in machine.calls)
+
+
+def test_other_benchmark_refused_or_killed(machine, tmp_path):
+    machine.add_proc(900, "llama-bench", 10, "/user.slice/other.scope")
+    prof = make_profile(str(tmp_path / "a"))
+    with pytest.raises(QuietError, match="other benchmark"):
+        Quiet(machine, prof).on(owner())
+    prof = make_profile(str(tmp_path / "b"), other_bench={"comm": ["llama-bench"],
+                                                          "action": "kill"})
+    st = Quiet(machine, prof).on(owner())
+    assert 900 in machine.killed and st["killed"][0]["comm"] == "llama-bench"
+
+
+def test_own_benchmark_processes_not_counted(machine, prof):
+    machine.add_proc(901, "llama-bench", 10, "/user.slice/app.slice/bench-s1-srv-3.service")
+    Quiet(machine, prof).on(owner())
+    assert 901 not in machine.killed
+
+
+def test_foreign_state_file_refused(machine, tmp_path):
+    f = tmp_path / "old-stopped.json"
+    f.write_text("{}")
+    prof = make_profile(str(tmp_path), paths={"foreign_state": [str(f)]})
+    with pytest.raises(QuietError, match="another bench tool"):
+        Quiet(machine, prof).on(owner())
+
+
+def test_check_and_reconcile_detect_restart(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    assert q.check() == []
+    machine.containers[D]["running"] = True
+    machine.units["calendar-data.service"]["runtime_mask"] = False
+    machine.units["calendar-data.service"]["active"] = True
+    dev = q.check()
+    assert any("photos_db" in d for d in dev) and any("calendar" in d for d in dev)
+    assert q.reconcile("tok1")
+    assert q.check() == []
+    with pytest.raises(lease.LeaseError):
+        q.reconcile("other")
+
+
+def test_display_best_effort_without_session(machine, prof):
+    machine.session = None
+    q = Quiet(machine, prof)
+    st = q.on(owner())
+    assert any("no graphical session" in e.get("note", "") for e in st["events"])
+    assert q.off(token="tok1")
+
+
+def test_toggles_recorded_and_undone(machine, tmp_path):
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    prof = make_profile(str(tmp_path), root={"helper": str(helper)})
+    machine.write("/sys/devices/system/cpu/intel_pstate/no_turbo", "0\n")
+    q = Quiet(machine, prof)
+    q.on(owner())
+    q.set_toggles("tok1", {"gpu_clock_lock": [1500, 1500], "cpu_turbo": False})
+    assert ["gpu-lock-clocks", "1500", "1500"] in machine.helper_calls
+    assert ["cpu-turbo", "off"] in machine.helper_calls
+    q.set_toggles("tok1", {})  # next configuration has none: both undone
+    assert ["gpu-reset-clocks"] in machine.helper_calls
+    assert ["cpu-turbo", "on"] in machine.helper_calls
+    q.set_toggles("tok1", {"gpu_clock_lock": [1200, 1200]})
+    machine.helper_calls.clear()
+    assert q.off(token="tok1")
+    assert machine.helper_calls == [["gpu-reset-clocks"]]
+
+
+def test_toggle_without_helper_fails_closed(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    with pytest.raises(QuietError, match="root helper not installed"):
+        q.set_toggles("tok1", {"cpu_turbo": False})
+
+
+def test_live_service_never_treated_as_other_benchmark(machine, tmp_path):
+    prof = make_profile(str(tmp_path), other_bench={"comm": ["assistant"], "action": "kill"})
+    machine.add_proc(950, "assistant", 10, "/user.slice/app.slice/assistant.service")
+    st = Quiet(machine, prof).on(owner())
+    assert 950 not in machine.killed and st["killed"] == []

@@ -1,0 +1,206 @@
+"""aggregate: per-launch summaries, then mean, SD, min-max and every value across launches.
+
+The unit of replication is one iteration (one fresh launch). Each metric is first reduced
+to its median within the launch, then summarised across launches. Only clean iterations
+enter a figure; every exclusion is counted by reason.
+
+Two outputs, both written to a new directory (nothing is overwritten):
+- private: everything, for the owner;
+- public: built from an allow-list of fields, with counts instead of names and no paths,
+  then scanned for the home directory and user name as a last check.
+"""
+from __future__ import annotations
+
+import getpass
+import json
+import os
+import statistics
+import time
+
+from .journal import CLEAN
+from .store import ensure_private_dir, read_json, read_jsonl
+
+LAUNCH_FIGURES = ("reload_first_token_s", "health_s", "page_cache_residency")
+
+
+def summarise(values: list[float]) -> dict:
+    v = [float(x) for x in values if x is not None]
+    if not v:
+        return {"n": 0}
+    return {"n": len(v), "mean": statistics.fmean(v),
+            "sd": statistics.stdev(v) if len(v) > 1 else None,
+            "min": min(v), "max": max(v), "values": v}
+
+
+def per_launch(result: dict) -> dict[str, float]:
+    out = {}
+    for k, vals in (result.get("metrics") or {}).items():
+        v = [x for x in vals if x is not None]
+        if v:
+            out[k] = statistics.median(v)
+    for k in LAUNCH_FIGURES:
+        x = (result.get("launch") or {}).get(k)
+        if x is not None:
+            out[k] = x
+    return out
+
+
+def collect(sdir: str) -> dict:
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    session = next((r for r in recs if r["kind"] == "session"), None)
+    manifests = [r for r in recs if r["kind"] == "manifest"]
+    ends = [r for r in recs if r["kind"] == "end"]
+    starts = {r["slot"]: r for r in recs if r["kind"] == "start"}
+    configs: dict[str, dict] = {}
+    slot_cfg = {s["slot"]: s["config"] for s in (session or {}).get("order", [])}
+    for r in recs:
+        if r["kind"] == "requeue":
+            slot_cfg[r["new"]["slot"]] = r["new"]["config"]
+    for e in ends:
+        cid = slot_cfg.get(e["slot"]) or starts.get(e["slot"], {}).get("config")
+        c = configs.setdefault(cid, {"launches": [], "excluded": {}, "identity": None,
+                                     "workload": None, "toggles": None, "params": None})
+        if e["status"] != CLEAN:
+            c["excluded"][e["status"]] = c["excluded"].get(e["status"], 0) + 1
+            continue
+        res = read_json(os.path.join(sdir, "iterations", e.get("dir", ""), "result.json"))
+        if not res or res.get("status") != CLEAN:
+            c["excluded"]["missing-result"] = c["excluded"].get("missing-result", 0) + 1
+            continue
+        c["launches"].append({"slot": e["slot"], "round": res["slot"]["round"],
+                              "values": per_launch(res)})
+        c["identity"] = c["identity"] or res.get("identity")
+        c["workload"], c["toggles"], c["params"] = res["workload"], res["toggles"], \
+            res.get("params")
+    for c in configs.values():
+        keys = sorted({k for launch in c["launches"] for k in launch["values"]})
+        c["figures"] = {k: summarise([launch["values"].get(k) for launch in c["launches"]])
+                        for k in keys}
+    return {"session": os.path.basename(sdir.rstrip("/")),
+            "seed": (session or {}).get("seed"), "design": (session or {}).get("design"),
+            "order": [(s["round"], s["config"]) for s in (session or {}).get("order", [])],
+            "manifest": manifests[-1] if manifests else None,
+            "manifests": len(manifests),
+            "complete": any(r["kind"] == "session-end" for r in recs),
+            "configs": configs}
+
+
+# Public allow-list ---------------------------------------------------------------------------
+PUB_SOFTWARE = ("kernel", "os", "nvidia_driver", "cuda_supported", "ollama_version")
+PUB_PLATFORM = ("cpu_model", "microcode", "bios_version", "platform_profile", "epp",
+                "governor", "no_turbo", "power_profile", "ac_online", "battery_charge_limit",
+                "thp", "swappiness")
+PUB_GPU = ("name", "driver_version", "power_limit", "power_default_limit", "power_max_limit",
+           "persistence_mode", "vbios_version")
+PUB_MODEL = ("repo", "commit", "relative", "sha256", "size")
+
+
+def _public_identity(ident: dict | None) -> dict | None:
+    if not ident:
+        return None
+    out = {"workload": ident.get("workload")}
+    if "model" in ident:
+        out["model"] = [{k: m.get(k) for k in PUB_MODEL} for m in ident["model"]]
+        out["flags"] = ident.get("flags")
+        out["sampling"] = ident.get("sampling")
+        out["cuda_libs"] = ident.get("cuda_libs")
+        sv = ident.get("server_version") or ""
+        out["server_version"] = " ".join(line for line in sv.splitlines()
+                                         if line.startswith("version"))
+    if "command" in ident:
+        out["command"] = ident["command"]
+        out["identity"] = ident.get("identity")
+    return out
+
+
+def public(agg: dict, purpose: str | None) -> dict:
+    m = agg["manifest"] or {}
+    sw = m.get("software") or {}
+    harness = sw.get("harness") or {}
+    return {
+        "session": agg["session"], "purpose": purpose, "complete": agg["complete"],
+        "publishable": purpose == "measure" and agg["complete"],
+        "seed": agg["seed"], "design": agg["design"], "order": agg["order"],
+        "plan_sha256": m.get("plan_sha256"),
+        "harness_commit": harness.get("commit"), "harness_dirty": harness.get("dirty"),
+        "software": {k: sw.get(k) for k in PUB_SOFTWARE},
+        "platform": {k: (m.get("platform") or {}).get(k) for k in PUB_PLATFORM},
+        "gpu": {k: (m.get("gpu") or {}).get(k) for k in PUB_GPU},
+        "quiet": {"background_containers_stopped": (m.get("quiet") or {}).get(
+                      "containers_stopped"),
+                  "background_units_masked": (m.get("quiet") or {}).get("units_masked"),
+                  "live_services_running": len(m.get("live_services") or [])},
+        "configs": {cid: {"workload": c["workload"], "toggles": c["toggles"],
+                          "params": {k: v for k, v in (c["params"] or {}).items()
+                                     if isinstance(v, (int, float, bool))},
+                          "identity": _public_identity(c["identity"]),
+                          "figures": c["figures"], "excluded": c["excluded"]}
+                    for cid, c in agg["configs"].items()},
+    }
+
+
+class LeakError(ValueError):
+    pass
+
+
+def leak_check(text: str, extra: list[str] | None = None) -> None:
+    home = os.path.expanduser("~")
+    for needle in [home, f"/{getpass.getuser()}/", *(extra or [])]:
+        if needle and needle in text:
+            raise LeakError(f"public output contains {needle!r}")
+
+
+def markdown(agg_or_pub: dict) -> str:
+    lines = [f"# Bench session {agg_or_pub['session']}", "",
+             (f"Seed {agg_or_pub['seed']}, design {agg_or_pub['design']}, "
+              f"complete: {agg_or_pub['complete']}."), ""]
+    for cid, c in agg_or_pub["configs"].items():
+        ident = c.get("identity") or {}
+        lines.append(f"## {cid} ({c['workload']})")
+        for m in ident.get("model") or []:
+            lines.append(f"- model: {m.get('repo')} @ {m.get('commit')} "
+                         f"{m.get('relative')} sha256 {m.get('sha256')}")
+        if ident.get("flags"):
+            lines.append(f"- flags: {' '.join(ident['flags'])}")
+        if c.get("toggles"):
+            lines.append(f"- toggles: {c['toggles']}")
+        excl = ", ".join(f"{k} {v}" for k, v in c["excluded"].items()) or "none"
+        lines.append(f"- excluded iterations: {excl}")
+        lines.append("")
+        lines.append("| figure | n | mean | sd | min | max | values |")
+        lines.append("|---|---:|---:|---:|---:|---:|---|")
+        for k, f in c["figures"].items():
+            if not f["n"]:
+                continue
+            sd = "-" if f["sd"] is None else f"{f['sd']:.4g}"
+            lines.append(f"| {k} | {f['n']} | {f['mean']:.4g} | {sd} | {f['min']:.4g} | "
+                         f"{f['max']:.4g} | {', '.join(f'{v:.4g}' for v in f['values'])} |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def write(sdir: str) -> str:
+    agg = collect(sdir)
+    purpose = (agg["manifest"] or {}).get("purpose")
+    out = os.path.join(sdir, "aggregates", time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+    ensure_private_dir(os.path.dirname(out))
+    n = 0
+    base = out
+    while True:
+        try:
+            os.mkdir(out, 0o700)
+            break
+        except FileExistsError:
+            n += 1
+            out = f"{base}.{n}"
+    pub = public(agg, purpose)
+    pub_json = json.dumps(pub, indent=1, sort_keys=True)
+    pub_md = markdown(pub)
+    leak_check(pub_json + pub_md)
+    for name, text in (("private.json", json.dumps(agg, indent=1, sort_keys=True)),
+                       ("private.md", markdown(agg)), ("public.json", pub_json),
+                       ("public.md", pub_md)):
+        fd = os.open(os.path.join(out, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text + "\n")
+    return out

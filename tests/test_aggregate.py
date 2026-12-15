@@ -1,0 +1,69 @@
+import json
+import os
+
+import pytest
+from benchhost import aggregate
+from benchhost.journal import Journal, initial_order
+from benchhost.store import write_json_new
+
+
+def _session(tmp_path):
+    sdir = tmp_path / "20260101T000000Z-x"
+    (sdir / "iterations").mkdir(parents=True)
+    j = Journal(str(sdir / "journal.jsonl"))
+    j.append("session", order=initial_order([(1, "a"), (2, "a"), (3, "a"), (1, "b")]),
+             seed=9, design="rcb")
+    j.append("manifest", purpose="measure", software={"kernel": "6.1", "harness": {
+        "commit": "abc", "dirty": False}}, platform={"cpu_model": "Fake CPU"},
+        gpu={"name": "Fake GPU"}, quiet={"containers_stopped": 3, "units_masked": 2,
+                                          "containers": ["secret-name"]},
+        live_services=["x", "y"], plan_sha256="p")
+    vals = {1: [10.0, 12.0, 11.0], 2: [20.0, 20.0, 20.0], 3: [30.0, 31.0, 29.0],
+            4: [99.0]}
+    status = {1: "clean", 2: "contaminated", 3: "clean", 4: "clean"}
+    for slot, v in vals.items():
+        d = f"slot{slot:03d}-0001"
+        os.mkdir(sdir / "iterations" / d)
+        write_json_new(str(sdir / "iterations" / d / "result.json"), {
+            "slot": {"slot": slot, "round": slot}, "status": status[slot], "workload": "x",
+            "toggles": {}, "params": {"model": "/home/someone/m.gguf", "reps": 3},
+            "metrics": {"gen_tps": v}, "launch": {"reload_first_token_s": slot * 1.0},
+            "identity": {"workload": "llama-server", "model": [{
+                "repo": "org/r", "commit": "c", "relative": "m.gguf", "sha256": "s",
+                "size": 1, "file": "m.gguf"}], "flags": ["-ngl", "99"],
+                "server_version": f"version: 1 (abc)\nbuilt in {os.path.expanduser('~')}"}})
+        j.append("end", slot=slot, status=status[slot], dir=d)
+    j.append("session-end")
+    return str(sdir)
+
+
+def test_unclean_iterations_excluded_and_counted(tmp_path):
+    agg = aggregate.collect(_session(tmp_path))
+    a = agg["configs"]["a"]
+    assert a["excluded"] == {"contaminated": 1}
+    f = a["figures"]["gen_tps"]
+    assert f["n"] == 2 and f["values"] == [11.0, 30.0]  # per-launch medians
+    assert f["mean"] == pytest.approx(20.5) and f["min"] == 11.0 and f["max"] == 30.0
+    assert a["figures"]["reload_first_token_s"]["values"] == [1.0, 3.0]
+    assert agg["configs"]["b"]["figures"]["gen_tps"]["sd"] is None
+
+
+def test_public_output_sanitised(tmp_path):
+    sdir = _session(tmp_path)
+    out = aggregate.write(sdir)
+    pub = open(os.path.join(out, "public.json")).read()
+    assert "secret-name" not in pub and os.path.expanduser("~") not in pub
+    assert "/home/" not in pub
+    d = json.loads(pub)
+    assert d["quiet"]["background_containers_stopped"] == 3
+    assert d["configs"]["a"]["params"] == {"reps": 3}
+    assert d["configs"]["a"]["identity"]["model"][0]["sha256"] == "s"
+    assert d["publishable"] is True
+    # private keeps everything; a second aggregation never overwrites the first
+    out2 = aggregate.write(sdir)
+    assert out2 != out and os.path.exists(os.path.join(out, "private.json"))
+
+
+def test_leak_check():
+    with pytest.raises(aggregate.LeakError):
+        aggregate.leak_check("path " + os.path.expanduser("~") + "/x")

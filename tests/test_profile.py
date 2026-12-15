@@ -1,0 +1,35 @@
+import pytest
+from benchhost import profile
+from fakes import make_profile
+
+
+def test_unknown_key_rejected(tmp_path):
+    p = tmp_path / "p.toml"
+    p.write_text("[gate]\nmin_idel_pct = 3\n")
+    with pytest.raises(profile.ProfileError, match="min_idel_pct"):
+        profile.load(str(p))
+
+
+def test_kept_and_stopped_overlap_rejected(tmp_path):
+    with pytest.raises(profile.ProfileError, match="both kept and stopped"):
+        make_profile(str(tmp_path), containers={"keep_projects": ["photos"]})
+
+
+def test_live_project_never_stopped(tmp_path):
+    with pytest.raises(profile.ProfileError):
+        make_profile(str(tmp_path), live={"projects": ["photos"]})
+
+
+def test_short_baseline_rejected(tmp_path):
+    with pytest.raises(profile.ProfileError, match="600"):
+        make_profile(str(tmp_path), thermal={"baseline_min_s": 300})
+
+
+def test_examples_load():
+    import os
+
+    from benchhost import plan
+    ex = os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples")
+    profile.load(os.path.join(ex, "host-profile.example.toml"))
+    for name in ("plan-dry.example.toml", "plan-llama.example.toml"):
+        plan.load(os.path.join(ex, name))
