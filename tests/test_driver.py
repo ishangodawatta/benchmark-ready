@@ -37,7 +37,7 @@ def ticking(machine):
     def hook(t):
         state["n"] += 1
         n = state["n"]
-        machine.set_cpu(total=1000 + n * 10000, idle=990 + n * 9950)
+        machine.set_cpu(total=1000 + n * 10000, idle=990 + n * 9995)
     machine.on_sleep = hook
 
 
@@ -233,6 +233,60 @@ def test_disk_io_during_measurement_contaminates(machine, prof, tmp_path, monkey
     assert bad and any("disk" in x for e in bad for x in e["reasons"])
 
 
+def test_short_lived_foreign_busy_contaminates(machine, prof, tmp_path, monkeypatch):
+    """CPU time no live process accounts for (a process that came and went) is judged."""
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+
+    def burst(m):
+        v = m.read("/proc/stat").split()
+        user, idle = int(v[1]), int(v[4])
+        m.set_cpu(total=user + idle + 100000, idle=idle)  # 1000 CPU-s, nobody to show for it
+    _during_measure(monkeypatch, burst)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("unattributed" in x for e in bad for x in e["reasons"])
+
+
+def test_reaped_children_count_through_parent(machine, prof, tmp_path, monkeypatch):
+    """A foreign shell's finished children show in its cutime/cstime."""
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    machine.add_proc(7400, "bash", 0, "/user.slice/session-2.scope")
+    state = {"c": 0}
+
+    def child_done(m):
+        state["c"] += 100000
+        m.add_proc(7400, "bash", 0, "/user.slice/session-2.scope", child_ticks=state["c"])
+    _during_measure(monkeypatch, child_done)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("bash(7400)" in x for e in bad for x in e["reasons"])
+
+
+def test_own_page_in_recorded_and_not_judged(machine, prof, tmp_path, monkeypatch):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    own = "/user.slice/user-1000.slice/user@1000.service/app.slice/" \
+          "bench-20260101T000000Z-dry.service"
+    machine.add_proc(7500, "server", 0, own)
+    machine.write("/proc/7500/io", "read_bytes: 0\nwrite_bytes: 0\n")
+    state = {"s": 0}
+
+    def page_in(m):
+        state["s"] += 2_000_000  # ~1 GiB read by our own server
+        m.set_disk(state["s"], 0)
+        m.write("/proc/7500/io", f"read_bytes: {state['s'] * 512}\nwrite_bytes: 0\n")
+    _during_measure(monkeypatch, page_in)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad == []
+    it = os.path.join(sdir, "iterations")
+    wins = [json.load(open(os.path.join(it, d, "result.json")))["window"]
+            for d in os.listdir(it)]
+    assert any(w["own_read_bytes"] >= 10 ** 9 for w in wins)
+
+
 def test_samples_record_system_idle(machine, prof, tmp_path):
     ticking(machine)
     sdir = make_session(prof, tmp_path)
@@ -287,28 +341,49 @@ def test_stop_signal_restores(machine, prof, tmp_path, monkeypatch):
     assert Quiet(machine, prof).state() is None
 
 
-QUIET_WINDOW = {"activity": {"foreign": [], "foreign_cpu_s": 0.0}, "swap_pages": 0,
-                "disk_bytes": 0, "throttle": []}
+QUIET_WINDOW = {"seconds": 10.0, "activity": {"foreign": [], "foreign_cpu_s": 0.0},
+                "unattributed_cpu_s": 0.0, "swap_pages": 0, "disk_bytes": 0,
+                "own_disk_bytes": 0, "throttle": []}
 
 
 def test_window_unreadable_is_contamination(prof):
     r = driver.contamination(prof, {}, {}, [], [], [], [], [], None)
-    assert set(r) == {"foreign CPU unreadable", "swap activity unreadable",
-                      "disk I/O unreadable"}
+    assert set(r) == {"foreign CPU unreadable", "unattributed CPU unreadable",
+                      "swap activity unreadable", "disk I/O unreadable"}
 
 
 def test_window_rules(prof):
-    w = {"activity": {"foreign": [{"comm": "a", "pid": 1, "cpu_s": 0.4, "pct": 4.0},
+    w = {"seconds": 10.0,
+         "activity": {"foreign": [{"comm": "a", "pid": 1, "cpu_s": 0.4, "pct": 4.0},
                                   {"comm": "b", "pid": 2, "cpu_s": 0.1, "pct": 9.0}],
                       "foreign_cpu_s": 2.5},
-         "swap_pages": 3, "disk_bytes": 65 * 2 ** 20, "throttle": ["hw-thermal-slowdown"]}
+         "unattributed_cpu_s": 3.0, "swap_pages": 3, "disk_bytes": 70 * 2 ** 20,
+         "own_disk_bytes": 5 * 2 ** 20, "throttle": ["hw-thermal-slowdown"]}
     r = driver.contamination(prof, {}, {}, [], [], [], [], [], w)
     assert any("b(2)" in x and "9.0%" in x for x in r)
     assert not any(x.startswith("foreign process a(1)") for x in r)
-    assert any("2.5 CPU-s" in x for x in r)
+    assert any("0.25 CPU-s/s" in x for x in r), r
+    assert any("unattributed" in x and "0.3 CPU-s/s" in x for x in r), r
     assert any("swap: 3" in x for x in r)
-    assert any("disk I/O: 65 MiB" in x for x in r)
+    assert any("disk I/O: 65 MiB" in x for x in r), "own I/O is subtracted"
     assert "GPU throttled (hw-thermal-slowdown) during the run" in r
+
+
+def test_foreign_cpu_is_a_rate_not_a_total(prof):
+    """A long window with a trickle of foreign CPU stays clean."""
+    w = dict(QUIET_WINDOW, seconds=3600.0,
+             activity={"foreign": [{"comm": "a", "pid": 1, "cpu_s": 30.0, "pct": 0.8}],
+                       "foreign_cpu_s": 30.0},
+             unattributed_cpu_s=40.0)
+    assert driver.contamination(prof, {}, {}, [], [], [], [], [], w) == []
+    w["seconds"] = 60.0
+    r = driver.contamination(prof, {}, {}, [], [], [], [], [], w)
+    assert any("foreign processes" in x for x in r) and any("unattributed" in x for x in r)
+
+
+def test_own_model_page_in_is_not_foreign_io(prof):
+    w = dict(QUIET_WINDOW, disk_bytes=2 * 2 ** 30, own_disk_bytes=2 * 2 ** 30 - 2 ** 20)
+    assert driver.contamination(prof, {}, {}, [], [], [], [], [], w) == []
 
 
 def test_cpu_activity_splits_own_live_kernel_foreign():

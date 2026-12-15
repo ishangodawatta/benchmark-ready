@@ -247,6 +247,7 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
     ollama_unit = prof["live"]["ollama_unit"]
     reasons = []
     w = window if window is not None else {}
+    secs = max(float(w.get("seconds") or 0), 1.0)
     act = w.get("activity")
     if act is None:
         reasons.append("foreign CPU unreadable")
@@ -255,10 +256,21 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
             if x["pct"] > c["foreign_proc_cpu_pct_max"]:
                 reasons.append(f"foreign process {x['comm']}({x['pid']}) used {x['cpu_s']} "
                                f"CPU-s ({x['pct']}% of a core)")
-        if act["foreign_cpu_s"] > c["foreign_cpu_s_max"]:
+        rate = round(act["foreign_cpu_s"] / secs, 3)
+        if rate > c["foreign_cpu_rate_max"]:
             top = ", ".join(f"{x['comm']}({x['pid']})" for x in act["foreign"][:5])
-            reasons.append(f"foreign processes used {act['foreign_cpu_s']} CPU-s "
-                           f"(limit {c['foreign_cpu_s_max']}): {top}")
+            reasons.append(f"foreign processes used {act['foreign_cpu_s']} CPU-s in "
+                           f"{secs:.0f} s ({rate} CPU-s/s, limit "
+                           f"{c['foreign_cpu_rate_max']}): {top}")
+    un = w.get("unattributed_cpu_s")
+    if un is None:
+        reasons.append("unattributed CPU unreadable")
+    else:
+        rate = round(un / secs, 3)
+        if rate > c["unattributed_cpu_rate_max"]:
+            reasons.append(f"unattributed CPU {un} CPU-s in {secs:.0f} s ({rate} CPU-s/s, "
+                           f"limit {c['unattributed_cpu_rate_max']}): processes that started "
+                           "and exited during the run")
     sw = w.get("swap_pages")
     if sw is None:
         reasons.append("swap activity unreadable")
@@ -267,9 +279,11 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
     db = w.get("disk_bytes")
     if db is None:
         reasons.append("disk I/O unreadable")
-    elif db > c["disk_mib_max"] * 2 ** 20:
-        reasons.append(f"disk I/O: {db / 2 ** 20:.0f} MiB during the run "
-                       f"(limit {c['disk_mib_max']})")
+    else:
+        db = max(0, db - (w.get("own_disk_bytes") or 0))
+        if db > c["disk_mib_max"] * 2 ** 20:
+            reasons.append(f"disk I/O: {db / 2 ** 20:.0f} MiB beyond the session's own during "
+                           f"the run (limit {c['disk_mib_max']})")
     for name in w.get("throttle") or []:
         reasons.append(f"GPU throttled ({name}) during the run")
     for k, a in live_after.items():
@@ -559,6 +573,10 @@ class Driver:
             tb, lb = probe.timers(self.host), gate.cgroup_cpu(self.host, live)
             p0, sw0, d0 = (probe.proc_table(self.host), probe.swap_pages(self.host),
                            probe.disk_bytes(self.host))
+            b0 = probe.cpu_busy_ticks(self.host)
+            own = gate.own_marker(self.prof, self.session)
+            io0 = {pid: probe.proc_io(self.host, pid) for pid, p in p0.items()
+                   if gate.is_own_cgroup(own, p["cgroup"])}
             sampler = Sampler(self.host, self.prof, os.path.join(idir, "samples.jsonl"),
                               pid_fn=w.pid).start()
             t0 = self.host.monotonic()
@@ -566,18 +584,34 @@ class Driver:
             result["measure_s"] = self.host.monotonic() - t0
             p1, sw1, d1 = (probe.proc_table(self.host), probe.swap_pages(self.host),
                            probe.disk_bytes(self.host))
+            b1 = probe.cpu_busy_ticks(self.host)
+            # Own I/O per process (/proc/PID/io): the io controller is not delegated to user
+            # units, so the units' io.stat does not exist. Own processes that exit within
+            # the window are missed, which errs towards contamination.
+            own_r = own_w = 0
+            for pid, p in p1.items():
+                if not gate.is_own_cgroup(own, p["cgroup"]):
+                    continue
+                now, then = probe.proc_io(self.host, pid), io0.get(pid) or (0, 0)
+                if now:
+                    own_r += max(0, now[0] - then[0])
+                    own_w += max(0, now[1] - then[1])
             sampler.stop()
             la, ta = gate.cgroup_cpu(self.host, live), probe.timers(self.host)
             result["snapshot_after"] = probe.snapshot(self.host, self.prof)
             result.update(m)
-            own = gate.own_marker(self.prof, self.session)
             live_paths = {v for v in live.values() if v}
             hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
             act = gate.cpu_activity(p0, p1, hz, max(result["measure_s"], 1e-3), own,
                                     live_paths, count_new=True)
-            window = {"activity": act,
+            accounted = act["own_ticks"] + act["live_ticks"] + act["kernel_ticks"] + \
+                act["foreign_ticks"]
+            window = {"seconds": result["measure_s"], "activity": act,
+                      "unattributed_cpu_s": None if b0 is None or b1 is None
+                      else round(max(0, (b1 - b0) - accounted) / hz, 3),
                       "swap_pages": None if sw0 is None or sw1 is None else sw1 - sw0,
-                      "disk_bytes": None if d0 is None or d1 is None else d1 - d0}
+                      "disk_bytes": None if d0 is None or d1 is None else d1 - d0,
+                      "own_disk_bytes": own_r + own_w}
             foreign, seen_bits, cap_samples, gpu_samples = [], 0, 0, 0
             for line in read_jsonl(os.path.join(idir, "samples.jsonl")):
                 for a in line.get("gpu_apps") or []:
@@ -596,8 +630,10 @@ class Driver:
                                 "foreign": act["foreign"][:20],
                                 "kernel_cpu_s": round(act["kernel_ticks"] / hz, 3),
                                 "own_cpu_s": round(act["own_ticks"] / hz, 3),
+                                "unattributed_cpu_s": window["unattributed_cpu_s"],
                                 "swap_pages": window["swap_pages"],
                                 "disk_bytes": window["disk_bytes"],
+                                "own_read_bytes": own_r, "own_write_bytes": own_w,
                                 "gpu_clock_event_bits": hex(seen_bits),
                                 "sw_power_cap_fraction": round(cap_samples / gpu_samples, 3)
                                 if gpu_samples else None}

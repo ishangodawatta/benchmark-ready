@@ -74,8 +74,15 @@ min_gap_s = 120
 timeout_s = 1800
 
 [contamination]
+# CPU-s a live service may use during one measured iteration.
 live_cpu_s_max = 1.0
 ollama_cpu_s_max = 0.5
+# Over the measured window (rates per second of window, at least 1 s):
+foreign_cpu_rate_max = 0.05       # all foreign processes together, CPU-s/s
+unattributed_cpu_rate_max = 0.10  # CPU no running process accounts for (came and went)
+foreign_proc_cpu_pct_max = 5.0    # any one foreign process, % of one core
+max_swap_pages = 0                # pages in plus out; clear swap before a sweep (README)
+disk_mib_max = 64                 # physical-disk MiB beyond the session's own processes
 retry_cap = 2
 
 [root]

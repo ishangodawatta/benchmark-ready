@@ -88,8 +88,9 @@ class FakeMachine(Host):
         self.write("/proc/stat", f"cpu  {user} 0 0 {idle} 0 0 0 0 0 0\n")
 
     def add_proc(self, pid: int, comm: str, ticks: int, cgroup: str, ppid: int = 1,
-                 start: int = 5000) -> None:
-        fields = ["S", str(ppid)] + ["0"] * 9 + [str(ticks), "0"] + ["0"] * 6 + [str(start)]
+                 start: int = 5000, child_ticks: int = 0) -> None:
+        fields = ["S", str(ppid)] + ["0"] * 9 + [str(ticks), "0", str(child_ticks), "0"] + \
+            ["0"] * 4 + [str(start)]
         self.write(f"/proc/{pid}/stat", f"{pid} ({comm}) " + " ".join(fields) + "\n")
         self.write(f"/proc/{pid}/cgroup", f"0::{cgroup}\n")
 

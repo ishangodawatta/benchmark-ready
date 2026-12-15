@@ -43,9 +43,11 @@ def per_launch(result: dict) -> dict[str, float]:
         if x is not None:
             out[k] = x
     # Share of GPU samples held at the software power cap (recorded, not judged).
-    x = (result.get("window") or {}).get("sw_power_cap_fraction")
-    if x is not None:
-        out["sw_power_cap_fraction"] = x
+    win = result.get("window") or {}
+    if win.get("sw_power_cap_fraction") is not None:
+        out["sw_power_cap_fraction"] = win["sw_power_cap_fraction"]
+    if win.get("own_read_bytes") is not None:  # the session's own page-in whilst measuring
+        out["own_read_mib"] = round(win["own_read_bytes"] / 2 ** 20, 1)
     return out
 
 

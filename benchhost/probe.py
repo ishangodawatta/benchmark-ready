@@ -141,8 +141,29 @@ def cpu_times(host: Host) -> tuple[int, int] | None:
     return sum(v[:8]), idle
 
 
+def cpu_busy_ticks(host: Host) -> int | None:
+    """user + nice + system jiffies from /proc/stat: the time processes account for
+    (interrupt and steal time excluded)."""
+    s = host.read("/proc/stat")
+    if not s or not s.startswith("cpu "):
+        return None
+    v = [int(x) for x in s.splitlines()[0].split()[1:]]
+    return v[0] + v[1] + v[2]
+
+
+def proc_io(host: Host, pid: int) -> tuple[int, int] | None:
+    """(read_bytes, write_bytes) a process caused at the storage layer, page-ins included."""
+    v = {}
+    for line in (host.read(f"/proc/{pid}/io") or "").splitlines():
+        k, _, n = line.partition(":")
+        if k in ("read_bytes", "write_bytes"):
+            v[k] = int(n)
+    return (v["read_bytes"], v["write_bytes"]) if len(v) == 2 else None
+
+
 def proc_table(host: Host) -> dict[int, dict]:
-    """pid -> {comm, ticks, cgroup, ppid}, read from /proc (locale independent)."""
+    """pid -> {comm, ticks, cgroup, ppid}, read from /proc (locale independent). `ticks`
+    includes reaped children's time."""
     out = {}
     for d in host.glob("/proc/[0-9]*/stat"):
         pid = int(d.split("/")[2])
@@ -153,7 +174,9 @@ def proc_table(host: Host) -> dict[int, dict]:
             head, tail = s.rsplit(")", 1)
             comm = head.split("(", 1)[1]
             f = tail.split()
-            ticks = int(f[11]) + int(f[12])
+            # utime + stime + cutime + cstime: children that finished and were reaped
+            # count through their parent, so short-lived work is not lost.
+            ticks = int(f[11]) + int(f[12]) + int(f[13]) + int(f[14])
             ppid = int(f[1])
         except (IndexError, ValueError):
             continue

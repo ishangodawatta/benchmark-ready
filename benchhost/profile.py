@@ -105,10 +105,13 @@ DEFAULTS: dict = {
         "live_cpu_s_max": 1.0,
         "ollama_cpu_s_max": 0.5,
         # Over the measured window, outside the session's own units and the live services:
-        # user-space CPU seconds in total and per process (% of one core), swap pages in
-        # plus out, and MiB read or written on physical disks. Kernel threads are recorded
-        # but not judged (the workload itself drives them).
-        "foreign_cpu_s_max": 2.0,
+        # foreign CPU-s per second of window (all foreign processes; per process as % of
+        # one core), CPU-s per second that no running process accounts for (processes that
+        # came and went), swap pages in plus out, and MiB read or written on physical disks
+        # beyond the session's own processes' I/O. Kernel threads are recorded but not
+        # judged (the workload itself drives them). Rates use a window of at least 1 s.
+        "foreign_cpu_rate_max": 0.05,
+        "unattributed_cpu_rate_max": 0.10,
         "foreign_proc_cpu_pct_max": 5.0,
         "max_swap_pages": 0,
         "disk_mib_max": 64,
