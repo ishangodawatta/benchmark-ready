@@ -17,6 +17,17 @@ from .hostio import Host
 from .store import ensure_private_dir, read_json, utcnow, write_json_atomic, write_json_new
 
 
+HEALTH_RANK = {"unhealthy": 0, "starting": 1, "healthy": 2}
+
+
+def health_ok(recorded: str | None, now: str | None) -> bool:
+    """At least as healthy as recorded (healthy > starting > unhealthy). Only a container
+    that was healthy has a health to regain; anything else passes."""
+    if recorded != "healthy":
+        return True
+    return HEALTH_RANK.get(now or "", -1) >= HEALTH_RANK["healthy"]
+
+
 def is_own_cgroup(marker: str | None, cg: str) -> bool:
     """True if the cgroup belongs to one of the session's own units: the driver
     (`<marker>.service`), its servers (`<marker>-srv-N.service`) or its dead-man. Matched
@@ -622,7 +633,7 @@ class Quiet:
                     continue
             started.append((c, cid))
             results[key] = "ok" + note
-        # Wait for each to regain the health it had when it was stopped.
+        # Wait for each to be at least as healthy as when it was stopped.
         deadline = self.host.monotonic() + self.prof["containers"]["health_wait_s"]
         for c, cid in started:
             key = f"container:{c['name']}"
@@ -632,7 +643,7 @@ class Quiet:
                 if cur is None or not cur["running"]:
                     results[key] = "not running after start"
                     break
-                if c["health"] is None or cur["health"] == c["health"]:
+                if health_ok(c["health"], cur["health"]):
                     break
                 if self.host.monotonic() >= deadline:
                     # Not restored until it is as healthy as it was: the state stays

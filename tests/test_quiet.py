@@ -421,3 +421,31 @@ def test_on_takes_originals_from_pending_display(machine, prof):
     assert q.display_pending() is None, "the new state now carries the originals"
     assert q.off(token="tok2")
     assert machine.volume == {"volume": 0.4, "muted": False}
+
+
+@pytest.mark.parametrize("recorded,after", [("starting", "healthy"),
+                                            ("unhealthy", "healthy"),
+                                            ("unhealthy", "starting"),
+                                            ("starting", "unhealthy")])
+def test_restore_needs_only_as_healthy_as_recorded(machine, prof, recorded, after):
+    """Healthy > starting > unhealthy; a container not healthy when stopped passes."""
+    machine.containers[D]["health"] = recorded
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.containers[D]["health"] = after
+    assert q.off(token="tok1") is True
+    assert q.state() is None
+
+
+def test_recorded_healthy_waits_through_starting(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.containers[D]["health"] = "starting"
+    n = {"i": 0}
+
+    def settle(t):
+        n["i"] += 1
+        if n["i"] == 3:
+            machine.containers[D]["health"] = "healthy"
+    machine.on_sleep = settle
+    assert q.off(token="tok1") is True
