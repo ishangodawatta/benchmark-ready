@@ -1,0 +1,51 @@
+#!/bin/bash
+# Narrow root helper for benchmark A/B toggles. Install a root-owned copy (never run the
+# repository file through sudo: the user could edit it):
+#   sudo install -o root -g root -m 0755 bench-root-helper /usr/local/sbin/bench-root-helper
+# and allow exactly these verbs in sudoers (see sudoers.example).
+#
+#   gpu-lock-clocks MIN MAX   lock the GPU graphics clock range (MHz), GPU 0
+#   gpu-reset-clocks          undo the lock
+#   cpu-turbo on|off          intel_pstate turbo (no_turbo 0 or 1)
+#   status                    print the current values
+#
+# The bench tools record each toggle before applying it and undo it on every exit path.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
+
+die() { echo "bench-root-helper: $*" >&2; exit 2; }
+is_mhz() { [[ "$1" =~ ^[0-9]{3,4}$ ]]; }
+
+case "${1:-}" in
+  gpu-lock-clocks)
+    [ "$#" -eq 3 ] || die "usage: gpu-lock-clocks MIN MAX"
+    is_mhz "$2" && is_mhz "$3" || die "clocks must be whole MHz"
+    [ "$2" -le "$3" ] || die "MIN must not exceed MAX"
+    max=$(nvidia-smi -i 0 --query-gpu=clocks.max.sm --format=csv,noheader,nounits | tr -d ' ')
+    [[ "$max" =~ ^[0-9]+$ ]] || die "cannot read the maximum clock"
+    [ "$3" -le "$max" ] || die "MAX above the GPU's maximum ($max MHz)"
+    exec nvidia-smi -i 0 -lgc "$2,$3"
+    ;;
+  gpu-reset-clocks)
+    [ "$#" -eq 1 ] || die "usage: gpu-reset-clocks"
+    exec nvidia-smi -i 0 -rgc
+    ;;
+  cpu-turbo)
+    [ "$#" -eq 2 ] || die "usage: cpu-turbo on|off"
+    [ -w "$NO_TURBO" ] || die "$NO_TURBO not writable (not intel_pstate?)"
+    case "$2" in
+      on) echo 0 > "$NO_TURBO" ;;
+      off) echo 1 > "$NO_TURBO" ;;
+      *) die "usage: cpu-turbo on|off" ;;
+    esac
+    ;;
+  status)
+    [ "$#" -eq 1 ] || die "usage: status"
+    echo "no_turbo=$(cat "$NO_TURBO" 2>/dev/null || echo unknown)"
+    nvidia-smi -i 0 --query-gpu=clocks.sm,clocks.max.sm,clocks_event_reasons.active \
+      --format=csv,noheader
+    ;;
+  *) die "unknown verb; see the header of this file" ;;
+esac

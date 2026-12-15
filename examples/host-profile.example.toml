@@ -1,0 +1,81 @@
+# Example host profile. Every name below is invented: copy this file outside the
+# repository and describe your own machine. Unknown keys are an error.
+
+[paths]
+state_dir = "~/.local/state/bench-host"
+results_dir = "~/bench-results/example"      # durable, outside any repository; mode 700
+gpu_lock = "~/.local/state/bench-host/gpu-bench.lock"
+foreign_state = []                           # files that mean another tool holds bench mode
+
+[units]
+prefix = "bench"                             # transient units: bench-<session>.service ...
+# Runtime-masked and stopped during a session (blocks D-Bus activation; gone at reboot).
+mask_runtime = ["calendar-sync.service", "contacts-sync.service"]
+# Masked permanently by the owner; the gate aborts if one is unmasked or running.
+expect_masked = ["file-indexer.service"]
+
+[containers]
+stop_projects = ["photo-library", "media-server"]   # compose projects stopped and restored by id
+ci_projects = ["ci"]                                # runners: stopped only when idle
+keep_projects = []
+unknown = "refuse"                                  # a container in no list blocks bench mode
+ci_listener = "Runner.Listener"
+ci_worker = "Runner.Worker"
+ci_wait_max_s = 1800
+stop_timeout_s = 30
+health_wait_s = 240
+
+[live]
+# Never stopped. They may run but must be idle at the gate, and their CPU use during a
+# measured iteration makes it contaminated (kept, excluded, re-queued).
+user_units = ["home-assistant-agent.service", "speech-to-text.service"]
+system_units = ["ollama.service"]
+projects = ["chat-bridge"]
+idle_cpu_pct = 2.0
+ollama_url = "http://127.0.0.1:11434"
+ollama_unit = "ollama.service"
+
+[display]
+backlight = "intel_backlight"
+brightness = 0
+volume = 0.0
+
+[other_bench]
+comm = ["llama-server", "llama-bench"]
+action = "refuse"
+
+[gate]
+sample_s = 10
+min_idle_pct = 90.0
+max_proc_cpu_pct = 5.0
+vram_tolerance_mib = 64
+require_ac = true
+power_profile = "performance"
+forbidden_comm = ["apt", "apt-get", "dpkg", "unattended-upgr", "gnome-software"]
+timer_margin_s = 60
+wait_max_s = 1800
+poll_s = 30
+
+[sensors]
+cpu_hwmon = "coretemp"
+cpu_label = "Package id 0"
+fan_hwmon = ""                               # hwmon name with fanN_input, if any
+
+[thermal]
+baseline_min_s = 600
+baseline_slope_max = 0.3
+margin_c = 3.0
+fan_margin_rpm = 300
+window_s = 60
+consecutive = 3
+gpu_slope_min = -0.2
+min_gap_s = 120
+timeout_s = 1800
+
+[contamination]
+live_cpu_s_max = 1.0
+ollama_cpu_s_max = 0.5
+retry_cap = 2
+
+[root]
+helper = ""                                  # e.g. /usr/local/sbin/bench-root-helper

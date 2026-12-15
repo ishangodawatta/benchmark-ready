@@ -1,0 +1,10 @@
+# Allows one user to run the bench root helper's verbs, and nothing else, without a
+# password. Replace USER. Install (the file name must not contain a dot, or sudo ignores it):
+#   sudo install -o root -g root -m 0440 sudoers.example /etc/sudoers.d/bench-root-helper
+#   sudo visudo -cf /etc/sudoers.d/bench-root-helper
+# The helper must be a root-owned copy outside any user-writable directory.
+USER ALL=(root) NOPASSWD: /usr/local/sbin/bench-root-helper gpu-lock-clocks *, \
+    /usr/local/sbin/bench-root-helper gpu-reset-clocks, \
+    /usr/local/sbin/bench-root-helper cpu-turbo on, \
+    /usr/local/sbin/bench-root-helper cpu-turbo off, \
+    /usr/local/sbin/bench-root-helper status

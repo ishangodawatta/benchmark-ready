@@ -1,0 +1,20 @@
+# A dry run of the whole loop without any model: two configurations, two rounds.
+[session]
+name = "dry"
+purpose = "test"          # "measure" requires 3 to 5 rounds
+rounds = 2
+# seed = 1234             # recorded in the journal; drawn at random when absent
+warmup = 1
+gate_duration_s = 120     # the gate refuses when a timer is due within this
+iteration_budget_s = 300  # the dead-man deadline of one measured iteration
+max_s = 7200              # RuntimeMaxSec of the driver unit
+
+[[config]]
+id = "sleep"
+workload = "dry-sleep"
+params = { seconds = 3 }
+
+[[config]]
+id = "cpu"
+workload = "dry-cpu"
+params = { mib = 64, reps = 3 }

@@ -1,0 +1,16 @@
+# Boot-time recovery: if the machine rebooted (or the user manager restarted) whilst bench
+# mode was on, restore it. Requires lingering (loginctl enable-linger USER) so it runs
+# without a login. Replace the paths, then:
+#   cp bench-recover.service.example ~/.config/systemd/user/bench-recover.service
+#   systemctl --user daemon-reload && systemctl --user enable bench-recover.service
+# It does nothing when bench mode is off or its owner is still alive.
+[Unit]
+Description=Restore a benchmark quiet state left behind by a crash or reboot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /path/to/eval/host/bench.py --profile /path/to/host-profile.toml recover
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target
