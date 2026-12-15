@@ -341,31 +341,33 @@ class Quiet:
             st = self.state()
             if not st or st["owner"].get("token") != token:
                 raise lease.LeaseError("set_toggles needs the session's lease")
-            active = {t["kind"]: t for t in st["toggles"] if t["applied"]}
+            active = {t["kind"]: t for t in st["toggles"] if t["state"] != "undone"}
             for kind, t in list(active.items()):
-                if want.get(kind) != t["value"]:
-                    self._undo_toggle(st, t)
+                if want.get(kind) != t["value"] or t["state"] != "applied":
+                    if not self._undo_toggle(st, t):
+                        raise QuietError(f"cannot reset {kind}")
+                    active.pop(kind)
             for kind, value in want.items():
-                if value is None or (kind in active and active[kind]["value"] == value):
+                if value is None or kind in active:
                     continue
-                if kind == "gpu_clock_lock":
-                    rec = {"kind": kind, "value": value, "applied": False, "original": None}
-                    st["toggles"].append(rec)
-                    self._save(st)
-                    r = self._helper("gpu-lock-clocks", str(int(value[0])), str(int(value[1])))
-                elif kind == "cpu_turbo":
-                    orig = probe.first_line(self.host,
-                                            "/sys/devices/system/cpu/intel_pstate/no_turbo")
-                    rec = {"kind": kind, "value": value, "applied": False, "original": orig}
-                    st["toggles"].append(rec)
-                    self._save(st)
-                    r = self._helper("cpu-turbo", "on" if value else "off")
-                else:
+                if kind not in ("gpu_clock_lock", "cpu_turbo"):
                     raise QuietError(f"unknown toggle {kind}")
+                orig = probe.first_line(self.host, "/sys/devices/system/cpu/intel_pstate/no_turbo") \
+                    if kind == "cpu_turbo" else None
+                # On record before the helper runs: if anything dies from here on, restore
+                # resets it (the reset is idempotent).
+                rec = {"kind": kind, "value": value, "state": "pending", "original": orig,
+                       "at": utcnow()}
+                st["toggles"].append(rec)
+                self._save(st)
+                if kind == "gpu_clock_lock":
+                    r = self._helper("gpu-lock-clocks", str(int(value[0])), str(int(value[1])))
+                else:
+                    r = self._helper("cpu-turbo", "on" if value else "off")
                 if not r.ok:
                     self._undo_toggle(st, rec)
                     raise QuietError(f"root helper failed for {kind}: {r.err.strip()}")
-                rec["applied"] = True
+                rec["state"] = "applied"
                 self._save(st)
 
     def _undo_toggle(self, st: dict, t: dict) -> bool:
@@ -379,7 +381,7 @@ class Quiet:
         except QuietError:
             ok = False
         if ok:
-            t["applied"] = False
+            t["state"] = "undone"
             t["undone_at"] = utcnow()
         self._save(st)
         return ok
@@ -482,7 +484,7 @@ class Quiet:
         results: dict[str, str] = {}
 
         for t in st["toggles"]:
-            if t["applied"]:
+            if t["state"] != "undone":  # pending or applied: reset either way
                 results[f"toggle:{t['kind']}"] = "ok" if self._undo_toggle(st, t) else "failed"
 
         for u in st["units"]:
@@ -606,6 +608,6 @@ class Quiet:
                 "owner_alive": alive, "entered_at": st["entered_at"],
                 "containers_stopped": [c["name"] for c in st["containers"] if c["stopped"]],
                 "units_masked": [u["unit"] for u in st["units"] if u["masked"]],
-                "toggles": [t for t in st["toggles"] if t["applied"]],
+                "toggles": [t for t in st["toggles"] if t["state"] != "undone"],
                 "killed": st["killed"], "deviations": self.check(st),
                 "restore_results": st.get("restore_results")}

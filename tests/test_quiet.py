@@ -302,3 +302,44 @@ def test_volume_never_applied_is_reported(machine, prof):
     import json
     rec = json.load(open(glob.glob(os.path.join(q.history, "*.json"))[0]))
     assert rec["restore_results"]["display:volume"] == "not applied (read back differs)"
+
+
+def test_toggle_recorded_pending_before_helper_and_reset_on_restore(machine, tmp_path):
+    """A crash while the helper runs must not leave a lock behind: the toggle is on record
+    (pending) before the call, and restore resets every recorded toggle."""
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    prof = make_profile(str(tmp_path), root={"helper": str(helper)})
+    q = Quiet(machine, prof)
+    q.on(owner())
+    seen = {}
+    real_run = machine.run
+
+    def crash_in_helper(argv, timeout=60, stdin=None):
+        if argv[:2] == ["sudo", "-n"] and "gpu-lock-clocks" in argv:
+            seen["state"] = q.state()["toggles"][-1]["state"]
+            raise KeyboardInterrupt  # the driver dies whilst the helper runs
+        return real_run(argv, timeout, stdin)
+    machine.run = crash_in_helper
+    with pytest.raises(KeyboardInterrupt):
+        q.set_toggles("tok1", {"gpu_clock_lock": [1500, 1500]})
+    machine.run = real_run
+    assert seen["state"] == "pending"
+    machine.helper_calls.clear()
+    assert q.off(token="tok1")
+    assert ["gpu-reset-clocks"] in machine.helper_calls
+
+
+def test_failed_toggle_reset_failure_keeps_state(machine, tmp_path):
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    prof = make_profile(str(tmp_path), root={"helper": str(helper)})
+    q = Quiet(machine, prof)
+    q.on(owner())
+    q.set_toggles("tok1", {"cpu_turbo": False})
+    real_run = machine.run
+    machine.run = lambda argv, timeout=60, stdin=None: (
+        __import__("benchhost.hostio").hostio.Result(1, "", "denied")
+        if argv[0] == "sudo" else real_run(argv, timeout, stdin))
+    assert q.off(token="tok1") is False
+    assert q.state()["restore_results"]["toggle:cpu_turbo"] == "failed"
