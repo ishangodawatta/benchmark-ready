@@ -12,6 +12,7 @@ from .hostio import Host
 
 GPU_FIELDS = [
     "name", "driver_version", "temperature.gpu", "power.draw", "power.limit",
+    "enforced.power.limit",
     "power.default_limit", "power.max_limit", "clocks.sm", "clocks.mem", "clocks.max.sm",
     "utilization.gpu", "memory.used", "memory.total", "memory.free", "pstate",
     "persistence_mode", "vbios_version", "clocks_event_reasons.active",
@@ -328,7 +329,7 @@ def ollama_version(host: Host, url: str) -> str | None:
 # Power and platform -----------------------------------------------------------------------
 def first_line(host: Host, path: str) -> str | None:
     s = host.read(path)
-    return _text(s.splitlines()[0]) if s and s.strip() else None
+    return s.splitlines()[0].strip() or None if s and s.strip() else None
 
 
 def ac_online(host: Host) -> bool | None:
