@@ -2,6 +2,7 @@ import os
 
 import pytest
 from benchhost import lease
+from benchhost.profile import ProfileError
 from benchhost.quiet import Quiet, QuietError
 from fakes import make_profile
 
@@ -188,15 +189,23 @@ def test_unknown_container_refused_before_any_change(machine, prof):
     assert not any(c[:2] == ["docker", "stop"] for c in machine.calls)
 
 
-def test_other_benchmark_refused_or_killed(machine, tmp_path):
+def test_other_benchmark_refused_never_killed(machine, tmp_path):
     machine.add_proc(900, "llama-bench", 10, "/user.slice/other.scope")
     prof = make_profile(str(tmp_path / "a"))
     with pytest.raises(QuietError, match="other benchmark"):
         Quiet(machine, prof).on(owner())
-    prof = make_profile(str(tmp_path / "b"), other_bench={"comm": ["llama-bench"],
-                                                          "action": "kill"})
-    st = Quiet(machine, prof).on(owner())
-    assert 900 in machine.killed and st["killed"][0]["comm"] == "llama-bench"
+    assert machine.killed == [] and Quiet(machine, prof).state() is None
+    with pytest.raises(ProfileError, match="never killed"):
+        make_profile(str(tmp_path / "b"), other_bench={"comm": ["llama-bench"],
+                                                       "action": "kill"})
+
+
+def test_other_benchmark_mid_session_is_a_deviation_not_killed(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.add_proc(902, "llama-bench", 10, "/user.slice/other.scope")
+    assert any("other benchmark" in d for d in q.reconcile("tok1"))
+    assert machine.killed == []
 
 
 def test_own_benchmark_processes_not_counted(machine, prof):
@@ -263,10 +272,10 @@ def test_toggle_without_helper_fails_closed(machine, prof):
 
 
 def test_live_service_never_treated_as_other_benchmark(machine, tmp_path):
-    prof = make_profile(str(tmp_path), other_bench={"comm": ["assistant"], "action": "kill"})
+    prof = make_profile(str(tmp_path), other_bench={"comm": ["assistant"]})
     machine.add_proc(950, "assistant", 10, "/user.slice/app.slice/assistant.service")
-    st = Quiet(machine, prof).on(owner())
-    assert 950 not in machine.killed and st["killed"] == []
+    Quiet(machine, prof).on(owner())  # not refused: a live service is not a benchmark
+    assert 950 not in machine.killed
 
 
 def test_runtime_mask_ineffective_for_user_config_unit(machine, tmp_path):

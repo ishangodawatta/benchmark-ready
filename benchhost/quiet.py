@@ -10,7 +10,6 @@ restored, and the state is cleared only when every item is back or explicitly wa
 from __future__ import annotations
 
 import os
-import signal
 
 from . import lease, probe
 from .hostio import Host
@@ -151,7 +150,7 @@ class Quiet:
     def _enter(self, owner: dict) -> dict:
         own = f"{self.prof['units']['prefix']}-{owner['session']}"
         others = self.other_bench(own)
-        if others and self.prof["other_bench"]["action"] == "refuse":
+        if others:  # never another session's processes to kill: wait for them instead
             raise QuietError(f"other benchmark processes running: {others}")
         cs = probe.containers(self.host)
         if cs is None:
@@ -164,7 +163,7 @@ class Quiet:
         st = {
             "version": 1, "owner": owner, "boot_id": probe.boot_id(self.host),
             "entered_at": utcnow(), "phase": "entering",
-            "containers": [], "units": [], "toggles": [], "killed": [],
+            "containers": [], "units": [], "toggles": [],
             "display": {"brightness": probe.brightness(self.host, self.prof),
                         "volume": vol["volume"] if vol else None,
                         "muted": vol["muted"] if vol else None,
@@ -173,8 +172,6 @@ class Quiet:
         }
         write_json_new(self.state_path, st)  # O_EXCL: two sessions cannot both enter
         try:
-            for p in others:
-                self._kill(st, p)
             self._stop_ci(st, cls["ci"])
             self._stop_containers(st, cls["stop"] + (
                 cls["unknown"] if self.prof["containers"]["unknown"] == "stop" else []))
@@ -192,16 +189,6 @@ class Quiet:
         self.log(f"on: {sum(c['stopped'] for c in st['containers'])} containers stopped, "
                  f"{sum(u['masked'] for u in st['units'])} units masked")
         return st
-
-    def _kill(self, st: dict, p: dict) -> None:
-        st["killed"].append({**p, "at": utcnow()})
-        self._save(st)
-        self.host.kill(p["pid"], signal.SIGTERM)
-        for _ in range(20):
-            if probe.proc_starttime(self.host, p["pid"]) is None:
-                return
-            self.host.sleep(0.5)
-        self.host.kill(p["pid"], signal.SIGKILL)
 
     def _record_container(self, st: dict, x: dict, role: str) -> dict:
         rec = {k: x[k] for k in ("id", "name", "project", "service", "depends_on", "health",
@@ -454,10 +441,6 @@ class Quiet:
             else:
                 self.host.run(["systemctl", "--user", "mask", "--runtime", "--now", u["unit"]])
                 u["masked"] = True
-        if self.prof["other_bench"]["action"] == "kill":
-            own = f"{self.prof['units']['prefix']}-{st['owner'].get('session')}"
-            for p in self.other_bench(own):
-                self._kill(st, p)
         self._save(st)
         return dev
 
@@ -609,5 +592,5 @@ class Quiet:
                 "containers_stopped": [c["name"] for c in st["containers"] if c["stopped"]],
                 "units_masked": [u["unit"] for u in st["units"] if u["masked"]],
                 "toggles": [t for t in st["toggles"] if t["state"] != "undone"],
-                "killed": st["killed"], "deviations": self.check(st),
+                "deviations": self.check(st),
                 "restore_results": st.get("restore_results")}

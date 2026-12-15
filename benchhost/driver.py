@@ -343,7 +343,7 @@ class Driver:
                       "units_masked": len(st.get("units", [])),
                       "containers": [c["name"] for c in st.get("containers", [])],
                       "units": [u["unit"] for u in st.get("units", [])],
-                      "killed": st.get("killed", [])},
+},
             "live_services": sorted(gate.live_cgroups(self.host, self.prof)),
             "memory": probe.meminfo(self.host),
         }

@@ -57,7 +57,8 @@ DEFAULTS: dict = {
     "other_bench": {
         # Exact process names (comm) of benchmark programs not started by this session.
         "comm": [],
-        # "refuse" (bench mode is not entered) or "kill" (SIGTERM, then SIGKILL; recorded).
+        # Only "refuse": bench mode is not entered whilst one runs (the driver retries for
+        # gate.wait_max_s). Another session's processes are never killed.
         "action": "refuse",
     },
     "gate": {
@@ -142,8 +143,9 @@ def load(path: str | None) -> dict:
     prof["root"]["helper"] = expand(prof["root"]["helper"])
     if prof["containers"]["unknown"] not in ("refuse", "stop"):
         raise ProfileError("containers.unknown must be refuse or stop")
-    if prof["other_bench"]["action"] not in ("refuse", "kill"):
-        raise ProfileError("other_bench.action must be refuse or kill")
+    if prof["other_bench"]["action"] != "refuse":
+        raise ProfileError("other_bench.action must be refuse: another session's "
+                           "processes are never killed")
     overlap = set(prof["containers"]["keep_projects"]) & (
         set(prof["containers"]["stop_projects"]) | set(prof["containers"]["ci_projects"]))
     overlap |= set(prof["live"]["projects"]) & (
