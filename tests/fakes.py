@@ -27,6 +27,7 @@ class FakeMachine(Host):
         self.ollama: list[str] | None = []
         self.volume = {"volume": 0.4, "muted": False}
         self.brightness_ok = True
+        self.volume_ignores = 0
         self.session = "7"
         self.fail_start: set[str] = set()
         self.killed: list[int] = []
@@ -262,6 +263,9 @@ class FakeMachine(Host):
                 return Result(0, f"Volume: {v['volume']:.2f}" + (" [MUTED]" if v["muted"]
                                                                   else "") + "\n")
             if argv[1] == "set-volume":
+                if self.volume_ignores > 0:  # wpctl exits 0 without applying it
+                    self.volume_ignores -= 1
+                    return Result(0)
                 self.volume["volume"] = float(argv[-1])
                 return Result(0)
             if argv[1] == "set-mute":

@@ -287,20 +287,32 @@ class Quiet:
                                "GetSession", "s", session])
             if r.ok and '"' in r.out:
                 path = r.out.split('"')[1]
-        r = self.host.run(["busctl", "call", "org.freedesktop.login1", path,
-                           "org.freedesktop.login1.Session", "SetBrightness", "ssu",
-                           "backlight", dev, str(int(value))])
-        return r.ok
+        for _ in range(5):
+            r = self.host.run(["busctl", "call", "org.freedesktop.login1", path,
+                               "org.freedesktop.login1.Session", "SetBrightness", "ssu",
+                               "backlight", dev, str(int(value))])
+            if not r.ok:
+                return False
+            if probe.brightness(self.host, self.prof) == int(value):
+                return True
+            self.host.sleep(0.5)
+        return False
 
     def _set_volume(self, vol: float | None, muted: bool | None) -> bool:
-        ok = True
-        if vol is not None:
-            ok &= self.host.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@",
-                                 f"{vol:.2f}"]).ok
-        if muted is not None:
-            ok &= self.host.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@",
-                                 "1" if muted else "0"]).ok
-        return ok
+        """Set and read back: wpctl sometimes exits 0 without applying an absolute volume,
+        so retry a few times and report failure if it never takes."""
+        for _ in range(5):
+            if vol is not None:
+                self.host.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{vol:.2f}"])
+            if muted is not None:
+                self.host.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@",
+                               "1" if muted else "0"])
+            now = probe.volume(self.host)
+            if now and (vol is None or abs(now["volume"] - vol) < 0.006) and \
+                    (muted is None or now["muted"] == muted):
+                return True
+            self.host.sleep(0.5)
+        return False
 
     def _display_quiet(self, st: dict) -> None:
         d = st["display"]
@@ -510,7 +522,7 @@ class Quiet:
                     results["display:brightness"] = "SetBrightness refused"
             if d.get("volume") is not None:
                 results["display:volume"] = "ok" if self._set_volume(d["volume"], d["muted"]) \
-                    else "wpctl refused"
+                    else "not applied (read back differs)"
         except Exception as e:  # noqa: BLE001
             results["display"] = f"error: {e!r}"
 

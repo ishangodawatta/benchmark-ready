@@ -283,3 +283,22 @@ def test_runtime_mask_ineffective_for_user_config_unit(machine, tmp_path):
     q.reconcile("tok1")
     assert not u["active"]
     assert q.off(token="tok1") and u["active"]
+
+
+def test_volume_read_back_and_retried(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.volume_ignores = 2
+    assert q.off(token="tok1")
+    assert machine.volume == {"volume": 0.4, "muted": False}
+
+
+def test_volume_never_applied_is_reported(machine, prof):
+    q = Quiet(machine, prof)
+    q.on(owner())
+    machine.volume_ignores = 99
+    assert q.off(token="tok1")  # display never blocks clearing, but it is recorded
+    import glob
+    import json
+    rec = json.load(open(glob.glob(os.path.join(q.history, "*.json"))[0]))
+    assert rec["restore_results"]["display:volume"] == "not applied (read back differs)"
