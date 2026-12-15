@@ -1,3 +1,4 @@
+import os
 from collections import Counter
 
 import pytest
@@ -100,3 +101,23 @@ def test_only_test_sessions_may_skip_thermal():
     with pytest.raises(plan.PlanError, match="skip"):
         plan.validate(_plan(rounds=3, thermal=False))
     assert plan.validate(_plan(rounds=1, purpose="test", thermal=False))
+
+
+def test_write_json_new_is_exclusive_and_never_torn(tmp_path, monkeypatch):
+    import json as _json
+
+    from benchhost import store
+    p = str(tmp_path / "state.json")
+    store.write_json_new(p, {"a": 1})
+    with pytest.raises(FileExistsError):
+        store.write_json_new(p, {"a": 2})
+    assert store.read_json(p) == {"a": 1}
+    q = str(tmp_path / "other.json")
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(_json, "dump", boom)
+    with pytest.raises(OSError):
+        store.write_json_new(q, {"b": 1})
+    assert not os.path.exists(q), "a failed write leaves no half-written file behind"
+    assert os.listdir(tmp_path) == ["state.json"]

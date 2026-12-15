@@ -41,13 +41,20 @@ def write_json_atomic(path: str, data) -> None:
 
 
 def write_json_new(path: str, data) -> None:
-    """Write a file that must not exist yet (results are never overwritten)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
+    """Write a file that must not exist yet (results are never overwritten). Written to a
+    temporary file first and linked into place, so the name never holds a torn file."""
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp, path)  # fails if the name exists: exclusive like O_EXCL
+    finally:
+        os.unlink(tmp)
+    _fsync_dir(os.path.dirname(os.path.abspath(path)))
 
 
 def read_json(path: str, default=None):

@@ -456,6 +456,18 @@ def test_launch_builds_unit_with_stop_post_restore(machine, prof, tmp_path):
     assert os.stat(info["dir"]).st_mode & 0o777 == 0o700
 
 
+def test_stop_timeout_covers_the_restore(machine, tmp_path):
+    """ExecStopPost waits for container health: the stop timeout must allow for it."""
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), containers={"health_wait_s": 300})
+    plan = tmp_path / "p.toml"
+    plan.write_text(PLAN)
+    driver.launch(machine, prof, None, str(plan))
+    run = next(c for c in machine.calls if c[0] == "systemd-run")
+    t = next(int(x.split("=")[1]) for x in run if x.startswith("TimeoutStopSec="))
+    assert t >= 300 + 300
+
+
 def test_driver_waits_for_transient_refusal(machine, prof, tmp_path):
     ticking(machine)
     machine.add_container("c" * 64, "adhoc-build", None, "x")

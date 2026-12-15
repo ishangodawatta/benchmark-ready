@@ -83,7 +83,10 @@ def launch(host: Host, prof: dict, profile_path: str | None, plan_path: str,
     budget = int(plan_mod.load(os.path.join(sdir, "plan.toml"))["session"].get("max_s", 86400))
     argv = ["systemd-run", "--user", f"--unit={names['driver']}", "--collect", "--quiet",
             "-p", f"ExecStopPost={stop_post}", "-p", f"RuntimeMaxSec={budget}",
-            "-p", "TimeoutStopSec=180", "-p", "KillMode=mixed",
+            # The restore in ExecStopPost waits for container health, so allow for it plus
+            # stopping the driver and starting the containers.
+            "-p", f"TimeoutStopSec={int(prof['containers']['health_wait_s']) + 600}",
+            "-p", "KillMode=mixed",
             *py, "drive", "--session-dir", sdir, "--token", token, "--unit",
             names["driver"]]
     r = host.run(argv, timeout=60)
