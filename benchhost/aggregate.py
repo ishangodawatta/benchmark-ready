@@ -89,7 +89,7 @@ def collect(sdir: str) -> dict:
 PUB_SOFTWARE = ("kernel", "os", "nvidia_driver", "cuda_supported", "ollama_version")
 PUB_PLATFORM = ("cpu_model", "microcode", "bios_version", "platform_profile", "epp",
                 "governor", "no_turbo", "power_profile", "ac_online", "battery_charge_limit",
-                "thp", "swappiness")
+                "thp", "swappiness", "nvidia_powerd")
 PUB_GPU = ("name", "driver_version", "power_limit", "power_default_limit", "power_max_limit",
            "persistence_mode", "vbios_version")
 PUB_MODEL = ("repo", "commit", "relative", "sha256", "size")

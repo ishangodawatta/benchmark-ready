@@ -345,6 +345,11 @@ def power_profile(host: Host) -> str | None:
     return r.out.strip() or None if r.ok else None
 
 
+def _unit_active(host: Host, unit: str) -> str | None:
+    r = host.run(["systemctl", "show", "-p", "ActiveState", "--value", unit], timeout=10)
+    return r.out.strip() or None if r.ok else None
+
+
 def platform(host: Host) -> dict:
     cpuinfo = host.read("/proc/cpuinfo") or ""
     model = re.search(r"^model name\s*:\s*(.+)$", cpuinfo, re.MULTILINE)
@@ -365,6 +370,7 @@ def platform(host: Host) -> dict:
         "ac_online": ac_online(host),
         "battery_charge_limit": bat[0] if bat else None,
         "thp": first_line(host, "/sys/kernel/mm/transparent_hugepage/enabled"),
+        "nvidia_powerd": _unit_active(host, "nvidia-powerd.service"),
         "swappiness": first_line(host, "/proc/sys/vm/swappiness"),
     }
 
