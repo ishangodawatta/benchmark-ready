@@ -2,7 +2,8 @@
 # start to first token, with page-cache residency measured before the launch).
 # The flags must contain `--fit off` and fix the GPU/CPU split in full (-ngl, -c and any
 # MoE override; find it once with llama-fit-params, save its output, point fit_output at
-# that file and copy the split here); the same flags are used for every repeat. The full argv is recorded per launch.
+# that file and copy the split here); the same flags are used for every repeat. The full
+# argv is recorded per launch.
 [session]
 name = "moe-compare"
 purpose = "measure"

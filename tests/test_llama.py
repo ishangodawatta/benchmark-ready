@@ -175,3 +175,12 @@ def test_measure_fails_when_prompt_differs_from_plan(machine, prof, tmp_path):
     w, d = make(machine, prof, cfg(prompt_n=650), tmp_path)
     with pytest.raises(workloads.WorkloadError, match="prompt_n"):
         w.start(d)
+
+
+def test_example_plan_flags_are_accepted(machine, prof):
+    from benchhost import plan
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pl = plan.load(os.path.join(here, "examples", "plan-llama.example.toml"))
+    for c in pl["config"]:
+        fr = workloads.make(machine, prof, c, {}).prepare()
+        assert fr["flags"][:2] == ["--fit", "off"] and fr["n_ctx"] > 0
