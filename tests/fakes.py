@@ -28,6 +28,11 @@ class FakeMachine(Host):
         self.volume = {"volume": 0.4, "muted": False}
         self.brightness_ok = True
         self.volume_ignores = 0
+        self.http: dict = {}  # url suffix -> fn(body) for fake HTTP servers
+        self.bound_ports: set[int] = set()
+        self.evicted: list[str] = []
+        self.residency: float | None = 0.9
+        self.started_units: list = []
         self.session = "7"
         self.fail_start: set[str] = set()
         self.killed: list[int] = []
@@ -111,7 +116,17 @@ class FakeMachine(Host):
     def popen(self, argv):
         raise OSError("fake machine: no long-running processes")
 
+    def port_in_use(self, port: int) -> bool:
+        return port in self.bound_ports
+
+    def evict(self, paths) -> None:
+        self.evicted.extend(paths)
+        self.residency = 0.0
+
     def http_json(self, url: str, timeout: float = 5, body=None):
+        for suffix, fn in self.http.items():
+            if url.endswith(suffix):
+                return fn(body)
         if url.endswith("/api/ps"):
             if self.ollama is None:
                 raise OSError("down")
@@ -187,7 +202,7 @@ class FakeMachine(Host):
             vals = {"ActiveState": "active" if u["active"] else "inactive",
                     "LoadState": "masked" if u["runtime_mask"] else u["load"],
                     "UnitFileState": "masked-runtime" if u["runtime_mask"] else "static",
-                    "ControlGroup": u.get("cgroup") or "", "MainPID": "0"}
+                    "ControlGroup": u.get("cgroup") or "", "MainPID": str(u.get("pid", 0))}
             if "--value" in a:
                 return Result(0, "\n".join(vals[p] for p in props) + "\n")
             return Result(0, "".join(f"{p}={vals[p]}\n" for p in props))
@@ -274,7 +289,19 @@ class FakeMachine(Host):
         if cmd == "sudo":
             self.helper_calls.append(argv[3:])
             return Result(0)
-        if cmd in ("systemd-run", "git", "fincore", "ldd"):
+        if cmd == "systemd-run":
+            unit = next((x.split("=", 1)[1] for x in argv if x.startswith("--unit=")), None)
+            if unit and not any(x.startswith("--on-") for x in argv):
+                name = unit if unit.endswith(".service") else unit + ".service"
+                self.unit(name, active=True)["pid"] = 4242
+                self.started_units.append((name, argv))
+            return Result(0, "")
+        if cmd == "fincore":
+            if self.residency is None:
+                return Result(1, "", "fincore failed")
+            size = 1000
+            return Result(0, f"{int(size * self.residency)} {size}\n")
+        if cmd in ("git", "ldd"):
             return Result(0, "")
         return Result(127, "", f"fake: unknown command {shlex.join(argv)}")
 

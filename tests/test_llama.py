@@ -1,0 +1,177 @@
+"""LlamaServer against a fake llama-server (HTTP) and fake systemd."""
+import os
+
+import pytest
+
+from benchhost import workloads
+
+MODEL = "/models/m-Q4.gguf"
+GOOD = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "8192", "-fa", "on"]
+
+
+def cfg(**params):
+    p = {"binary": "/opt/llama-server", "model": MODEL, "flags": GOOD, "n_predict": 16,
+         "reps": 2, "port": 18999}
+    p.update(params)
+    return {"id": "m", "workload": "llama-server", "params": p}
+
+
+def fake_server(machine, model=MODEL, n_ctx=8192, prompt_n=700, predicted=None):
+    calls = []
+
+    def completion(body):
+        calls.append(body)
+        n = body["n_predict"] if predicted is None or body["n_predict"] == 1 else predicted
+        return {"timings": {"prompt_n": prompt_n, "predicted_n": n, "prompt_ms": 100.0,
+                            "predicted_ms": 50.0, "prompt_per_second": 7000.0,
+                            "predicted_per_second": 320.0}}
+    machine.http = {"/health": lambda b: {"status": "ok"},
+                    "/props": lambda b: {"model_path": model,
+                                         "default_generation_settings": {"n_ctx": n_ctx}},
+                    "/completion": completion}
+    return calls
+
+
+def make(machine, prof, c, tmp_path):
+    w = workloads.make(machine, prof, c, {"unit_base": "bench-s", "slot": 1,
+                                         "driver_unit": "bench-s.service"})
+    w.ctx["frozen"] = w.prepare()
+    d = tmp_path / "iter"
+    d.mkdir(exist_ok=True)
+    return w, str(d)
+
+
+# prepare: the split must be frozen ---------------------------------------------------------
+@pytest.mark.parametrize("flags,msg", [
+    (["-ngl", "99", "-c", "8192"], "--fit off"),
+    (["--fit", "on", "-ngl", "99", "-c", "8192"], "--fit off"),
+    (["--fit", "off", "-c", "8192"], "-ngl"),
+    (["--fit", "off", "-ngl", "99"], "-c"),
+    (["--fit", "off", "-ngl", "99", "-c", "8192", "--n-cpu-moe"], "--n-cpu-moe"),
+    (["--fit", "off", "-ngl", "99", "-c", "8192", "-ot", "-fa"], "-ot"),
+    (["--fit", "off", "-fitt", "512", "-ngl", "99", "-c", "8192"], "-fitt"),
+])
+def test_prepare_rejects_unfrozen_flags(machine, prof, flags, msg):
+    w = workloads.make(machine, prof, cfg(flags=flags), {})
+    with pytest.raises(workloads.WorkloadError, match=msg):
+        w.prepare()
+
+
+def test_prepare_accepts_fit_off_and_records_fit_output(machine, prof, tmp_path):
+    fit = tmp_path / "fit.txt"
+    fit.write_text("-ngl 99 --n-cpu-moe 20\n")
+    w = workloads.make(machine, prof, cfg(fit_output=str(fit)), {})
+    fr = w.prepare()
+    assert fr["flags"] == GOOD and fr["fit_output"]["text"].startswith("-ngl 99")
+    assert len(fr["fit_output"]["sha256"]) == 64
+
+
+# start --------------------------------------------------------------------------------------
+def test_start_records_argv_reload_and_counts(machine, prof, tmp_path):
+    calls = fake_server(machine)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    out = w.start(d)
+    name, argv = machine.started_units[-1]
+    assert name == "bench-s-srv-1.service"
+    assert "BindsTo=bench-s.service" in argv
+    assert out["argv"][:3] == ["/opt/llama-server", "-m", MODEL]
+    assert "--fit" in out["argv"] and out["n_ctx"] == 8192
+    assert out["page_cache_residency"] == pytest.approx(0.9)
+    assert out["reload_first_token_s"] >= out["health_s"] >= 0
+    assert calls[0]["n_predict"] == 1
+    assert os.path.exists(os.path.join(d, "server.cmd"))
+    assert w.pid() == 4242
+    n = len([c for c in machine.calls if c[:2] == ["systemctl", "--user"] and "MainPID" in c])
+    w.pid()
+    w.pid()
+    assert len([c for c in machine.calls if c[:2] == ["systemctl", "--user"]
+                and "MainPID" in c]) == n, "pid is cached, not queried every sample"
+
+
+def test_refuses_when_port_already_bound(machine, prof, tmp_path):
+    fake_server(machine)
+    machine.bound_ports.add(18999)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    with pytest.raises(workloads.WorkloadError, match="port 18999"):
+        w.start(d)
+    assert not machine.started_units
+
+
+def test_refuses_foreign_server_on_the_port(machine, prof, tmp_path):
+    fake_server(machine, model="/other/model.gguf")
+    w, d = make(machine, prof, cfg(), tmp_path)
+    with pytest.raises(workloads.WorkloadError, match="serves /other/model.gguf"):
+        w.start(d)
+
+
+def test_refuses_wrong_context(machine, prof, tmp_path):
+    fake_server(machine, n_ctx=4096)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    with pytest.raises(workloads.WorkloadError, match="n_ctx 4096"):
+        w.start(d)
+
+
+def test_unit_not_active_is_an_error(machine, prof, tmp_path):
+    fake_server(machine)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    real = machine._systemctl
+
+    def dead(a):
+        if a[-1] == "bench-s-srv-1.service" and "ActiveState" in a:
+            machine.units["bench-s-srv-1.service"]["active"] = False
+        return real(a)
+    machine._systemctl = dead
+    with pytest.raises(workloads.WorkloadError, match="unit"):
+        w.start(d)
+
+
+def test_cold_start_with_zero_residency_succeeds(machine, prof, tmp_path):
+    fake_server(machine)
+    w, d = make(machine, prof, cfg(cache="cold"), tmp_path)
+    out = w.start(d)
+    assert machine.evicted == [MODEL] and out["page_cache_residency"] == 0.0
+
+
+def test_cold_start_still_cached_fails(machine, prof, tmp_path):
+    fake_server(machine)
+    w, d = make(machine, prof, cfg(cache="cold"), tmp_path)
+    machine.evict = lambda paths: None  # eviction had no effect
+    with pytest.raises(workloads.WorkloadError, match="cached"):
+        w.start(d)
+
+
+def test_unknown_residency_fails_closed_as_workload_error(machine, prof, tmp_path):
+    fake_server(machine)
+    machine.residency = None
+    machine.evict = lambda paths: None
+    for cache in ("cold", "warm"):
+        w, d = make(machine, prof, cfg(cache=cache), tmp_path)
+        with pytest.raises(workloads.WorkloadError, match="residency"):
+            w.start(d)
+
+
+# measure ------------------------------------------------------------------------------------
+def test_measure_records_counts(machine, prof, tmp_path):
+    fake_server(machine)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    w.start(d)
+    w.warmup(1)
+    m = w.measure()
+    assert m["metrics"]["gen_tps"] == [320.0, 320.0]
+    assert [r["predicted_n"] for r in m["requests"]] == [16, 16]
+    assert {r["prompt_n"] for r in m["requests"]} == {700}
+
+
+def test_measure_fails_when_tokens_differ_from_plan(machine, prof, tmp_path):
+    fake_server(machine, predicted=9)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    w.start(d)
+    with pytest.raises(workloads.WorkloadError, match="predicted_n"):
+        w.measure()
+
+
+def test_measure_fails_when_prompt_differs_from_plan(machine, prof, tmp_path):
+    fake_server(machine, prompt_n=700)
+    w, d = make(machine, prof, cfg(prompt_n=650), tmp_path)
+    with pytest.raises(workloads.WorkloadError, match="prompt_n"):
+        w.start(d)

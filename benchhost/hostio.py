@@ -10,6 +10,7 @@ import glob
 import json
 import os
 import signal
+import socket
 import subprocess
 import time
 import urllib.request
@@ -55,6 +56,21 @@ class Host:
         req = urllib.request.Request(url, data, {"content-type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.load(r)
+
+    def port_in_use(self, port: int) -> bool:
+        """True if something accepts connections on 127.0.0.1:port."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sk:
+            sk.settimeout(1)
+            return sk.connect_ex(("127.0.0.1", port)) == 0
+
+    def evict(self, paths: list[str]) -> None:
+        """Drop files from the page cache without root (POSIX_FADV_DONTNEED)."""
+        for p in paths:
+            fd = os.open(os.path.realpath(p), os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
 
     # Files --------------------------------------------------------------------------------
     def path(self, p: str) -> str:

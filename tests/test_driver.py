@@ -108,6 +108,23 @@ def test_retry_cap_drops_slot(machine, prof, tmp_path, monkeypatch):
     assert Quiet(machine, prof).state() is None
 
 
+def test_type_error_in_workload_is_an_iteration_failure(machine, prof, tmp_path, monkeypatch):
+    """A bug tripped by a missing reading fails the iteration; the session carries on."""
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+
+    def none_format(self):
+        return f"{None:.1%}"
+    monkeypatch.setattr(workloads.DryCpu, "measure", none_format)
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    ends = [r for r in recs if r["kind"] == "end"]
+    failed = [e for e in ends if e["status"] == "failed"]
+    assert failed and all("TypeError" in e["reasons"][0] for e in failed)
+    assert any(e["status"] == "clean" for e in ends)  # the other configuration carried on
+    assert Quiet(machine, prof).state() is None
+
+
 def test_resume_after_kill_mid_iteration(machine, prof, tmp_path):
     ticking(machine)
     sdir = make_session(prof, tmp_path)
@@ -209,11 +226,12 @@ def test_recover_at_boot(machine, prof):
 def test_llama_flags_must_be_frozen(machine, prof):
     cfg = {"id": "m", "workload": "llama-server",
            "params": {"model": "/x.gguf", "binary": "/b", "flags": ["--fit", "on"]}}
-    with pytest.raises(workloads.WorkloadError, match="freeze"):
+    with pytest.raises(workloads.WorkloadError, match="--fit off"):
         workloads.make(machine, prof, cfg, {}).prepare()
-    cfg["params"]["flags"] = ["-ngl", "99", "--n-cpu-moe", "20"]
+    cfg["params"]["flags"] = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "4096"]
     assert workloads.make(machine, prof, cfg, {}).prepare() == {
-        "flags": ["-ngl", "99", "--n-cpu-moe", "20"]}
+        "flags": ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "4096"],
+        "n_ctx": 4096}
 
 
 def test_launch_refused_whilst_held_leaves_nothing(machine, prof, tmp_path):

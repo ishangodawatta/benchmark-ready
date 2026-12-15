@@ -480,7 +480,7 @@ class Driver:
                                         else round(la[k] - lb[k], 3)) for k in la}
             result["samples"] = sampler.count
             status = CLEAN if not reasons else "contaminated"
-        except (WorkloadError, OSError, ValueError, KeyError) as e:
+        except (WorkloadError, OSError, ValueError, KeyError, TypeError) as e:
             reasons, status = [f"workload error: {e!r}"], "failed"
         finally:
             if sampler:

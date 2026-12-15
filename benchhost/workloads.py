@@ -120,30 +120,61 @@ INVENTED = ("The Hollins family keeps a shared list of chores, school pick-ups a
             "breakfast, and the piano lesson moves to four o'clock during the winter term. ")
 
 
+def _flag_value(flags: list[str], names: tuple[str, ...]) -> str | None:
+    """The value after the last of `names` in an argv list, '' if it has none."""
+    val = None
+    for i, x in enumerate(flags):
+        if x in names:
+            nxt = flags[i + 1] if i + 1 < len(flags) else ""
+            val = "" if nxt.startswith("-") and not nxt.lstrip("-").isdigit() else nxt
+    return val
+
+
 class LlamaServer(Workload):
     """llama-server with frozen offload flags, launched as a transient unit bound to the
     driver. Figures per launch: reload (process start to the first token of the first
     request, with page-cache residency measured before the launch) and warm fixed-token
     prompt and generation rates after W uncounted warm-up requests.
 
-    params: binary, model, flags (list; must fix the GPU/CPU split, no --fit),
-    port, n_predict, prompt_repeats, reps, cache ("warm" or "cold"), max_runtime_s."""
+    params: binary, model, flags (list; must contain `--fit off`, -ngl and -c, and any MoE
+    override in full), port, n_predict, prompt_repeats, prompt_n (expected prompt tokens;
+    else the first request fixes it), reps, cache ("warm" or "cold"), max_runtime_s,
+    fit_output (optional file holding the llama-fit-params output the flags came from)."""
     kind = "llama-server"
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.unit: str | None = None
         self.port = int(self.p.get("port", 18180))
+        self._pid: int | None = None
+        self.prompt_n: int | None = int(self.p["prompt_n"]) if "prompt_n" in self.p else None
 
     def prepare(self) -> dict:
         flags = [str(x) for x in self.p.get("flags", [])]
-        joined = " ".join(flags)
-        if re.search(r"(^|\s)(--fit|-fit|-fitt)(\s|$)", joined):
-            raise WorkloadError("flags must freeze the split (-ngl, -ot or --n-cpu-moe), "
-                                "not --fit: free VRAM would decide it per launch")
-        if not re.search(r"(^|\s)(-ngl|--n-gpu-layers|--gpu-layers)(\s|$)", joined):
+        fit = _flag_value(flags, ("--fit", "-fit"))
+        if fit != "off":
+            raise WorkloadError("flags must contain `--fit off`: with fitting on, free VRAM "
+                                "would decide the GPU/CPU split per launch")
+        for i, x in enumerate(flags):
+            if x.startswith(("-fit", "--fit")) and x not in ("--fit", "-fit"):
+                raise WorkloadError(f"{x} is a fitting option; freeze the split instead")
+        if not _flag_value(flags, ("-ngl", "--n-gpu-layers", "--gpu-layers")):
             raise WorkloadError("flags must set -ngl explicitly")
-        return {"flags": flags}
+        ctx = _flag_value(flags, ("-c", "--ctx-size"))
+        if not ctx or not ctx.isdigit() or int(ctx) == 0:
+            raise WorkloadError("flags must set -c to a fixed context size")
+        for names in (("--n-cpu-moe", "-ncmoe"), ("-ot", "--override-tensor")):
+            v = _flag_value(flags, names)
+            if v == "":
+                raise WorkloadError(f"{names[0]} needs its value")
+        out = {"flags": flags, "n_ctx": int(ctx)}
+        if self.p.get("fit_output"):
+            with open(self.p["fit_output"], "rb") as f:
+                raw = f.read()
+            out["fit_output"] = {"path": self.p["fit_output"],
+                                 "sha256": hashlib.sha256(raw).hexdigest(),
+                                 "text": raw.decode(errors="replace")[-4000:]}
+        return out
 
     def shards(self) -> list[str]:
         return probe.model_shards(self.p["model"])
@@ -156,37 +187,81 @@ class LlamaServer(Workload):
             m = re.match(r"\s*(lib(?:cudart|cublas|cublasLt|ggml-cuda)\S*)\s*=>\s*(\S+)", line)
             if m:
                 libs[m.group(1)] = os.path.basename(os.path.realpath(m.group(2)))
+        frozen = self.ctx.get("frozen", {})
         return {"workload": self.kind,
                 "server_version": (v.out + v.err).strip()[-400:] or None,
+                "build_options": self._build_options(),
                 "cuda_libs": libs,
                 "model": [probe.hf_identity(s) for s in self.shards()],
-                "flags": self.ctx.get("frozen", {}).get("flags"),
+                "flags": frozen.get("flags"),
+                "fit_output": frozen.get("fit_output"),
                 "sampling": {"temperature": 0, "ignore_eos": True,
                              "n_predict": int(self.p.get("n_predict", 128))}}
+
+    def _build_options(self) -> dict | None:
+        """GGML_* and CMAKE_BUILD_TYPE from the build tree's CMakeCache.txt, if the binary
+        sits in one (build/bin/llama-server)."""
+        d = os.path.dirname(os.path.realpath(self.p["binary"]))
+        for cand in (os.path.join(d, "..", "CMakeCache.txt"), os.path.join(d, "CMakeCache.txt")):
+            try:
+                with open(cand) as f:
+                    opts = {}
+                    for line in f:
+                        m = re.match(r"((?:GGML|LLAMA)_\w+|CMAKE_BUILD_TYPE|"
+                                     r"CMAKE_CUDA_ARCHITECTURES):\w+=(.*)", line.strip())
+                        if m:
+                            opts[m.group(1)] = m.group(2)
+                    return opts
+            except OSError:
+                continue
+        return None
 
     def _req(self, n_predict: int) -> dict:
         prompt = "Summarise the household notes below in three bullet points.\n\n" + \
             INVENTED * int(self.p.get("prompt_repeats", 125))
         body = {"prompt": prompt, "n_predict": n_predict, "cache_prompt": False,
                 "temperature": 0, "seed": 1, "ignore_eos": True}
-        return self.host.http_json(f"http://127.0.0.1:{self.port}/completion",
-                                   timeout=900, body=body)
+        r = self.host.http_json(f"http://127.0.0.1:{self.port}/completion",
+                                timeout=900, body=body)
+        t = r.get("timings") or {}
+        counts = {k: t.get(k) for k in ("prompt_n", "predicted_n", "prompt_ms",
+                                         "predicted_ms", "prompt_per_second",
+                                         "predicted_per_second")}
+        if counts["predicted_n"] != n_predict:
+            raise WorkloadError(f"predicted_n {counts['predicted_n']} differs from the "
+                                f"plan's {n_predict}")
+        if self.prompt_n is None:
+            self.prompt_n = counts["prompt_n"]
+        if counts["prompt_n"] != self.prompt_n:
+            raise WorkloadError(f"prompt_n {counts['prompt_n']} differs from the plan's "
+                                f"{self.prompt_n}")
+        return counts
+
+    def _unit_active(self) -> bool:
+        return probe.unit_state(self.host, f"{self.unit}.service")["ActiveState"] == "active"
 
     def start(self, iter_dir: str) -> dict:
         shards = self.shards()
+        frozen = self.ctx["frozen"]
         out: dict = {}
+        if self.host.port_in_use(self.port):
+            raise WorkloadError(f"port {self.port} is already in use; refusing to measure "
+                                "a server this session did not start")
         if self.p.get("cache", "warm") == "cold":
-            probe.evict_page_cache(shards)
-        out["page_cache_residency"] = probe.page_cache_residency(self.host, shards)
-        if self.p.get("cache") == "cold" and (out["page_cache_residency"] or 1) > 0.01:
-            raise WorkloadError(f"cold start wanted but {out['page_cache_residency']:.1%} "
-                                "of the model is cached")
+            self.host.evict(shards)
+        res = probe.page_cache_residency(self.host, shards)
+        out["page_cache_residency"] = res
+        if res is None:
+            raise WorkloadError("page-cache residency could not be measured")
+        if self.p.get("cache") == "cold" and res > 0.01:
+            raise WorkloadError(f"cold start wanted but {res:.1%} of the model is cached")
         self.unit = f"{self.ctx['unit_base']}-srv-{self.ctx['slot']}"
-        argv = [self.p["binary"], "-m", self.p["model"], *self.ctx["frozen"]["flags"],
+        argv = [self.p["binary"], "-m", self.p["model"], *frozen["flags"],
                 "--host", "127.0.0.1", "--port", str(self.port)]
+        out["argv"] = argv
         with open(os.path.join(iter_dir, "server.cmd"), "w") as f:
             f.write(shlex.join(argv) + "\n")
-        t0 = time.monotonic()
+        t0 = self.host.monotonic()
         r = self.host.run(["systemd-run", "--user", f"--unit={self.unit}", "--collect",
                            "--quiet", "-p", f"BindsTo={self.ctx['driver_unit']}",
                            "-p", f"After={self.ctx['driver_unit']}",
@@ -205,13 +280,29 @@ class LlamaServer(Workload):
             st = probe.unit_state(self.host, f"{self.unit}.service")
             if st["ActiveState"] not in ("active", "activating"):
                 raise WorkloadError(f"server unit ended ({st['ActiveState']})")
-            if time.monotonic() > deadline:
+            if self.host.monotonic() > deadline:
                 raise WorkloadError("server did not become healthy in time")
             self.host.sleep(0.25)
-        out["health_s"] = time.monotonic() - t0
-        self._req(1)
-        out["reload_first_token_s"] = time.monotonic() - t0
+        out["health_s"] = self.host.monotonic() - t0
+        # The server answering must be ours, serving the planned model and context.
+        if not self._unit_active():
+            raise WorkloadError(f"server unit {self.unit} is not active after /health")
+        props = self.host.http_json(f"http://127.0.0.1:{self.port}/props", timeout=10)
+        mp = props.get("model_path")
+        if mp is None or os.path.realpath(mp) != os.path.realpath(self.p["model"]):
+            raise WorkloadError(f"the server on port {self.port} serves {mp}, "
+                                f"not {self.p['model']}")
+        n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+        if n_ctx != frozen["n_ctx"]:
+            raise WorkloadError(f"server reports n_ctx {n_ctx}, plan has {frozen['n_ctx']}")
+        out["n_ctx"] = n_ctx
+        out["server_build"] = props.get("build_info")
+        out["first_request"] = self._req(1)
+        out["reload_first_token_s"] = self.host.monotonic() - t0
+        out["prompt_n"] = self.prompt_n
         out["gpu_after_load"] = probe.gpu(self.host, ["memory.used", "memory.free"])
+        self._pid = self._query_pid()
+        out["server_pid"] = self._pid
         return out
 
     def warmup(self, n: int) -> None:
@@ -219,14 +310,15 @@ class LlamaServer(Workload):
             self._req(int(self.p.get("n_predict", 128)))
 
     def measure(self) -> dict:
-        pp, tg = [], []
-        for _ in range(int(self.p.get("reps", 3))):
-            t = self._req(int(self.p.get("n_predict", 128)))["timings"]
-            pp.append(t["prompt_per_second"])
-            tg.append(t["predicted_per_second"])
-        return {"metrics": {"prompt_tps": pp, "gen_tps": tg}}
+        reqs = [self._req(int(self.p.get("n_predict", 128)))
+                for _ in range(int(self.p.get("reps", 3)))]
+        if not self._unit_active() or self._query_pid() != self._pid:
+            raise WorkloadError("server unit restarted or ended during measurement")
+        return {"metrics": {"prompt_tps": [r["prompt_per_second"] for r in reqs],
+                            "gen_tps": [r["predicted_per_second"] for r in reqs]},
+                "requests": reqs}
 
-    def pid(self) -> int | None:
+    def _query_pid(self) -> int | None:
         if not self.unit:
             return None
         r = self.host.run(["systemctl", "--user", "show", "-p", "MainPID", "--value",
@@ -234,10 +326,15 @@ class LlamaServer(Workload):
         return int(r.out.strip()) if r.ok and r.out.strip().isdigit() and \
             r.out.strip() != "0" else None
 
+    def pid(self) -> int | None:
+        """Cached at start: the sampler calls this every second."""
+        return self._pid
+
     def stop(self) -> None:
         if self.unit:
             self.host.run(["systemctl", "--user", "stop", f"{self.unit}.service"], timeout=60)
             self.unit = None
+            self._pid = None
 
 
 REGISTRY = {c.kind: c for c in (DrySleep, DryCpu, Command, LlamaServer)}

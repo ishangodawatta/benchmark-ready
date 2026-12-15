@@ -481,16 +481,6 @@ def page_cache_residency(host: Host, paths: list[str]) -> float | None:
     return res / total if total else None
 
 
-def evict_page_cache(paths: list[str]) -> None:
-    """Drop the files from the page cache without root (POSIX_FADV_DONTNEED)."""
-    for p in paths:
-        fd = os.open(os.path.realpath(p), os.O_RDONLY)
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        finally:
-            os.close(fd)
-
-
 # Snapshot ---------------------------------------------------------------------------------
 def snapshot(host: Host, prof: dict) -> dict:
     """The machine state at one moment. Missing values are null."""

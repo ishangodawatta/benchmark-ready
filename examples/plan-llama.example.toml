@@ -1,7 +1,8 @@
 # Model comparison: warm figures after uncounted warm-up, plus the reload figure (process
 # start to first token, with page-cache residency measured before the launch).
-# The flags must fix the GPU/CPU split (find it once with llama-fit-params, then copy it
-# here); the same flags are used for every repeat.
+# The flags must contain `--fit off` and fix the GPU/CPU split in full (-ngl, -c and any
+# MoE override; find it once with llama-fit-params, save its output, point fit_output at
+# that file and copy the split here); the same flags are used for every repeat. The full argv is recorded per launch.
 [session]
 name = "moe-compare"
 purpose = "measure"
@@ -17,7 +18,7 @@ workload = "llama-server"
 [config.params]
 binary = "/opt/llama.cpp/bin/llama-server"
 model = "/home/USER/.cache/huggingface/hub/models--org--Model-A-GGUF/snapshots/COMMIT/model-a-Q4_K_M.gguf"
-flags = ["-ngl", "99", "--n-cpu-moe", "24", "-c", "12288", "-fa", "on", "-t", "6"]
+flags = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "24", "-c", "12288", "-fa", "on", "-t", "6"]
 n_predict = 128
 reps = 3
 
@@ -28,6 +29,6 @@ toggles = { gpu_clock_lock = [1500, 1500] }   # needs the root helper
 [config.params]
 binary = "/opt/llama.cpp/bin/llama-server"
 model = "/home/USER/.cache/huggingface/hub/models--org--Model-A-GGUF/snapshots/COMMIT/model-a-Q4_K_M.gguf"
-flags = ["-ngl", "99", "--n-cpu-moe", "24", "-c", "12288", "-fa", "on", "-t", "6"]
+flags = ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "24", "-c", "12288", "-fa", "on", "-t", "6"]
 n_predict = 128
 reps = 3
