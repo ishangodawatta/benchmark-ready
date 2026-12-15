@@ -119,7 +119,8 @@ def public(agg: dict, purpose: str | None) -> dict:
     harness = sw.get("harness") or {}
     return {
         "session": agg["session"], "purpose": purpose, "complete": agg["complete"],
-        "publishable": purpose == "measure" and agg["complete"],
+        # Repeated figures (mean and spread) or a labelled one-off such as a cold start.
+        "publishable": purpose in ("measure", "one-off") and agg["complete"],
         "seed": agg["seed"], "design": agg["design"], "order": agg["order"],
         "plan_sha256": m.get("plan_sha256"),
         "harness_commit": harness.get("commit"), "harness_dirty": harness.get("dirty"),

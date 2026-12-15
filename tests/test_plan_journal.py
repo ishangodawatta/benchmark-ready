@@ -39,6 +39,9 @@ def test_measure_needs_three_to_five_repeats():
     with pytest.raises(plan.PlanError):
         plan.validate(_plan(rounds=6))
     assert plan.validate(_plan(rounds=2, purpose="test"))["session"]["rounds"] == 2
+    assert plan.validate(_plan(rounds=1, purpose="one-off"))
+    with pytest.raises(plan.PlanError, match="one round"):
+        plan.validate(_plan(rounds=3, purpose="one-off"))
 
 
 def test_seed_recorded_when_absent():

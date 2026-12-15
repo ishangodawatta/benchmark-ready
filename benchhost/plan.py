@@ -42,8 +42,10 @@ def validate(plan: dict) -> dict:
     s.setdefault("max_s", 86400)
     if s.get("seed") is None:
         s["seed"] = secrets.randbits(32)
-    if s["purpose"] not in ("measure", "test"):
-        raise PlanError("session.purpose must be measure or test")
+    if s["purpose"] not in ("measure", "one-off", "test"):
+        raise PlanError("session.purpose must be measure, one-off or test")
+    if s["purpose"] == "one-off" and int(s["rounds"]) != 1:
+        raise PlanError("a one-off session (for example a cold start) has exactly one round")
     if s["purpose"] == "measure" and not 3 <= int(s["rounds"]) <= 5:
         raise PlanError("a measuring session repeats every configuration 3 to 5 times")
     if int(s["rounds"]) < 1:
