@@ -62,11 +62,74 @@ def test_gpu_counter_going_back_is_null():
     assert w["gpu_j"] is None
 
 
-def test_sampled_gpu_energy_from_power_draw():
-    samples = [{"t": 0.0, "gpu": {"power_draw": 10.0}}, {"t": 1.0, "gpu": {"power_draw": 20.0}},
-               {"t": 2.0, "gpu": {"power_draw": None}}, {"t": 3.0, "gpu": {"power_draw": 30.0}}]
-    assert energy.sampled_gpu_j(samples) == pytest.approx(10.0 + 20.0 + 0 + 0)
-    assert energy.sampled_gpu_j([]) is None
+def _p(mono, w, t=None):
+    return {"mono": mono, "t": 1e9 + mono if t is None else t, "gpu": {"power_draw": w}}
+
+
+# 10 W per second ramp, sampled at 0.5, 1.5, 2.5, 3.5 (monotonic clock)
+RAMP = [_p(0.5, 10.0), _p(1.5, 20.0), _p(2.5, 30.0), _p(3.5, 40.0)]
+
+
+def test_sampled_gpu_energy_is_clipped_and_interpolated_at_both_edges():
+    # power at 1.0 is 15 W and at 3.0 is 35 W: 8.75 + 25 + 16.25 J
+    assert energy.sampled_gpu_j(RAMP, 1.0, 3.0) == pytest.approx(50.0)
+    # samples just inside the window: the edges are still interpolated, not truncated
+    assert energy.sampled_gpu_j(RAMP, 1.5, 2.5) == pytest.approx(25.0)
+
+
+def test_sampled_gpu_energy_includes_the_final_interval():
+    # past the last sample the last reading is held: 8.75 + 25 + 35 + 20 J
+    assert energy.sampled_gpu_j(RAMP, 1.0, 4.0) == pytest.approx(88.75)
+    # before the first sample the first reading is held
+    assert energy.sampled_gpu_j(RAMP, 0.0, 0.5) == pytest.approx(5.0)
+
+
+def test_sampled_gpu_energy_uses_the_monotonic_clock_only():
+    jumped = [_p(0.5, 10.0, t=5.0), _p(1.5, 20.0, t=-100.0), _p(2.5, 30.0, t=9e9)]
+    assert energy.sampled_gpu_j(jumped, 1.0, 2.0) == pytest.approx(20.0)
+    no_mono = [{"t": 1.0, "gpu": {"power_draw": 10.0}}, {"t": 2.0, "gpu": {"power_draw": 10.0}}]
+    assert energy.sampled_gpu_j(no_mono, 1.0, 2.0) is None, "never mixes clocks"
+
+
+def test_sampled_gpu_energy_skips_missing_readings():
+    gap = [_p(0.0, 10.0), _p(1.0, None), _p(2.0, 30.0)]
+    assert energy.sampled_gpu_j(gap, 0.0, 2.0) == pytest.approx(40.0)
+    assert energy.sampled_gpu_j([], 0.0, 1.0) is None
+    assert energy.sampled_gpu_j([_p(0.0, None)], 0.0, 1.0) is None
+    assert energy.sampled_gpu_j(RAMP, 2.0, 1.0) is None
+
+
+def test_sampled_gpu_energy_split_by_request_phase():
+    samples = [_p(float(t), 10.0 * t) for t in range(0, 25)]
+    # generation ends at t_end and lasts predicted_ms; prompt processing comes just before
+    reqs = [{"prompt_ms": 3000.0, "predicted_ms": 2000.0, "t_end": 10.0},
+            {"prompt_ms": 3000.0, "predicted_ms": 2000.0, "t_end": 20.0}]
+    ph = energy.sampled_gpu_phases(samples, reqs)
+    # integral of 10 t: prompt over [5, 8] and [15, 18], generation over [8, 10] and [18, 20]
+    assert ph["prompt_j"] == pytest.approx(195.0 + 495.0)
+    assert ph["generated_j"] == pytest.approx(180.0 + 380.0)
+
+
+def test_sampled_gpu_phases_need_timings_for_every_request():
+    samples = [_p(0.0, 10.0), _p(5.0, 10.0)]
+    assert energy.sampled_gpu_phases(samples, []) is None
+    assert energy.sampled_gpu_phases(samples, [{"prompt_ms": 1.0, "predicted_ms": 1.0}]) is None
+    assert energy.sampled_gpu_phases([], [{"prompt_ms": 1.0, "predicted_ms": 1.0,
+                                           "t_end": 1.0}]) is None
+
+
+def test_window_warns_when_subzones_exceed_the_package():
+    b = {"cpu": energy.parse_rapl(f"intel-rapl:0 package-0 0 {RANGE}\n"
+                                  f"intel-rapl:0:0 core 0 {RANGE}\n"
+                                  f"intel-rapl:0:1 uncore 0 {RANGE}\n"), "gpu_mj": None, "t": 0.0}
+    a = {"cpu": energy.parse_rapl(f"intel-rapl:0 package-0 5000000 {RANGE}\n"
+                                  f"intel-rapl:0:0 core 4000000 {RANGE}\n"
+                                  f"intel-rapl:0:1 uncore 2000000 {RANGE}\n"), "gpu_mj": None,
+         "t": 1.0}
+    w = energy.window(b, a)
+    assert "intel-rapl:0" in w["cpu_warning"]
+    a["cpu"]["intel-rapl:0:1"]["uj"] = 1000000
+    assert "cpu_warning" not in energy.window(b, a)
 
 
 def test_quiet_reads_cpu_energy_through_the_helper(machine, tmp_path):
@@ -108,6 +171,15 @@ def test_driver_records_energy_per_iteration_with_wraparound(machine, tmp_path):
     res = [r for r in _results(sdir) if r["status"] == "clean"]
     assert res and all(r["energy"]["cpu_package_j"] == pytest.approx(5.0) for r in res)
     assert all(r["energy"]["gpu_j"] == 0 for r in res)
+    # the sampled estimate covers exactly the window between the two readings
+    for d in sorted(os.listdir(os.path.join(sdir, "iterations"))):
+        r = json.load(open(os.path.join(sdir, "iterations", d, "result.json")))
+        if r["status"] != "clean":
+            continue
+        s = read_jsonl(os.path.join(sdir, "iterations", d, "samples.jsonl"))
+        e = r["energy"]
+        assert e["t_end"] - e["t_start"] == pytest.approx(e["seconds"], abs=1e-3)
+        assert e["gpu_j_sampled"] == energy.sampled_gpu_j(s, e["t_start"], e["t_end"])
     calls = [c for c in machine.helper_calls if c == ["cpu-energy"]]
     assert len(calls) == 2 * len(_results(sdir)), "start and end only, never at 1 Hz"
 
@@ -155,17 +227,23 @@ def test_require_cpu_energy_lost_mid_session_fails_iteration(machine, tmp_path):
     assert any(r["status"] == "failed" and "CPU energy" in r["reasons"][0] for r in res)
 
 
-def test_aggregate_energy_per_token_and_request():
-    res = {"metrics": {"gen_tps": [50.0]},
-           "requests": [{"predicted_n": 128}, {"predicted_n": 128}],
+def test_aggregate_energy_per_request_and_per_phase_token():
+    req = {"prompt_n": 1000, "predicted_n": 128}
+    res = {"metrics": {"gen_tps": [50.0]}, "requests": [req, req],
            "energy": {"cpu_package_j": 25.6, "cpu_package_w": 12.0, "gpu_j": 51.2,
-                      "gpu_w": 30.0, "gpu_j_sampled": 50.0}}
+                      "gpu_w": 30.0, "gpu_j_sampled": 50.0,
+                      "gpu_sampled_phase_j": {"prompt_j": 40.0, "generated_j": 8.0}}}
     f = aggregate.per_launch(res)
-    assert f["cpu_j_per_token"] == pytest.approx(0.1)
-    assert f["gpu_j_per_token"] == pytest.approx(0.2)
     assert f["cpu_j_per_request"] == pytest.approx(12.8)
     assert f["gpu_j_per_request"] == pytest.approx(25.6)
-    assert f["gpu_sampled_j_per_token"] == pytest.approx(50.0 / 256)
+    assert f["gpu_sampled_j_per_request"] == pytest.approx(25.0)
+    # the per-request figures carry the token counts they cover
+    assert f["prompt_tokens_per_request"] == 1000
+    assert f["generated_tokens_per_request"] == 128
+    assert f["gpu_sampled_j_per_prompt_token"] == pytest.approx(40.0 / 2000)
+    assert f["gpu_sampled_j_per_generated_token"] == pytest.approx(8.0 / 256)
+    # the whole window is never charged to the generated tokens alone
+    assert not {"cpu_j_per_token", "gpu_j_per_token", "gpu_sampled_j_per_token"} & set(f)
     assert f["cpu_package_w"] == 12.0
 
 

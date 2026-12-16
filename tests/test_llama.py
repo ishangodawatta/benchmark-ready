@@ -164,6 +164,8 @@ def test_measure_records_counts(machine, prof, tmp_path):
     assert m["metrics"]["gen_tps"] == [320.0, 320.0]
     assert [r["predicted_n"] for r in m["requests"]] == [16, 16]
     assert {r["prompt_n"] for r in m["requests"]} == {700}
+    # each request's end on the monotonic clock, to place its phases among the samples
+    assert all(isinstance(r["t_end"], float) for r in m["requests"])
 
 
 def test_measure_fails_when_tokens_differ_from_plan(machine, prof, tmp_path):

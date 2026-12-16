@@ -126,9 +126,13 @@ def test_public_summary_carries_energy_figures(tmp_path):
     for d in sorted(os.listdir(os.path.join(sdir, "iterations"))):
         f = os.path.join(sdir, "iterations", d, "result.json")
         r = json.load(open(f))
-        r["requests"] = [{"predicted_n": 100}]
+        r["requests"] = [{"prompt_n": 900, "predicted_n": 100}]
         r["energy"] = {"cpu_package_j": 10.0, "gpu_j": None}
         with open(f, "w") as fh:
             json.dump(r, fh)
     pub = aggregate.public(aggregate.collect(sdir), "measure")
-    assert pub["configs"]["a"]["figures"]["cpu_j_per_token"]["mean"] == pytest.approx(0.1)
+    fig = pub["configs"]["a"]["figures"]
+    assert fig["cpu_j_per_request"]["mean"] == pytest.approx(10.0)
+    assert fig["prompt_tokens_per_request"]["mean"] == 900
+    assert fig["generated_tokens_per_request"]["mean"] == 100
+    assert "cpu_j_per_token" not in fig

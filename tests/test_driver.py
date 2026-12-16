@@ -337,6 +337,7 @@ def test_samples_record_system_idle(machine, prof, tmp_path):
     lines = [json.loads(x) for d in os.listdir(it)
              for x in open(os.path.join(it, d, "samples.jsonl"))]
     assert lines and all("cpu_idle_pct" in x for x in lines)
+    assert all(isinstance(x["mono"], float) for x in lines), "monotonic time for energy"
 
 
 def test_resume_after_kill_mid_iteration(machine, prof, tmp_path):
