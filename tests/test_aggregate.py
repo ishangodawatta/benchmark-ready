@@ -14,7 +14,7 @@ def full_identity(**over):
     ident = {
         "workload": "llama-server",
         "model": [{"repo": "org/r", "commit": "c", "relative": "m.gguf", "sha256": "ab" * 32,
-                   "sha256_method": "hf-blob-link", "size": 1, "file": "m.gguf"}],
+                   "sha256_method": "hf-cache-link", "size": 1, "file": "m.gguf"}],
         "flags": ["-ngl", "99"],
         "server_version": f"version: 1 (abc)\nbuilt in {HOME}",
         "binary": f"{HOME}/llama/bin/llama-server", "binary_sha256": "cd" * 32,
@@ -81,7 +81,7 @@ def test_public_output_sanitised(tmp_path):
     assert d["configs"]["a"]["params"] == {"reps": 3}
     ident = d["configs"]["a"]["identity"]
     assert ident["model"][0]["sha256"] == "ab" * 32
-    assert ident["model"][0]["sha256_method"] == "hf-blob-link"
+    assert ident["model"][0]["sha256_method"] == "hf-cache-link"
     # enough to tell two CUDA builds apart, and no paths
     assert ident["binary_sha256"] == "cd" * 32
     assert ident["cuda_libs"] == {"libcudart.so.12": "libcudart.so.12.4.127",
@@ -195,9 +195,9 @@ def test_complete_identity_is_publishable(tmp_path):
 @pytest.mark.parametrize("ident,why", [
     (None, "no identity"),
     (full_identity(model=[{"file": "m.gguf", "sha256": None, "sha256_method": None}]),
-     "m.gguf sha256 not verified"),
+     "m.gguf sha256 missing or of unknown method"),
     (full_identity(model=[{"file": "m.gguf", "sha256": "ab" * 32}]),
-     "m.gguf sha256 not verified"),
+     "m.gguf sha256 missing or of unknown method"),
     (full_identity(model=[]), "no model"),
     (full_identity(binary_sha256=None), "binary sha256"),
     (full_identity(cuda_libs={}), "CUDA libraries"),
@@ -275,3 +275,10 @@ def test_public_quiet_counts_stopped_only_units(tmp_path):
         quiet={"containers_stopped": 2, "units_masked": 3, "units_stopped_only": 1})
     q = aggregate.public(aggregate.collect(sdir), "measure")["quiet"]
     assert q["background_units_masked"] == 3 and q["background_units_stopped_only"] == 1
+
+
+def test_public_wording_never_claims_a_byte_verified_hash(tmp_path):
+    ident = full_identity(model=[{"file": "m.gguf", "sha256": None, "sha256_method": None}])
+    agg = aggregate.collect(_llama_clean(tmp_path, [ident] * 3))
+    text = json.dumps(aggregate.public(agg, "measure")) + aggregate.markdown(agg)
+    assert "verified" not in text

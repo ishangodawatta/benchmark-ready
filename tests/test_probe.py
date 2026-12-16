@@ -62,7 +62,7 @@ def test_hf_identity_from_cache_layout(tmp_path):
     blob.write_bytes(b"x" * 10)
     os.symlink(blob, snap / "m.gguf")
     ident = probe.hf_identity(str(snap / "m.gguf"))
-    assert ident == {"file": "m.gguf", "sha256": "ab" * 32, "sha256_method": "hf-blob-link",
+    assert ident == {"file": "m.gguf", "sha256": "ab" * 32, "sha256_method": "hf-cache-link",
                      "repo": "org/Repo-GGUF", "commit": "c0ffee", "relative": "Q4/m.gguf",
                      "size": 10}
 
@@ -89,7 +89,7 @@ def test_hf_identity_reads_the_snapshot_link_one_step(tmp_path):
     path, own = _hub(tmp_path)
     ident = probe.hf_identity(str(path))
     assert ident["sha256"] == own, "not the shared store's name"
-    assert ident["sha256_method"] == "hf-blob-link"
+    assert ident["sha256_method"] == "hf-cache-link"
     assert ident["size"] == len(b"model bytes")
 
 
