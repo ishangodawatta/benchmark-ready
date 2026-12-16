@@ -160,3 +160,76 @@ def test_timeout_still_ends_swapoff_with_signals_ignored():
                         "trap '' HUP INT TERM QUIT TSTP TTIN TTOU; timeout 1 sleep 10"],
                        capture_output=True)
     assert r.returncode == 124 and time.monotonic() - t0 < 5
+
+
+# cpu-energy ---------------------------------------------------------------------------------
+def _zone(root, name, label, uj, rng="262143328850"):
+    d = root / name
+    d.mkdir()
+    (d / "name").write_text(label + "\n")
+    (d / "energy_uj").write_text(f"{uj}\n")
+    (d / "max_energy_range_uj").write_text(f"{rng}\n")
+    return d
+
+
+def run_energy(tmp_path, *args):
+    script = (f'source "{HELPER}"; POWERCAP="{tmp_path / "powercap"}"; main "$@"')
+    return subprocess.run(["bash", "-c", script, "helper", *args], capture_output=True,
+                          text=True)
+
+
+@pytest.fixture
+def powercap(tmp_path):
+    root = tmp_path / "powercap"
+    root.mkdir()
+    (root / "intel-rapl").mkdir()  # the control type, not a zone
+    _zone(root, "intel-rapl:0", "package-0", 1000)
+    _zone(root, "intel-rapl:0:0", "core", 400)
+    _zone(root, "intel-rapl:0:1", "uncore", 50)
+    _zone(root, "intel-rapl:1", "psys", 3000)
+    return root
+
+
+def test_cpu_energy_prints_one_line_per_zone(tmp_path, powercap):
+    before = {p: p.read_bytes() for p in powercap.rglob("*") if p.is_file()}
+    r = run_energy(tmp_path, "cpu-energy")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == [
+        "intel-rapl:0 package-0 1000 262143328850",
+        "intel-rapl:0:0 core 400 262143328850",
+        "intel-rapl:0:1 uncore 50 262143328850",
+        "intel-rapl:1 psys 3000 262143328850"]
+    after = {p: p.read_bytes() for p in powercap.rglob("*") if p.is_file()}
+    assert before == after, "writes nothing"
+
+
+def test_cpu_energy_takes_no_arguments(tmp_path, powercap):
+    r = run_energy(tmp_path, "cpu-energy", "intel-rapl:0")
+    assert r.returncode == 2 and "usage: cpu-energy" in r.stderr and r.stdout == ""
+
+
+def test_cpu_energy_rejects_bad_zones(tmp_path, powercap):
+    _zone(powercap, "intel-rapl:0;touch x", "evil", 1)         # not the zone pattern
+    _zone(powercap, "intel-rapl:0:0:0", "deep", 1)             # too deep
+    _zone(powercap, "intel-rapl:2", "pkg $(id)", 1)            # malicious name
+    _zone(powercap, "intel-rapl:3", "package-1", "12ab")       # not a counter
+    _zone(powercap, "intel-rapl:4", "package-2", 5, rng="-1")  # bad range
+    (powercap / "intel-rapl:5").mkdir()                        # unreadable: no files
+    r = run_energy(tmp_path, "cpu-energy")
+    assert r.returncode == 0
+    zones = [x.split()[0] for x in r.stdout.splitlines()]
+    assert zones == ["intel-rapl:0", "intel-rapl:0:0", "intel-rapl:0:1", "intel-rapl:1"]
+    assert "id" not in r.stdout and not (tmp_path / "x").exists()
+    assert "skipped" in r.stderr
+
+
+def test_cpu_energy_with_no_zones_fails(tmp_path):
+    (tmp_path / "powercap").mkdir()
+    r = run_energy(tmp_path, "cpu-energy")
+    assert r.returncode == 2 and r.stdout == ""
+
+
+def test_sudoers_example_allows_cpu_energy_exactly():
+    text = open(os.path.join(os.path.dirname(HELPER), "sudoers.example")).read()
+    lines = [x for x in text.splitlines() if "cpu-energy" in x and not x.startswith("#")]
+    assert len(lines) == 1 and "*" not in lines[0]

@@ -8,4 +8,5 @@ USER ALL=(root) NOPASSWD: /usr/local/sbin/bench-root-helper gpu-lock-clocks *, \
     /usr/local/sbin/bench-root-helper cpu-turbo on, \
     /usr/local/sbin/bench-root-helper cpu-turbo off, \
     /usr/local/sbin/bench-root-helper swap-reset, \
+    /usr/local/sbin/bench-root-helper cpu-energy, \
     /usr/local/sbin/bench-root-helper status
