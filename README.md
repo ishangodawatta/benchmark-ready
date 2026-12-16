@@ -81,7 +81,10 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   window is mostly prompt processing, so it is never divided by generated tokens alone.
   Only the sampled GPU power can be split by phase, using each request's `prompt_ms` and
   `predicted_ms` ending at its reply: `gpu_sampled_j_per_prompt_token` and
-  `gpu_sampled_j_per_generated_token` (estimates at 1 Hz). RAPL gives one CPU total per
+  `gpu_sampled_j_per_generated_token` (estimates at 1 Hz). The two phases add up to less
+  than the window's `gpu_j_sampled`: the window also holds the gaps between phases (HTTP
+  round trips, tokenising, the server's bookkeeping between one request's reply and the
+  next one's prompt processing), which belong to neither. RAPL gives one CPU total per
   window, so CPU energy is per request only. An unavailable reading is null, unless the
   plan sets `require_cpu_energy = true`: then the session will not start without it and an
   iteration that loses it fails.
