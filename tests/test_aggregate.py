@@ -245,3 +245,24 @@ def test_measure_session_without_a_baseline_is_not_publishable(tmp_path):
     j.append("session-end")
     pub = aggregate.public(aggregate.collect(str(sdir)), "measure")
     assert "no baseline recorded" in pub["not_publishable_because"]
+
+
+def test_enforced_power_limit_published(tmp_path):
+    sdir = _all_clean(tmp_path)
+    Journal(os.path.join(sdir, "journal.jsonl")).append(
+        "manifest", purpose="measure", software={"harness": {"commit": "a", "dirty": False}},
+        gpu={"name": "Fake GPU", "power_limit": None, "enforced_power_limit": 35.0})
+    pub = aggregate.public(aggregate.collect(sdir), "measure")
+    assert pub["gpu"]["enforced_power_limit"] == 35.0
+
+
+def test_launch_context_published(tmp_path):
+    """Each figure's context: tokens in the prompt, the foreign CPU rate it was judged
+    clean at, and the request seed."""
+    res = {"launch": {"prompt_n": 700}, "measure_s": 20.0,
+           "window": {"foreign_cpu_s": 0.4}, "metrics": {"gen_tps": [1.0]}}
+    v = aggregate.per_launch(res)
+    assert v["prompt_n"] == 700 and v["foreign_cpu_rate"] == pytest.approx(0.02)
+    sdir = _llama_clean(tmp_path, [full_identity()] * 3)
+    pub = aggregate.public(aggregate.collect(sdir), "measure")
+    assert pub["configs"]["a"]["identity"]["sampling"]["seed"] == 1

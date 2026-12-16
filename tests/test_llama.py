@@ -289,3 +289,10 @@ def test_resolved_cuda_libraries_and_binary_hash_recorded(machine, prof, tmp_pat
     assert "not" not in ident["cuda_libs"]
     assert ident["binary_sha256"] == hashlib.sha256(b"fake server").hexdigest()
     assert ident["cuda_build"] is True
+
+
+def test_request_seed_is_recorded_with_the_sampling(machine, prof, tmp_path):
+    calls = fake_server(machine)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    w.start(d)
+    assert {c["seed"] for c in calls} == {w.identity()["sampling"]["seed"]}
