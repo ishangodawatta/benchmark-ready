@@ -9,7 +9,9 @@
 #   cpu-turbo on|off          intel_pstate turbo (no_turbo 0 or 1)
 #   swap-reset                swapoff -a (at most 600 s), then always swapon -a, so pages
 #                             swapped out earlier do not swap back in during a sweep;
-#                             refused unless MemAvailable exceeds swap in use by 2 GiB
+#                             refused unless MemAvailable >= swap in use + max(4 GiB,
+#                             10% of MemTotal, 25% of swap in use); HUP, INT, TERM and
+#                             QUIT are ignored meanwhile so swap is never left off
 #   status                    print the current values
 #
 # The bench tools record each toggle before applying it and undo it on every exit path.
@@ -19,7 +21,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
 MEMINFO=/proc/meminfo
-HEADROOM_KB=$((2 * 1024 * 1024))
+FLOOR_KB=$((4 * 1024 * 1024))
 
 die() { echo "bench-root-helper: $*" >&2; exit 2; }
 is_mhz() { [[ "$1" =~ ^[0-9]{3,4}$ ]]; }
@@ -32,15 +34,26 @@ meminfo_kb() {  # the kB value of one /proc/meminfo field
 }
 
 swap_reset() {
-  local avail total free used after off_rc=0 on_rc=0
+  local avail memtotal total free used margin after off_rc=0 on_rc=0
   avail=$(meminfo_kb MemAvailable)
+  memtotal=$(meminfo_kb MemTotal)
   total=$(meminfo_kb SwapTotal)
   free=$(meminfo_kb SwapFree)
   used=$((total - free))
-  [ "$avail" -ge $((used + HEADROOM_KB)) ] ||
-    die "swap-reset refused: MemAvailable ${avail} kB is not 2 GiB above swap in use ${used} kB"
+  margin=$FLOOR_KB
+  [ $((memtotal / 10)) -gt "$margin" ] && margin=$((memtotal / 10))
+  [ $((used / 4)) -gt "$margin" ] && margin=$((used / 4))
+  [ "$avail" -ge $((used + margin)) ] ||
+    die "swap-reset refused: MemAvailable ${avail} kB is below swap in use ${used} kB" \
+      "plus ${margin} kB"
+  # A signal passed on by sudo must not end the helper between swapoff and swapon. The
+  # timeout runs in its own process group and resets these signals for swapoff, so its
+  # limit still works; the EXIT trap covers any other way out.
+  trap '' HUP INT TERM QUIT
+  trap 'swapon -a' EXIT
   timeout 600 swapoff -a || off_rc=$?
   swapon -a || on_rc=$?  # always, even if swapoff failed or timed out
+  trap - EXIT
   after=$(( $(meminfo_kb SwapTotal) - $(meminfo_kb SwapFree) ))
   if [ "$off_rc" -eq 0 ] && [ "$on_rc" -eq 0 ]; then
     echo "swap-reset: ok; swap in use ${used} kB -> ${after} kB"
