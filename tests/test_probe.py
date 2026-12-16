@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from benchhost import probe
 
 
@@ -147,3 +149,25 @@ def test_live_identity_records_code_not_environment(machine, prof):
     assert "s3cret" not in repr(ids), "arguments and environment are never recorded"
     assert "ollama.service" in ids
     assert any(k.startswith("container:") for k in ids)
+
+
+@pytest.mark.parametrize("how", ["in-place", "rename"])
+def test_replaced_file_with_its_old_mtime_is_hashed_again(tmp_path, how):
+    """`cp -p`, `rsync -a` or `touch -r` put back the old mtime on new bytes of the same
+    size; the inode or ctime still changes, so the record must not be reused."""
+    import hashlib
+    f = tmp_path / "m.gguf"
+    f.write_bytes(b"A" * 4096)
+    st = os.stat(f)
+    hashes: dict = {}
+    assert probe.cached_sha256(str(f), hashes)[0] == hashlib.sha256(b"A" * 4096).hexdigest()
+    if how == "in-place":
+        f.write_bytes(b"B" * 4096)
+    else:
+        new = tmp_path / "m.gguf.new"
+        new.write_bytes(b"B" * 4096)
+        os.replace(new, f)
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert os.stat(f).st_size == st.st_size and os.stat(f).st_mtime_ns == st.st_mtime_ns
+    assert probe.cached_sha256(str(f), hashes, allow_hash=False)[0] is None
+    assert probe.cached_sha256(str(f), hashes)[0] == hashlib.sha256(b"B" * 4096).hexdigest()
