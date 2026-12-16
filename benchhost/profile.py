@@ -88,6 +88,9 @@ DEFAULTS: dict = {
         "interval_s": 5,
         "baseline_min_s": 600,
         "baseline_slope_max": 0.3,
+        # How far the last sixth of a baseline may sit from the rest of its last two thirds
+        # (C; widened to three standard errors on a noisy sensor): catches a late rise.
+        "baseline_step_max_c": 0.75,
         "baseline_max_age_s": 4 * 3600,
         # Measure a fresh baseline at the start of every round, not only when it ages.
         "rebaseline_each_round": False,

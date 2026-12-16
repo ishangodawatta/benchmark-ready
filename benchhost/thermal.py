@@ -5,7 +5,10 @@
   the slopes between every pair of samples) of the CPU package and of the GPU is within a
   limit: the package sensor jumps several degrees between samples, which tips a
   least-squares fit over a short tail, whereas the median slope follows the trend. The
-  first third is left out so the machine may still settle after bench mode starts. The
+  first third is left out so the machine may still settle after bench mode starts. As the
+  median slope cannot see a rise confined to the last minute or two, the last sixth's
+  trimmed mean must also be within `baseline_step_max_c` (or three standard errors, for a
+  noisy sensor) of the rest of the tail. The
   reference value is the median of the last third. Stored with a full snapshot. Never
   reused across boots, beyond its age or by another session.
 - `cooldown`: fail closed. A missing value is never "cool". Passes need the rolling median
@@ -48,6 +51,28 @@ def robust_slope_per_min(ts: list[float], vs: list[float]) -> float | None:
     return 60.0 * statistics.median(slopes) if slopes else None
 
 
+def _trimmed_mean(v: list[float], cut: float = 0.1) -> float:
+    v = sorted(v)
+    k = int(len(v) * cut)
+    return statistics.fmean(v[k:len(v) - k] if k else v)
+
+
+def late_step(vs: list[float], last_n: int) -> tuple[float, float] | None:
+    """Pure: (step, allowed) for the last `last_n` values against the ones before them.
+    The step is the difference of their 10%-trimmed means; allowed is the larger of a
+    floor and three standard errors of that difference, the noise estimated robustly from
+    successive differences (median absolute deviation). None if too few values."""
+    if last_n < 3 or len(vs) - last_n < 3:
+        return None
+    last, early = vs[-last_n:], vs[:-last_n]
+    step = _trimmed_mean(last) - _trimmed_mean(early)
+    d = [b - a for a, b in zip(vs, vs[1:])]
+    md = statistics.median(d)
+    sigma = 1.4826 * statistics.median(abs(x - md) for x in d) / 2 ** 0.5
+    se = sigma * (1 / len(last) + 1 / len(early)) ** 0.5
+    return step, se
+
+
 def sample(host: Host, prof: dict) -> dict:
     g = probe.gpu(host, ["temperature.gpu"])
     return {"t": host.monotonic(), "cpu": probe.cpu_package_c(host, prof),
@@ -85,6 +110,16 @@ def evaluate_baseline(samples: list[dict], prof: dict, fans: bool = True) -> dic
         elif abs(sl) > th["baseline_slope_max"]:
             reasons.append(f"{k} not flat in the last two thirds ({sl:+.2f} C/min, "
                            f"limit {th['baseline_slope_max']})")
+        # The median slope is blind to a rise confined to the last minute or two (most
+        # pairs lie before it): the last sixth must also sit where the rest of the tail is.
+        ls = late_step([v for _, v in pts], max(3, len(samples) // 6))
+        if ls is not None:
+            step, se = ls
+            allowed = max(th["baseline_step_max_c"], 3 * se)
+            rec[f"{k}_late_step_c"] = round(step, 2)
+            if abs(step) > allowed:
+                reasons.append(f"{k} {'rose' if step > 0 else 'fell'} at the end ("
+                               f"{step:+.2f} C in the last sixth, allowed {allowed:.2f})")
     rec["valid"] = not reasons
     rec["reasons"] = reasons
     return rec

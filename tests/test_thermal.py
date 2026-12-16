@@ -137,7 +137,7 @@ def _noisy(rate_per_min, seed, settle=0.0, spiky=False):
 def test_noisy_flat_baselines_are_valid(prof):
     """+-3 C of jitter on a flat package: the old least-squares fit over the last third
     rejected about 29% of such baselines; the median slope plus the late-rise guard about
-    2% (measured over 1000 seeds), each costing one more baseline."""
+    2.4% (measured over 1000 seeds), each costing one more baseline."""
     bad = [seed for seed in range(400)
            if not thermal.evaluate_baseline(_noisy(0.0, seed), prof)["valid"]]
     assert len(bad) <= 16, bad
@@ -218,7 +218,7 @@ def test_late_cpu_rise_under_jitter_is_invalid(prof):
 
 def test_late_cpu_rise_under_random_jitter_is_mostly_invalid(prof):
     """+-2 C of random jitter with a 2 C rise over the last 2 minutes is a small signal:
-    about 85% are caught (the rest are within the noise)."""
+    about 83% are caught (the rest are within the noise)."""
     import random
     caught = 0
     for seed in range(100):
