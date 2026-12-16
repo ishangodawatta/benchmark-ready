@@ -172,10 +172,20 @@ def _zone(root, name, label, uj, rng="262143328850"):
     return d
 
 
-def run_energy(tmp_path, *args):
-    script = (f'source "{HELPER}"; POWERCAP="{tmp_path / "powercap"}"; main "$@"')
+def run_energy(tmp_path, *args, now_ns=5_000_000_000):
+    """A fake clock (`date +%s%N`) and `sleep` that only logs; the lock file in tmp."""
+    bin_ = tmp_path / "ebin"
+    if not bin_.exists():
+        bin_.mkdir()
+        (bin_ / "date").write_text('#!/bin/bash\necho "${FAKE_NOW_NS}"\n')
+        (bin_ / "sleep").write_text(f'#!/bin/bash\necho "$1" >> "{tmp_path / "slept"}"\n')
+        for f in ("date", "sleep"):
+            (bin_ / f).chmod(0o755)
+    script = (f'source "{HELPER}"; PATH="{bin_}:/usr/bin:/bin"; '
+              f'POWERCAP="{tmp_path / "powercap"}"; ENERGY_LOCK="{tmp_path / "energy.lock"}"; '
+              'main "$@"')
     return subprocess.run(["bash", "-c", script, "helper", *args], capture_output=True,
-                          text=True)
+                          text=True, env={**os.environ, "FAKE_NOW_NS": str(now_ns)})
 
 
 @pytest.fixture
@@ -184,7 +194,7 @@ def powercap(tmp_path):
     root.mkdir()
     (root / "intel-rapl").mkdir()  # the control type, not a zone
     _zone(root, "intel-rapl:0", "package-0", 1000)
-    _zone(root, "intel-rapl:0:0", "core", 400)
+    _zone(root, "intel-rapl:0:0", "core", 400999)       # rounded down to whole mJ
     _zone(root, "intel-rapl:0:1", "uncore", 50)
     _zone(root, "intel-rapl:1", "psys", 3000)
     return root
@@ -193,11 +203,12 @@ def powercap(tmp_path):
 def test_cpu_energy_prints_one_line_per_zone(tmp_path, powercap):
     before = {p: p.read_bytes() for p in powercap.rglob("*") if p.is_file()}
     r = run_energy(tmp_path, "cpu-energy")
+    assert not (tmp_path / "slept").exists(), "the first read does not wait"
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines() == [
         "intel-rapl:0 package-0 1000 262143328850",
-        "intel-rapl:0:0 core 400 262143328850",
-        "intel-rapl:0:1 uncore 50 262143328850",
+        "intel-rapl:0:0 core 400000 262143328850",
+        "intel-rapl:0:1 uncore 0 262143328850",
         "intel-rapl:1 psys 3000 262143328850"]
     after = {p: p.read_bytes() for p in powercap.rglob("*") if p.is_file()}
     assert before == after, "writes nothing"
@@ -233,3 +244,27 @@ def test_sudoers_example_allows_cpu_energy_exactly():
     text = open(os.path.join(os.path.dirname(HELPER), "sudoers.example")).read()
     lines = [x for x in text.splitlines() if "cpu-energy" in x and not x.startswith("#")]
     assert len(lines) == 1 and "*" not in lines[0]
+
+
+def test_cpu_energy_at_most_one_read_per_second(tmp_path, powercap):
+    lock = tmp_path / "energy.lock"
+    r = run_energy(tmp_path, "cpu-energy", now_ns=10_000_000_000)
+    assert r.returncode == 0 and lock.read_text().strip() == "10000000000"
+    assert oct(lock.stat().st_mode & 0o777) == "0o600"
+    r = run_energy(tmp_path, "cpu-energy", now_ns=10_300_000_000)   # 0.3 s later
+    assert r.returncode == 0
+    assert (tmp_path / "slept").read_text().split() == ["0.700000000"]
+    r = run_energy(tmp_path, "cpu-energy", now_ns=12_000_000_000)   # 1.7 s later
+    assert (tmp_path / "slept").read_text().split() == ["0.700000000"], "no second wait"
+
+
+def test_cpu_energy_holds_an_exclusive_lock(tmp_path, powercap):
+    """A second reader waits for the lock (flock on the root-owned lock file)."""
+    lock = tmp_path / "energy.lock"
+    lock.write_text("0\n")
+    holder = subprocess.Popen(["flock", str(lock), "sleep", "1"])
+    time.sleep(0.2)
+    t0 = time.monotonic()
+    r = run_energy(tmp_path, "cpu-energy", now_ns=99_000_000_000)
+    holder.wait()
+    assert r.returncode == 0 and time.monotonic() - t0 >= 0.5
