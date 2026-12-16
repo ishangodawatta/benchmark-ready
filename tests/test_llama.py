@@ -223,7 +223,7 @@ def test_env_is_passed_to_the_unit_and_the_identity_calls(machine, prof, tmp_pat
     w, d = make(machine, prof, cfg(env=ENV), tmp_path)
     assert w.ctx["frozen"]["env"] == ENV
     w.start(d)
-    name, argv = machine.started_units[-1]
+    _, argv = machine.started_units[-1]
     i = argv.index("/opt/llama-server")
     assert "--setenv=LD_LIBRARY_PATH=/opt/llama/lib" in argv[:i], "a unit property, not argv"
     ident = w.identity()
@@ -281,7 +281,7 @@ def test_resolved_cuda_libraries_and_binary_hash_recorded(machine, prof, tmp_pat
     machine.ldd_out = "".join(
         f"\t{n} => {lib}/{n} (0x00007fe8061b5000)\n"
         for n in ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12"))
-    w, d = make(machine, prof, cfg(binary=str(binary)), tmp_path)
+    w, _ = make(machine, prof, cfg(binary=str(binary)), tmp_path)
     ident = w.identity()
     assert ident["cuda_libs"] == {"libcudart.so.12": "libcudart.so.12.4.127",
                                   "libcublas.so.12": "libcublas.so.12.4.5.8",
