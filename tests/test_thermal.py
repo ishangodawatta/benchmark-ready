@@ -136,11 +136,11 @@ def _noisy(rate_per_min, seed, settle=0.0, spiky=False):
 
 def test_noisy_flat_baselines_are_valid(prof):
     """+-3 C of jitter on a flat package: the old least-squares fit over the last third
-    rejected about 28% of such baselines; the median slope over the last two thirds about
-    0.2% (a few in a thousand, by chance)."""
-    bad = [seed for seed in range(200)
+    rejected about 29% of such baselines; the median slope plus the late-rise guard about
+    2% (measured over 1000 seeds), each costing one more baseline."""
+    bad = [seed for seed in range(400)
            if not thermal.evaluate_baseline(_noisy(0.0, seed), prof)["valid"]]
-    assert len(bad) <= 2, bad
+    assert len(bad) <= 16, bad
 
 
 @pytest.mark.parametrize("seed", range(25))
@@ -190,3 +190,45 @@ def test_usable_baseline_belongs_to_the_session(machine, prof, tmp_path):
     assert thermal.usable_baseline(machine, prof, path, session="s1")[0] is not None
     b, why = thermal.usable_baseline(machine, prof, path, session="s2")
     assert b is None and "another session" in why
+
+
+# Late-onset rise -----------------------------------------------------------------------------
+def _late(rise_c, over_s, n=121, step=5, base=45.0, jitter=lambda i: 0.0):
+    """Flat in whole degrees, then rising by `rise_c` over the last `over_s` seconds."""
+    end = (n - 1) * step
+
+    def v(i):
+        return float(round(base + jitter(i) + rise_c * max(0.0, i * step - (end - over_s))
+                           / over_s))
+    return v
+
+
+@pytest.mark.parametrize("rise_c,over_s", [(6, 110), (3, 100), (4, 120)])
+def test_late_gpu_rise_is_invalid(prof, rise_c, over_s):
+    s = series(121, 5, lambda i: 53.0, _late(rise_c, over_s))
+    b = thermal.evaluate_baseline(s, prof)
+    assert not b["valid"] and any("gpu rose at the end" in r for r in b["reasons"]), b
+
+
+def test_late_cpu_rise_under_jitter_is_invalid(prof):
+    cpu = _late(2, 120, base=53.0, jitter=lambda i: (2, -2, 0)[i % 3])
+    b = thermal.evaluate_baseline(series(121, 5, cpu, lambda i: 45.0), prof)
+    assert not b["valid"] and any("cpu rose at the end" in r for r in b["reasons"]), b
+
+
+def test_late_cpu_rise_under_random_jitter_is_mostly_invalid(prof):
+    """+-2 C of random jitter with a 2 C rise over the last 2 minutes is a small signal:
+    about 85% are caught (the rest are within the noise)."""
+    import random
+    caught = 0
+    for seed in range(100):
+        rng = random.Random(seed)
+        cpu = _late(2, 120, base=53.0, jitter=lambda i: rng.uniform(-2, 2))
+        caught += not thermal.evaluate_baseline(series(121, 5, cpu, lambda i: 45.0),
+                                                prof)["valid"]
+    assert caught >= 70, caught
+
+
+def test_late_fall_is_invalid_too(prof):
+    s = series(121, 5, lambda i: 53.0, _late(-3, 100))
+    assert not thermal.evaluate_baseline(s, prof)["valid"]
