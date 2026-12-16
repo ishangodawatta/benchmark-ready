@@ -220,9 +220,18 @@ class Quiet:
             self._save(st)
             self._restore_locked(st, reason="enter failed")
             raise
+        n = self.unit_counts(st)
         self.log(f"on: {sum(c['stopped'] for c in st['containers'])} containers stopped, "
-                 f"{sum(u['masked'] for u in st['units'])} units masked")
+                 f"{n['units_masked']} units masked, {n['units_stopped_only']} stopped only")
         return st
+
+    @staticmethod
+    def unit_counts(st: dict) -> dict[str, int]:
+        """Units quietened, the one count for the log, status and manifest: runtime-masked,
+        and stopped only (a unit file in the user's config directory outranks the mask)."""
+        return {"units_masked": sum(1 for u in st["units"] if u["masked"]),
+                "units_stopped_only": sum(1 for u in st["units"]
+                                          if not u["masked"] and u.get("stopped_only"))}
 
     def _record_container(self, st: dict, x: dict, role: str) -> dict:
         rec = {k: x[k] for k in ("id", "name", "project", "service", "depends_on", "health",
@@ -749,6 +758,8 @@ class Quiet:
                 "owner_alive": alive, "entered_at": st["entered_at"],
                 "containers_stopped": [c["name"] for c in st["containers"] if c["stopped"]],
                 "units_masked": [u["unit"] for u in st["units"] if u["masked"]],
+                "units_stopped_only": [u["unit"] for u in st["units"]
+                                       if not u["masked"] and u.get("stopped_only")],
                 "toggles": [t for t in st["toggles"] if t["state"] != "undone"],
                 "deviations": self.check(st),
                 "restore_results": st.get("restore_results")}

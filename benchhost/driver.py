@@ -488,10 +488,9 @@ class Driver:
             "vram_free_reference_mib": self.vram_ref,
             "quiet": {"containers_stopped": len([c for c in st.get("containers", [])
                                                  if c["stopped"]]),
-                      "units_masked": len(st.get("units", [])),
+                      **Quiet.unit_counts({"units": st.get("units", [])}),
                       "containers": [c["name"] for c in st.get("containers", [])],
-                      "units": [u["unit"] for u in st.get("units", [])],
-},
+                      "units": [u["unit"] for u in st.get("units", [])]},
             "live_services": sorted(gate.live_cgroups(self.host, self.prof)),
             "live_identity": probe.live_identity(self.host, self.prof),
             "memory": probe.meminfo(self.host),

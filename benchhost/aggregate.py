@@ -214,6 +214,8 @@ def public(agg: dict, purpose: str | None) -> dict:
         "quiet": {"background_containers_stopped": (m.get("quiet") or {}).get(
                       "containers_stopped"),
                   "background_units_masked": (m.get("quiet") or {}).get("units_masked"),
+                  "background_units_stopped_only": (m.get("quiet") or {}).get(
+                      "units_stopped_only"),
                   "live_services_running": len(m.get("live_services") or [])},
         "configs": {cid: {"workload": c["workload"], "toggles": c["toggles"],
                           "params": {k: v for k, v in (c["params"] or {}).items()
