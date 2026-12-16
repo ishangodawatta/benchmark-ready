@@ -7,45 +7,87 @@
 #   gpu-lock-clocks MIN MAX   lock the GPU graphics clock range (MHz), GPU 0
 #   gpu-reset-clocks          undo the lock
 #   cpu-turbo on|off          intel_pstate turbo (no_turbo 0 or 1)
+#   swap-reset                swapoff -a (at most 600 s), then always swapon -a, so pages
+#                             swapped out earlier do not swap back in during a sweep;
+#                             refused unless MemAvailable exceeds swap in use by 2 GiB
 #   status                    print the current values
 #
 # The bench tools record each toggle before applying it and undo it on every exit path.
+# Sourcing this file (the tests do) defines the functions without running anything.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
+MEMINFO=/proc/meminfo
+HEADROOM_KB=$((2 * 1024 * 1024))
 
 die() { echo "bench-root-helper: $*" >&2; exit 2; }
 is_mhz() { [[ "$1" =~ ^[0-9]{3,4}$ ]]; }
 
-case "${1:-}" in
-  gpu-lock-clocks)
-    [ "$#" -eq 3 ] || die "usage: gpu-lock-clocks MIN MAX"
-    is_mhz "$2" && is_mhz "$3" || die "clocks must be whole MHz"
-    [ "$2" -le "$3" ] || die "MIN must not exceed MAX"
-    max=$(nvidia-smi -i 0 --query-gpu=clocks.max.sm --format=csv,noheader,nounits | tr -d ' ')
-    [[ "$max" =~ ^[0-9]+$ ]] || die "cannot read the maximum clock"
-    [ "$3" -le "$max" ] || die "MAX above the GPU's maximum ($max MHz)"
-    exec nvidia-smi -i 0 -lgc "$2,$3"
-    ;;
-  gpu-reset-clocks)
-    [ "$#" -eq 1 ] || die "usage: gpu-reset-clocks"
-    exec nvidia-smi -i 0 -rgc
-    ;;
-  cpu-turbo)
-    [ "$#" -eq 2 ] || die "usage: cpu-turbo on|off"
-    [ -w "$NO_TURBO" ] || die "$NO_TURBO not writable (not intel_pstate?)"
-    case "$2" in
-      on) echo 0 > "$NO_TURBO" ;;
-      off) echo 1 > "$NO_TURBO" ;;
-      *) die "usage: cpu-turbo on|off" ;;
-    esac
-    ;;
-  status)
-    [ "$#" -eq 1 ] || die "usage: status"
-    echo "no_turbo=$(cat "$NO_TURBO" 2>/dev/null || echo unknown)"
-    nvidia-smi -i 0 --query-gpu=clocks.sm,clocks.max.sm,clocks_event_reasons.active \
-      --format=csv,noheader
-    ;;
-  *) die "unknown verb; see the header of this file" ;;
-esac
+meminfo_kb() {  # the kB value of one /proc/meminfo field
+  local v
+  v=$(awk -v k="$1:" '$1 == k { print $2 }' "$MEMINFO")
+  [[ "$v" =~ ^[0-9]+$ ]] || die "cannot read $1 from $MEMINFO"
+  echo "$v"
+}
+
+swap_reset() {
+  local avail total free used after off_rc=0 on_rc=0
+  avail=$(meminfo_kb MemAvailable)
+  total=$(meminfo_kb SwapTotal)
+  free=$(meminfo_kb SwapFree)
+  used=$((total - free))
+  [ "$avail" -ge $((used + HEADROOM_KB)) ] ||
+    die "swap-reset refused: MemAvailable ${avail} kB is not 2 GiB above swap in use ${used} kB"
+  timeout 600 swapoff -a || off_rc=$?
+  swapon -a || on_rc=$?  # always, even if swapoff failed or timed out
+  after=$(( $(meminfo_kb SwapTotal) - $(meminfo_kb SwapFree) ))
+  if [ "$off_rc" -eq 0 ] && [ "$on_rc" -eq 0 ]; then
+    echo "swap-reset: ok; swap in use ${used} kB -> ${after} kB"
+    return 0
+  fi
+  echo "swap-reset: failed (swapoff rc=${off_rc}, swapon rc=${on_rc}); swap in use ${used} kB -> ${after} kB"
+  return 1
+}
+
+main() {
+  case "${1:-}" in
+    gpu-lock-clocks)
+      [ "$#" -eq 3 ] || die "usage: gpu-lock-clocks MIN MAX"
+      if ! is_mhz "$2" || ! is_mhz "$3"; then die "clocks must be whole MHz"; fi
+      [ "$2" -le "$3" ] || die "MIN must not exceed MAX"
+      max=$(nvidia-smi -i 0 --query-gpu=clocks.max.sm --format=csv,noheader,nounits | tr -d ' ')
+      [[ "$max" =~ ^[0-9]+$ ]] || die "cannot read the maximum clock"
+      [ "$3" -le "$max" ] || die "MAX above the GPU's maximum ($max MHz)"
+      exec nvidia-smi -i 0 -lgc "$2,$3"
+      ;;
+    gpu-reset-clocks)
+      [ "$#" -eq 1 ] || die "usage: gpu-reset-clocks"
+      exec nvidia-smi -i 0 -rgc
+      ;;
+    cpu-turbo)
+      [ "$#" -eq 2 ] || die "usage: cpu-turbo on|off"
+      [ -w "$NO_TURBO" ] || die "$NO_TURBO not writable (not intel_pstate?)"
+      case "$2" in
+        on) echo 0 > "$NO_TURBO" ;;
+        off) echo 1 > "$NO_TURBO" ;;
+        *) die "usage: cpu-turbo on|off" ;;
+      esac
+      ;;
+    swap-reset)
+      [ "$#" -eq 1 ] || die "usage: swap-reset"
+      swap_reset
+      ;;
+    status)
+      [ "$#" -eq 1 ] || die "usage: status"
+      echo "no_turbo=$(cat "$NO_TURBO" 2>/dev/null || echo unknown)"
+      nvidia-smi -i 0 --query-gpu=clocks.sm,clocks.max.sm,clocks_event_reasons.active \
+        --format=csv,noheader
+      ;;
+    *) die "unknown verb; see the header of this file" ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
