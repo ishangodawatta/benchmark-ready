@@ -54,7 +54,10 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
 - **thermal** (`benchhost/thermal.py`): the only definition of "cool". Rolling median of the
   CPU package, GPU within margin and not still falling fast, fans within margin, K
   consecutive passes and a minimum gap. A missing value is never cool; a timeout re-baselines
-  and re-queues the iteration. A baseline that passes its maximum age is replaced before the
+  and re-queues the iteration. The late-rise allowance of a baseline (the last sixth against
+  the rest) widens with sensor noise: on a sensor with +-3 C of noise a +3 C rise in the last
+  100-150 s can pass, which shifts the reference by about 1-2 C, within `margin_c`. A
+  baseline that passes its maximum age is replaced before the
   next slot; `thermal.rebaseline_each_round` starts every round with a fresh one. Every
   baseline (start, resume, age, per round, cool-down timeout) takes one path: a re-baseline
   first cools down against the current baseline (with the minimum gap), and a baseline
