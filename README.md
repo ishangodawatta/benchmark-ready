@@ -123,7 +123,9 @@ then judge contamination: live-service CPU above the limit, any Ollama activity 
 model, drift of the quiet state, a timer that fired, a foreign GPU process, and over the
 measured window foreign CPU-s per second of window from cgroup v2 usage (system, user and
 init cgroups minus the session's own unit cgroups and the live services, so processes that
-exited within the window count and kernel threads do not; per-process ticks and `/proc/stat`
+exited within the window count and kernel threads do not; the dead-man's runs, which exit
+within the window with their cgroups, are taken off through the CPU time each run records
+for itself in `deadman-cpu.json`; per-process ticks and `/proc/stat`
 disagree on NO_HZ_FULL kernels and are not used for totals), any one foreign process above
 the per-process limit (named, including one started during the window), any swap page, physical-disk traffic beyond the session's own processes' I/O
 (`/proc/PID/io`; user units have no io controller), or GPU HW slowdown, SW or HW thermal

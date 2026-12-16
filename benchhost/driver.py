@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -174,7 +175,39 @@ def disarm_deadman(host: Host, prof: dict, session: str) -> None:
     host.run(["systemctl", "--user", "stop", f"{unit_names(prof, session)['deadman']}.timer"])
 
 
+DEADMAN_CPU = "deadman-cpu.json"
+
+
+def account_deadman_cpu(sdir: str) -> None:
+    """Add this process's CPU time (and its waited-for children's, such as systemctl) to
+    the session's dead-man total. Each run exits within seconds and its cgroup goes with
+    it, so a run that ends inside a measured window cannot be read from its cgroup at the
+    end; the driver subtracts the growth of this total from the foreign CPU instead. A run
+    still alive at either end of the window is its own cgroup, as before, and records
+    itself only when it exits; the error is at most part of one run, towards leniency."""
+    ru = [resource.getrusage(w) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
+    cpu = sum(r.ru_utime + r.ru_stime for r in ru)
+    path = os.path.join(sdir, DEADMAN_CPU)
+    rec = read_json(path, {"cpu_s": 0.0, "runs": 0})
+    write_json_atomic(path, {"cpu_s": round(float(rec.get("cpu_s", 0.0)) + cpu, 6),
+                             "runs": int(rec.get("runs", 0)) + 1})
+
+
+def deadman_cpu_s(sdir: str) -> float:
+    return float(read_json(os.path.join(sdir, DEADMAN_CPU), {"cpu_s": 0.0}).get("cpu_s", 0.0))
+
+
 def deadman(host: Host, prof: dict, sdir: str, token: str, unit: str, log=print) -> int:
+    try:
+        return _deadman(host, prof, sdir, token, unit, log)
+    finally:
+        try:
+            account_deadman_cpu(sdir)
+        except OSError as e:
+            log(f"dead-man: cannot record its CPU time: {e}")
+
+
+def _deadman(host: Host, prof: dict, sdir: str, token: str, unit: str, log=print) -> int:
     q = Quiet(host, prof, log)
     st = q.state()
     session = os.path.basename(sdir.rstrip("/"))
@@ -701,6 +734,7 @@ class Driver:
             if dcg:
                 own_cg0.add(dcg)
             tot0 = probe.cgroup_total_s(self.host)
+            dm0 = deadman_cpu_s(self.sdir)
             own0 = {cg: probe.cgroup_usage_s(self.host, cg) for cg in own_cg0}
             live0 = gate.cgroup_cpu(self.host, live)
             io0 = {pid: probe.proc_io(self.host, pid) for pid, p in p0.items()
@@ -715,6 +749,7 @@ class Driver:
             p1, sw1, d1 = (probe.proc_table(self.host), probe.swap_pages(self.host),
                            probe.disk_bytes(self.host))
             tot1 = probe.cgroup_total_s(self.host)
+            dm_d = round(max(0.0, deadman_cpu_s(self.sdir) - dm0), 3)
             live1 = gate.cgroup_cpu(self.host, live)
             own_cg = own_cg0 | gate.own_cgroups(own, p1)
             own_d = sum(max(0.0, (probe.cgroup_usage_s(self.host, cg) or 0.0)
@@ -722,7 +757,7 @@ class Driver:
             live_d = sum(max(0.0, live1[k] - live0[k]) for k in live
                          if live0.get(k) is not None and live1.get(k) is not None)
             foreign_cpu = None if tot0 is None or tot1 is None else \
-                round(max(0.0, (tot1 - tot0) - own_d - live_d), 3)
+                round(max(0.0, (tot1 - tot0) - own_d - live_d - dm_d), 3)
             # Own I/O per process (/proc/PID/io): the io controller is not delegated to user
             # units, so the units' io.stat does not exist. Own processes that exit within
             # the window are missed, which errs towards contamination.
@@ -770,6 +805,7 @@ class Driver:
             window["throttle"] = probe.throttle_judged(seen_bits)
             result["window"] = {"foreign_cpu_s": foreign_cpu,
                                 "own_cpu_s_cgroup": round(own_d, 3),
+                                "deadman_cpu_s": dm_d,
                                 "own_cgroups": sorted(own_cg),
                                 "process_foreign_cpu_s": act["foreign_cpu_s"],
                                 "foreign": act["foreign"][:20],
