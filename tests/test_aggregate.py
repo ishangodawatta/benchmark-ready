@@ -7,6 +7,30 @@ from benchhost.journal import Journal, initial_order
 from benchhost.store import write_json_new
 
 
+HOME = os.path.expanduser("~")
+
+
+def full_identity(**over):
+    ident = {
+        "workload": "llama-server",
+        "model": [{"repo": "org/r", "commit": "c", "relative": "m.gguf", "sha256": "ab" * 32,
+                   "sha256_method": "hf-blob-link", "size": 1, "file": "m.gguf"}],
+        "flags": ["-ngl", "99"],
+        "server_version": f"version: 1 (abc)\nbuilt in {HOME}",
+        "binary": f"{HOME}/llama/bin/llama-server", "binary_sha256": "cd" * 32,
+        "env": {"LD_LIBRARY_PATH": f"{HOME}/llama/lib"},
+        "build_options": {"GGML_CUDA": "ON", "GGML_CUDA_FA": "ON",
+                          "CMAKE_CUDA_ARCHITECTURES": "89", "CMAKE_BUILD_TYPE": "Release",
+                          "GGML_CCACHE_PATH": f"{HOME}/bin/ccache", "LLAMA_CURL": "OFF"},
+        "cuda_build": True,
+        "cuda_libs": {"libcudart.so.12": "libcudart.so.12.4.127",
+                      "libcublas.so.12": "libcublas.so.12.4.5.8"},
+        "cuda_lib_paths": {"libcudart.so.12": f"{HOME}/llama/lib/libcudart.so.12.4.127"},
+        "sampling": {"temperature": 0, "seed": 1}}
+    ident.update(over)
+    return ident
+
+
 def _session(tmp_path):
     sdir = tmp_path / "20260101T000000Z-x"
     (sdir / "iterations").mkdir(parents=True)
@@ -28,10 +52,7 @@ def _session(tmp_path):
             "slot": {"slot": slot, "round": slot}, "status": status[slot], "workload": "x",
             "toggles": {}, "params": {"model": "/home/someone/m.gguf", "reps": 3},
             "metrics": {"gen_tps": v}, "launch": {"reload_first_token_s": slot * 1.0},
-            "identity": {"workload": "llama-server", "model": [{
-                "repo": "org/r", "commit": "c", "relative": "m.gguf", "sha256": "s",
-                "size": 1, "file": "m.gguf"}], "flags": ["-ngl", "99"],
-                "server_version": f"version: 1 (abc)\nbuilt in {os.path.expanduser('~')}"}})
+            "identity": full_identity()})
         j.append("end", slot=slot, status=status[slot], dir=d)
     j.append("session-end")
     return str(sdir)
@@ -57,7 +78,18 @@ def test_public_output_sanitised(tmp_path):
     d = json.loads(pub)
     assert d["quiet"]["background_containers_stopped"] == 3
     assert d["configs"]["a"]["params"] == {"reps": 3}
-    assert d["configs"]["a"]["identity"]["model"][0]["sha256"] == "s"
+    ident = d["configs"]["a"]["identity"]
+    assert ident["model"][0]["sha256"] == "ab" * 32
+    assert ident["model"][0]["sha256_method"] == "hf-blob-link"
+    # enough to tell two CUDA builds apart, and no paths
+    assert ident["binary_sha256"] == "cd" * 32
+    assert ident["cuda_libs"] == {"libcudart.so.12": "libcudart.so.12.4.127",
+                                  "libcublas.so.12": "libcublas.so.12.4.5.8"}
+    assert ident["build_options"] == {"GGML_CUDA": "ON", "GGML_CUDA_FA": "ON",
+                                      "CMAKE_CUDA_ARCHITECTURES": "89"}
+    assert ident["cuda_build"] is True
+    for private in ("binary", "env", "cuda_lib_paths"):
+        assert private not in ident
     # config a lost a repeat to contamination and b ran once of a planned one: a has 2 of 3
     assert d["publishable"] is False
     assert d["not_publishable_because"] == ["a: 2 clean of 3 planned"]
@@ -136,3 +168,53 @@ def test_public_summary_carries_energy_figures(tmp_path):
     assert fig["prompt_tokens_per_request"]["mean"] == 900
     assert fig["generated_tokens_per_request"]["mean"] == 100
     assert "cpu_j_per_token" not in fig
+
+
+def _llama_clean(tmp_path, idents):
+    """A complete llama-server session whose three clean launches have these identities."""
+    sdir = _all_clean(tmp_path)
+    for d, ident in zip(sorted(os.listdir(os.path.join(sdir, "iterations"))), idents):
+        f = os.path.join(sdir, "iterations", d, "result.json")
+        r = json.load(open(f))
+        r["workload"] = "llama-server"
+        r["identity"] = ident
+        with open(f, "w") as fh:
+            json.dump(r, fh)
+    return sdir
+
+
+def test_complete_identity_is_publishable(tmp_path):
+    pub = aggregate.public(aggregate.collect(_llama_clean(tmp_path, [full_identity()] * 3)),
+                           "measure")
+    assert pub["publishable"] is True, pub["not_publishable_because"]
+
+
+@pytest.mark.parametrize("ident,why", [
+    (None, "no identity"),
+    (full_identity(model=[{"file": "m.gguf", "sha256": None, "sha256_method": None}]),
+     "m.gguf sha256 not verified"),
+    (full_identity(model=[{"file": "m.gguf", "sha256": "ab" * 32}]),
+     "m.gguf sha256 not verified"),
+    (full_identity(model=[]), "no model"),
+    (full_identity(binary_sha256=None), "binary sha256"),
+    (full_identity(cuda_libs={}), "CUDA libraries"),
+    (full_identity(cuda_build=None), "CUDA build unknown"),
+])
+def test_incomplete_identity_is_not_publishable(tmp_path, ident, why):
+    pub = aggregate.public(aggregate.collect(_llama_clean(tmp_path, [ident] * 3)), "measure")
+    assert pub["publishable"] is False
+    assert any(why in w for w in pub["not_publishable_because"]), pub["not_publishable_because"]
+
+
+def test_cpu_build_needs_no_cuda_libraries(tmp_path):
+    ident = full_identity(cuda_build=False, cuda_libs={}, build_options={"GGML_CUDA": "OFF"})
+    pub = aggregate.public(aggregate.collect(_llama_clean(tmp_path, [ident] * 3)), "measure")
+    assert pub["publishable"] is True, pub["not_publishable_because"]
+
+
+def test_identity_changing_between_launches_is_not_publishable(tmp_path):
+    other = full_identity(binary_sha256="ef" * 32)
+    pub = aggregate.public(aggregate.collect(
+        _llama_clean(tmp_path, [full_identity(), other, full_identity()])), "measure")
+    assert pub["publishable"] is False
+    assert any("identity changed" in w for w in pub["not_publishable_because"])
