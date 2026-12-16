@@ -296,3 +296,29 @@ def test_request_seed_is_recorded_with_the_sampling(machine, prof, tmp_path):
     w, d = make(machine, prof, cfg(), tmp_path)
     w.start(d)
     assert {c["seed"] for c in calls} == {w.identity()["sampling"]["seed"]}
+
+
+# server log -----------------------------------------------------------------------------------
+def test_server_log_saved_in_the_iteration_folder(machine, prof, tmp_path):
+    fake_server(machine)
+    w, d = make(machine, prof, cfg(), tmp_path)
+    w.start(d)
+    w.stop()
+    call = next(c for c in machine.calls if c[0] == "journalctl")
+    assert call[:4] == ["journalctl", "--user", "-u", "bench-s-srv-1.service"]
+    log = os.path.join(d, "server.log")
+    assert "server listening" in open(log).read()
+    assert oct(os.stat(log).st_mode & 0o777) == "0o600"
+    stop = next(i for i, c in enumerate(machine.calls) if c[:3] == ["systemctl", "--user", "stop"])
+    assert machine.calls.index(call) > stop, "after the server stopped: the whole log"
+
+
+def test_server_log_verbosity(machine, prof, tmp_path):
+    fake_server(machine)
+    w, d = make(machine, prof, cfg(log_verbosity=4), tmp_path)
+    out = w.start(d)
+    i = out["argv"].index("--log-verbosity")
+    assert out["argv"][i + 1] == "4"
+    for bad in ("4", -1, True):
+        with pytest.raises(workloads.WorkloadError, match="log_verbosity"):
+            workloads.make(machine, prof, cfg(log_verbosity=bad), {}).prepare()

@@ -359,6 +359,9 @@ class FakeMachine(Host):
                 return Result(1, "", "fincore failed")
             size = 1000
             return Result(0, f"{int(size * self.residency)} {size}\n")
+        if cmd == "journalctl":
+            unit = argv[argv.index("-u") + 1] if "-u" in argv else ""
+            return Result(0, f"[ 1.0] {unit}: server listening\n")
         if cmd == "ldd":
             return Result(0, self.ldd_out)
         if cmd == "git":
