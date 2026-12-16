@@ -65,12 +65,21 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   read-only `cpu-energy` verb, as the counters are root-only) and GPU energy (NVML total
   energy, where `nvidia-smi --query-gpu=total_energy_consumption` exists), read at the start
   and end of each measured window only, never at 1 Hz. Counter wraparound is handled with
-  `max_energy_range_uj`. Each iteration records package and subzone joules and mean watts;
-  the aggregate and public summary give energy per generated token and per request. Where
-  the driver lacks the NVML field (550 on this laptop), `gpu_j_sampled` estimates GPU energy
-  from the 1 Hz power samples. An unavailable reading is null, unless the plan sets
-  `require_cpu_energy = true`: then the session will not start without it and an iteration
-  that loses it fails.
+  `max_energy_range_uj`. Each iteration records package and subzone joules and mean watts
+  (with `cpu_warning` if a package's subzones add up to more than the package). Where the
+  driver lacks the NVML field (550 on this laptop), `gpu_j_sampled` estimates GPU energy
+  from the 1 Hz power samples, integrated over exactly the window between the two readings
+  (both on the monotonic clock; power is interpolated at the edges and the last reading
+  held to the end). The aggregate and public summary give joules per request
+  (`cpu_j_per_request`, `gpu_j_per_request`, `gpu_sampled_j_per_request`) beside the tokens
+  each request covers (`prompt_tokens_per_request`, `generated_tokens_per_request`): the
+  window is mostly prompt processing, so it is never divided by generated tokens alone.
+  Only the sampled GPU power can be split by phase, using each request's `prompt_ms` and
+  `predicted_ms` ending at its reply: `gpu_sampled_j_per_prompt_token` and
+  `gpu_sampled_j_per_generated_token` (estimates at 1 Hz). RAPL gives one CPU total per
+  window, so CPU energy is per request only. An unavailable reading is null, unless the
+  plan sets `require_cpu_energy = true`: then the session will not start without it and an
+  iteration that loses it fails.
 - **sampler** (`benchhost/sampler.py`): 1 Hz series per iteration, including throttle reasons,
   system CPU idle and the CPU seconds of every live-service cgroup. Fans are read through
   the SMM interface, which stalls the CPU, so only every `sensors.fan_sample_s`.
@@ -157,6 +166,15 @@ or stop it between the two; SIGSTOP cannot be ignored; `timeout` resets the term
 signals for `swapoff`, so its limit still holds) and an exit trap runs `swapon -a`, so swap
 is never left off. The tests source the helper with fake
 `timeout`, `swapoff`, `swapon` and `/proc/meminfo`; they never run it as root.
+
+`cpu-energy` is rate-limited because fine-grained RAPL readings are a side-channel (power
+analysis can leak what other processes compute, such as key material; this is why the
+kernel makes `energy_uj` root-only by default). The helper takes an exclusive `flock` on
+`/run/lipa-bench-root.energy.lock` (created 0600 by root), which also records the time of
+the previous read; a read less than a second after it waits until a second has passed. It
+prints energy rounded down to whole millijoules. The harness reads it twice per measured
+window, so neither limit affects the figures. The tests override the lock path, `date` and
+`sleep`.
 
 ## Tests
 
