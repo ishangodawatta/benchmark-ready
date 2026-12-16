@@ -552,16 +552,39 @@ def file_sha256(path: str, chunk: int = 1 << 20) -> str | None:
     return h.hexdigest()
 
 
-_HASHED: dict[tuple, str] = {}  # (realpath, inode, size, mtime_ns) -> sha256, per process
+def cached_sha256(path: str, hashes: dict | None = None,
+                  allow_hash: bool = True) -> tuple[str | None, str | None]:
+    """(sha256, note) of a file through `hashes`, a record kept by the caller (a session
+    persists it): resolved path -> size, mtime_ns and sha256. A file whose size or mtime
+    differs from its record is hashed again, or with `allow_hash` False (inside a measured
+    slot) left unknown with a note saying why."""
+    real = os.path.realpath(path)
+    try:
+        st = os.stat(real)
+    except OSError:
+        return None, "unreadable"
+    rec = (hashes or {}).get(real)
+    if rec and rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns:
+        return rec["sha256"], None
+    if not allow_hash:
+        return None, ("changed since it was hashed before the slots" if rec
+                      else "not hashed before the slots")
+    digest = file_sha256(real)
+    if digest is None:
+        return None, "unreadable"
+    if hashes is not None:
+        hashes[real] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+    return digest, None
 
 
-def hf_identity(path: str) -> dict:
+def hf_identity(path: str, hashes: dict | None = None, allow_hash: bool = True) -> dict:
     """Identity of a model file. In a Hugging Face cache the snapshot directory is the repo
     commit and the snapshot entry links to `models--*/blobs/<sha256>`; that link is read
     one step only, because current caches make the blob itself a link into a shared store
     whose file name is not this file's hash. Anything else (not a link, a target outside
-    the repo's blobs, a name that is not 64 hex digits) is hashed instead. `sha256_method`
-    says which: "hf-blob-link", "hashed" or None (unreadable)."""
+    the repo's blobs, a name that is not 64 hex digits) is hashed instead, through
+    `hashes` (see cached_sha256; never inside a slot). `sha256_method` says which:
+    "hf-blob-link", "hashed" or None (unknown, with a `note`)."""
     real = os.path.realpath(path)
     parts = path.split(os.sep)
     out = {"file": os.path.basename(path), "sha256": None, "sha256_method": None,
@@ -588,13 +611,11 @@ def hf_identity(path: str) -> dict:
                 and re.fullmatch(r"[0-9a-f]{64}", os.path.basename(target)):
             out["sha256"], out["sha256_method"] = os.path.basename(target), "hf-blob-link"
             return out
-    key = (real, st.st_ino, st.st_size, st.st_mtime_ns)
-    if key not in _HASHED:
-        digest = file_sha256(real)
-        if digest is None:
-            return out
-        _HASHED[key] = digest
-    out["sha256"], out["sha256_method"] = _HASHED[key], "hashed"
+    digest, note = cached_sha256(path, hashes, allow_hash)
+    if digest is None:
+        out["note"] = note
+        return out
+    out["sha256"], out["sha256_method"] = digest, "hashed"
     return out
 
 

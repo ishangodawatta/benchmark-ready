@@ -669,6 +669,11 @@ class Driver:
                 frozen = make(self.host, self.prof, cfg, {"log": self.log}).prepare()
                 write_json_new(fpath, frozen)
             self.frozen[cid] = frozen
+        # Hash models and binaries now, before the first cool-down, never inside a slot
+        # (kept in the session, so a resume hashes only what changed).
+        heartbeat(self.sdir, 3600, "hashing")
+        for cfg in self.cfgs.values():
+            make(self.host, self.prof, cfg, {"log": self.log, "sdir": self.sdir}).prehash()
         return sched
 
     def _slot(self, slot: dict) -> dict:
@@ -709,6 +714,7 @@ class Driver:
         heartbeat(self.sdir, s["iteration_budget_s"], f"slot {slot['slot']} measuring")
         w = make(self.host, self.prof, cfg, {
             "log": self.log, "frozen": self.frozen[cfg["id"]], "slot": slot["slot"],
+            "sdir": self.sdir,
             "unit_base": self.names["base"], "driver_unit": self.unit})
         result: dict = {"slot": slot, "config": cfg["id"], "workload": cfg["workload"],
                         "params": cfg["params"], "toggles": cfg["toggles"],

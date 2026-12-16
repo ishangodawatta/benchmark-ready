@@ -282,6 +282,7 @@ def test_resolved_cuda_libraries_and_binary_hash_recorded(machine, prof, tmp_pat
         f"\t{n} => {lib}/{n} (0x00007fe8061b5000)\n"
         for n in ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12"))
     w, _ = make(machine, prof, cfg(binary=str(binary)), tmp_path)
+    w.prehash()  # the driver hashes before the slots
     ident = w.identity()
     assert ident["cuda_libs"] == {"libcudart.so.12": "libcudart.so.12.4.127",
                                   "libcublas.so.12": "libcublas.so.12.4.5.8",

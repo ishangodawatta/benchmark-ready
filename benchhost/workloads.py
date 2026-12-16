@@ -20,6 +20,7 @@ import time
 
 from . import probe
 from .hostio import Host
+from .store import read_json, write_json_atomic
 
 
 class WorkloadError(RuntimeError):
@@ -36,6 +37,11 @@ class Workload:
 
     def prepare(self) -> dict:
         return {}
+
+    def prehash(self) -> None:
+        """Hash whatever the identity needs, before the session's first cool-down (the
+        driver calls it at every start and resume); identity() inside a slot never
+        hashes."""
 
     def identity(self) -> dict:
         return {"workload": self.kind}
@@ -206,6 +212,25 @@ class LlamaServer(Workload):
     def shards(self) -> list[str]:
         return probe.model_shards(self.p["model"])
 
+    HASHES = "file-sha256.json"
+
+    def _hashes(self) -> dict:
+        """The session's record of file hashes (path, size, mtime), so a resume does not
+        hash a multi-GB model again; in memory when there is no session directory."""
+        if "hashes" not in self.ctx:
+            sdir = self.ctx.get("sdir")
+            self.ctx["hashes"] = read_json(os.path.join(sdir, self.HASHES), {}) if sdir else {}
+        return self.ctx["hashes"]
+
+    def prehash(self) -> None:
+        h = self._hashes()
+        before = json.dumps(h, sort_keys=True)
+        probe.cached_sha256(self.p["binary"], h)
+        for s in self.shards():
+            probe.hf_identity(s, h)
+        if self.ctx.get("sdir") and json.dumps(h, sort_keys=True) != before:
+            write_json_atomic(os.path.join(self.ctx["sdir"], self.HASHES), h)
+
     def _env(self) -> dict[str, str]:
         """params.env, validated: names as the shell knows them, string values on one line."""
         env = self.p.get("env", {})
@@ -279,7 +304,8 @@ class LlamaServer(Workload):
         return {"workload": self.kind,
                 "server_version": (v.out + v.err).strip()[-400:] or None,
                 "binary": os.path.realpath(self.p["binary"]),
-                "binary_sha256": probe.file_sha256(self.p["binary"]),
+                "binary_sha256": probe.cached_sha256(self.p["binary"], self._hashes(),
+                                                     allow_hash=False)[0],
                 "env": env,
                 "build_options": opts,
                 "cuda_build": cuda_build,
@@ -287,7 +313,8 @@ class LlamaServer(Workload):
                 "cuda_libs": {k: os.path.basename(os.path.realpath(p))
                               for k, p in paths.items()},
                 "cuda_lib_paths": {k: os.path.realpath(p) for k, p in paths.items()},
-                "model": [probe.hf_identity(s) for s in self.shards()],
+                "model": [probe.hf_identity(s, self._hashes(), allow_hash=False)
+                          for s in self.shards()],
                 "flags": frozen.get("flags"),
                 "fit_output": frozen.get("fit_output"),
                 "sampling": {"temperature": 0, "ignore_eos": True, "seed": REQUEST_SEED,
