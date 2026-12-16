@@ -552,25 +552,49 @@ def file_sha256(path: str, chunk: int = 1 << 20) -> str | None:
     return h.hexdigest()
 
 
+_HASHED: dict[tuple, str] = {}  # (realpath, inode, size, mtime_ns) -> sha256, per process
+
+
 def hf_identity(path: str) -> dict:
-    """Identity of a file in a Hugging Face cache, without reading it: the snapshot
-    directory is the repo commit and each file links to blobs/<sha256>."""
+    """Identity of a model file. In a Hugging Face cache the snapshot directory is the repo
+    commit and the snapshot entry links to `models--*/blobs/<sha256>`; that link is read
+    one step only, because current caches make the blob itself a link into a shared store
+    whose file name is not this file's hash. Anything else (not a link, a target outside
+    the repo's blobs, a name that is not 64 hex digits) is hashed instead. `sha256_method`
+    says which: "hf-blob-link", "hashed" or None (unreadable)."""
     real = os.path.realpath(path)
     parts = path.split(os.sep)
-    out = {"file": os.path.basename(path), "sha256": None, "repo": None, "commit": None,
-           "relative": None, "size": None}
+    out = {"file": os.path.basename(path), "sha256": None, "sha256_method": None,
+           "repo": None, "commit": None, "relative": None, "size": None}
     try:
-        out["size"] = os.path.getsize(real)
+        st = os.stat(real)
+        out["size"] = st.st_size
     except OSError:
-        pass
-    blob = os.path.basename(real)
-    if os.sep + "blobs" + os.sep in real and re.fullmatch(r"[0-9a-f]{64}", blob):
-        out["sha256"] = blob
+        return out
+    repo_dir = None
     for i, p in enumerate(parts):
         if p.startswith("models--") and i + 2 < len(parts) and parts[i + 1] == "snapshots":
             out["repo"] = p[len("models--"):].replace("--", "/")
             out["commit"] = parts[i + 2]
             out["relative"] = "/".join(parts[i + 3:])
+            repo_dir = os.sep.join(parts[:i + 1])
+    if repo_dir is not None:
+        try:
+            target = os.path.normpath(os.path.join(os.path.dirname(path), os.readlink(path)))
+        except OSError:
+            target = None
+        if target is not None and \
+                os.path.dirname(target) == os.path.normpath(os.path.join(repo_dir, "blobs")) \
+                and re.fullmatch(r"[0-9a-f]{64}", os.path.basename(target)):
+            out["sha256"], out["sha256_method"] = os.path.basename(target), "hf-blob-link"
+            return out
+    key = (real, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key not in _HASHED:
+        digest = file_sha256(real)
+        if digest is None:
+            return out
+        _HASHED[key] = digest
+    out["sha256"], out["sha256_method"] = _HASHED[key], "hashed"
     return out
 
 

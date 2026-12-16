@@ -136,7 +136,10 @@ Results go to `<results_dir>/<session>/`: `plan.toml`, `journal.jsonl` (append-o
 record; resume replays it), `iterations/slotNNN-NNNN/` (never reused; `result.json`,
 `samples.jsonl`), `frozen-<config>.json`, `driver.log` and `aggregates/<time>/`.
 `public.*` is built from an allow-list (counts instead of container names, no paths, model
-identity from the Hugging Face cache layout) and checked for the home directory. It is marked
+identity from the Hugging Face cache layout) and checked for the home directory. A model's
+sha256 comes from its snapshot entry's own link, read one step, to `models--*/blobs/<sha256>`
+(the blob may itself link into a shared store under another name, so the fully resolved
+path is not used); any other file is hashed, and `sha256_method` records which. It is marked
 publishable only for a complete `measure` or `one-off` session whose every planned repeat is
 clean, run from a committed harness; otherwise it lists why not.
 
