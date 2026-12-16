@@ -48,6 +48,23 @@ def per_launch(result: dict) -> dict[str, float]:
         out["sw_power_cap_fraction"] = win["sw_power_cap_fraction"]
     if win.get("own_read_bytes") is not None:  # the session's own page-in whilst measuring
         out["own_read_mib"] = round(win["own_read_bytes"] / 2 ** 20, 1)
+    # Energy over the measured window, and per generated token and per request.
+    en = result.get("energy") or {}
+    reqs = result.get("requests") or []
+    tokens = sum(r.get("predicted_n") or 0 for r in reqs)
+    for key, label in (("cpu_package_j", "cpu"), ("gpu_j", "gpu"),
+                       ("gpu_j_sampled", "gpu_sampled")):
+        j = en.get(key)
+        if j is None:
+            continue
+        out[key] = j
+        if tokens:
+            out[f"{label}_j_per_token"] = j / tokens
+        if reqs:
+            out[f"{label}_j_per_request"] = j / len(reqs)
+    for key in ("cpu_package_w", "gpu_w"):
+        if en.get(key) is not None:
+            out[key] = en[key]
     return out
 
 

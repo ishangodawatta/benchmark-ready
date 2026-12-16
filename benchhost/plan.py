@@ -48,6 +48,9 @@ def validate(plan: dict) -> dict:
     s.setdefault("swap_reset", False)
     if not isinstance(s["swap_reset"], bool):
         raise PlanError("session.swap_reset must be true or false")
+    s.setdefault("require_cpu_energy", False)
+    if not isinstance(s["require_cpu_energy"], bool):
+        raise PlanError("session.require_cpu_energy must be true or false")
     if not s["thermal"] and s["purpose"] != "test":
         raise PlanError("only a test session may skip the baseline and cool-down")
     if s["purpose"] == "one-off" and int(s["rounds"]) != 1:

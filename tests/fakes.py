@@ -40,6 +40,8 @@ class FakeMachine(Host):
         self.on_sleep = None  # hook(t) called on every sleep
         self.helper_calls: list[list[str]] = []
         self.sudo_timeouts: list[float] = []
+        # cpu-energy outputs, one per call (the last one repeats); empty: no zones
+        self.rapl: list[str] = []
         self.sudo_result: Result | None = None  # e.g. sudo refusing without a password
         self.cpu_temp = 50.0
         self.fans = [2000.0, 2100.0]
@@ -328,6 +330,11 @@ class FakeMachine(Host):
             self.sudo_timeouts.append(timeout)
             if self.sudo_result is not None:
                 return self.sudo_result
+            if argv[3:] == ["cpu-energy"]:
+                if not self.rapl:
+                    return Result(2, "", "bench-root-helper: cpu-energy: no RAPL zone readable")
+                out = self.rapl.pop(0) if len(self.rapl) > 1 else self.rapl[0]
+                return Result(0, out)
             if argv[3:] == ["swap-reset"]:  # swap emptied
                 self.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 1000 kB\n"
                            "SwapFree: 1000 kB\n")

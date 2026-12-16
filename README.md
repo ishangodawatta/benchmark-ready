@@ -61,6 +61,16 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   warmer than the session's first (from the journal) by more than the margin is not
   adopted. It is measured again every `thermal.warmer_retry_s` (default 1 h) for up to
   `thermal.warmer_max_s` (4 h); then the session ends with the reason.
+- **energy** (`benchhost/energy.py`): CPU package energy (RAPL, through the root helper's
+  read-only `cpu-energy` verb, as the counters are root-only) and GPU energy (NVML total
+  energy, where `nvidia-smi --query-gpu=total_energy_consumption` exists), read at the start
+  and end of each measured window only, never at 1 Hz. Counter wraparound is handled with
+  `max_energy_range_uj`. Each iteration records package and subzone joules and mean watts;
+  the aggregate and public summary give energy per generated token and per request. Where
+  the driver lacks the NVML field (550 on this laptop), `gpu_j_sampled` estimates GPU energy
+  from the 1 Hz power samples. An unavailable reading is null, unless the plan sets
+  `require_cpu_energy = true`: then the session will not start without it and an iteration
+  that loses it fails.
 - **sampler** (`benchhost/sampler.py`): 1 Hz series per iteration, including throttle reasons,
   system CPU idle and the CPU seconds of every live-service cgroup. Fans are read through
   the SMM interface, which stalls the CPU, so only every `sensors.fan_sample_s`.
@@ -135,10 +145,10 @@ fails or is refused, the session ends before measuring.
 
 ## Root toggles
 
-GPU clock lock, CPU turbo-off and the swap reset need root.
-[root/bench-root-helper](root/bench-root-helper) accepts five verbs and validates their
+GPU clock lock, CPU turbo-off, the swap reset and reading CPU energy need root.
+[root/bench-root-helper](root/bench-root-helper) accepts six verbs and validates their
 arguments; [root/sudoers.example](root/sudoers.example) allows exactly those. Without the
-helper, a plan that asks for a toggle or a swap reset fails closed. `swap-reset` takes no
+helper, a plan that asks for a toggle, a swap reset or required CPU energy fails closed. `swap-reset` takes no
 arguments, refuses unless `MemAvailable` is at least the swap in use plus the largest of
 4 GiB, 10% of `MemTotal` and 25% of the swap in use, runs `timeout 600 swapoff -a` and then
 always `swapon -a`, exits non-zero if either failed, and prints one line. Meanwhile it

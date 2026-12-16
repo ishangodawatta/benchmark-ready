@@ -119,3 +119,16 @@ def test_sw_power_cap_fraction_published(tmp_path):
     agg = aggregate.collect(sdir)
     fig = aggregate.public(agg, "measure")["configs"]["a"]["figures"]
     assert fig["sw_power_cap_fraction"]["mean"] == 0.5
+
+
+def test_public_summary_carries_energy_figures(tmp_path):
+    sdir = _all_clean(tmp_path)
+    for d in sorted(os.listdir(os.path.join(sdir, "iterations"))):
+        f = os.path.join(sdir, "iterations", d, "result.json")
+        r = json.load(open(f))
+        r["requests"] = [{"predicted_n": 100}]
+        r["energy"] = {"cpu_package_j": 10.0, "gpu_j": None}
+        with open(f, "w") as fh:
+            json.dump(r, fh)
+    pub = aggregate.public(aggregate.collect(sdir), "measure")
+    assert pub["configs"]["a"]["figures"]["cpu_j_per_token"]["mean"] == pytest.approx(0.1)

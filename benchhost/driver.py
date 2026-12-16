@@ -16,7 +16,7 @@ import signal
 import sys
 import time
 
-from . import gate, lease, probe, thermal
+from . import energy, gate, lease, probe, thermal
 from . import plan as plan_mod
 from .hostio import Host
 from .journal import CLEAN, Journal, Schedule, initial_order
@@ -356,6 +356,10 @@ class Driver:
             self._enter()
             sched = self._schedule()
             self._swap_reset()
+            if self.plan["session"]["require_cpu_energy"] and \
+                    energy.read_cpu(self.q) is None:
+                raise SessionAbort("CPU energy required (require_cpu_energy) but the root "
+                                   "helper's cpu-energy reading is unavailable")
             self._manifest()
             first = sched.pending()
             self._ensure_baseline(round_=first[0]["round"] if first else None)
@@ -653,9 +657,11 @@ class Driver:
                    if gate.is_own_cgroup(own, p["cgroup"])}
             sampler = Sampler(self.host, self.prof, os.path.join(idir, "samples.jsonl"),
                               pid_fn=w.pid).start()
+            e0 = energy.reading(self.host, self.q)
             t0 = self.host.monotonic()
             m = w.measure()
             result["measure_s"] = self.host.monotonic() - t0
+            e1 = energy.reading(self.host, self.q)
             p1, sw1, d1 = (probe.proc_table(self.host), probe.swap_pages(self.host),
                            probe.disk_bytes(self.host))
             tot1 = probe.cgroup_total_s(self.host)
@@ -682,6 +688,11 @@ class Driver:
             la, ta = gate.cgroup_cpu(self.host, live), probe.timers(self.host)
             result["snapshot_after"] = probe.snapshot(self.host, self.prof)
             result.update(m)
+            result["energy"] = energy.window(e0, e1)
+            result["energy"]["gpu_j_sampled"] = energy.sampled_gpu_j(
+                read_jsonl(os.path.join(idir, "samples.jsonl")))
+            if s["require_cpu_energy"] and result["energy"]["cpu_package_j"] is None:
+                raise WorkloadError("CPU energy required but unavailable for this iteration")
             live_paths = {v for v in live.values() if v}
             hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
             act = gate.cpu_activity(p0, p1, hz, max(result["measure_s"], 1e-3), own,
