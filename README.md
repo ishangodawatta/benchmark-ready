@@ -148,7 +148,10 @@ publishable only for a complete `measure` or `one-off` session whose every plann
 clean, run from a committed harness, and, for `llama-server`, whose identity is complete and
 the same in every launch (each model file's sha256 with its method, the server binary's
 sha256 and, for a CUDA build, every CUDA library resolved); otherwise it lists why not. The
-public identity carries the binary's sha256, the CUDA libraries' resolved file names (for
+public summary also gives each configuration's `prompt_n` and `foreign_cpu_rate` (CPU-s
+per second of the measured window, as judged) per launch, the request seed with the
+sampling settings, and the GPU's `enforced_power_limit` (`power.limit` is N/A on some
+laptops). The public identity carries the binary's sha256, the CUDA libraries' resolved file names (for
 example `libcudart.so.12.4.127`) and the `GGML_*` and CUDA build options, never a path or
 the server's environment.
 

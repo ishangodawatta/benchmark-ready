@@ -42,6 +42,14 @@ def per_launch(result: dict) -> dict[str, float]:
         x = (result.get("launch") or {}).get(k)
         if x is not None:
             out[k] = x
+    # Context for the figures: prompt tokens per request, and the foreign CPU (CPU-s per
+    # second of the measured window) the launch was judged clean at.
+    pn = (result.get("launch") or {}).get("prompt_n")
+    if isinstance(pn, (int, float)):
+        out["prompt_n"] = pn
+    fc, secs = (result.get("window") or {}).get("foreign_cpu_s"), result.get("measure_s")
+    if isinstance(fc, (int, float)) and isinstance(secs, (int, float)):
+        out["foreign_cpu_rate"] = round(fc / max(secs, 1.0), 4)
     # Share of GPU samples held at the software power cap (recorded, not judged).
     win = result.get("window") or {}
     if win.get("sw_power_cap_fraction") is not None:
@@ -145,8 +153,9 @@ PUB_SOFTWARE = ("kernel", "os", "nvidia_driver", "cuda_supported", "ollama_versi
 PUB_PLATFORM = ("cpu_model", "microcode", "bios_version", "platform_profile", "epp",
                 "governor", "no_turbo", "power_profile", "ac_online", "battery_charge_limit",
                 "thp", "swappiness", "nvidia_powerd")
-PUB_GPU = ("name", "driver_version", "power_limit", "power_default_limit", "power_max_limit",
-           "persistence_mode", "vbios_version")
+# power.limit is N/A on some laptops; enforced.power.limit is the cap that applied.
+PUB_GPU = ("name", "driver_version", "power_limit", "enforced_power_limit",
+           "power_default_limit", "power_max_limit", "persistence_mode", "vbios_version")
 PUB_MODEL = ("repo", "commit", "relative", "sha256", "sha256_method", "size")
 # Build options that tell two builds apart; values holding a path are never published.
 PUB_BUILD = ("CMAKE_CUDA_COMPILER_VERSION", "CMAKE_CUDA_ARCHITECTURES")
