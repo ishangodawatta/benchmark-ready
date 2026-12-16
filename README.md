@@ -100,7 +100,11 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   recorded). `params.env` (a table) sets the server's environment, passed to the unit as
   `--setenv` and to the `--version` and `ldd` identity calls, for example
   `LD_LIBRARY_PATH` for a build that bundles its CUDA runtime in `lib/`. Every CUDA library
-  `ldd` lists must resolve (`=> not found` fails the configuration before the first slot);
+  `ldd` lists, for the binary and for any `libggml-cuda*.so` backend beside it or in the
+  build's `lib/` (loaded at run time in `GGML_BACKEND_DL` builds), must resolve (`=> not
+  found` fails the configuration before the first slot). `cuda_build` is true when
+  anything CUDA is linked or the CMake cache says `GGML_CUDA`, false when the cache says
+  otherwise, and unknown (which blocks publishing) when neither tells;
   the binary's sha256 and each library's resolved file are recorded.
 - **driver** (`benchhost/driver.py`): plan, order, journal, retries, contamination rule and
   manifest. **aggregate** (`benchhost/aggregate.py`): per-launch medians, then mean, SD,

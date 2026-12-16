@@ -10,6 +10,7 @@ session, so gate and contamination checks recognise them as the benchmark's own.
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -219,27 +220,46 @@ class LlamaServer(Workload):
                 raise WorkloadError(f"params.env: {k} contains a newline or NUL")
         return dict(env)
 
+    def _backends(self) -> list[str]:
+        """ggml CUDA backends loaded at run time (GGML_BACKEND_DL builds): libggml-cuda*.so
+        beside the binary or in the build's lib directory."""
+        d = os.path.dirname(os.path.realpath(self.p["binary"]))
+        found: list[str] = []
+        for cand in (d, os.path.join(os.path.dirname(d), "lib")):
+            for f in sorted(glob.glob(os.path.join(cand, "libggml-cuda*.so*"))):
+                if os.path.isfile(f) and \
+                        os.path.realpath(f) not in {os.path.realpath(x) for x in found}:
+                    found.append(f)
+        return found
+
     def _cuda_libs(self) -> dict:
-        """CUDA libraries the binary links, from `ldd` under params.env: soname -> resolved
-        path. Fails closed when any of them is not found (`=> not found`) or ldd fails: a
-        server that cannot load its CUDA runtime would fall back or crash per launch."""
-        r = self.host.run(["ldd", self.p["binary"]], timeout=30, env=self._env())
-        if not r.ok:
-            raise WorkloadError(f"ldd failed for the server binary: {r.err.strip()[-200:]}")
-        libs, missing = {}, []
-        for line in r.out.splitlines():
-            m = CUDA_LIB.match(line)
-            if not m:
-                continue
-            target = m.group(2).strip()
-            if target.startswith("not found") or not target.startswith("/"):
-                missing.append(m.group(1))
-                continue
-            libs[m.group(1)] = target.split()[0]
+        """CUDA libraries the binary and any run-time CUDA backend link, from `ldd` under
+        params.env: soname -> resolved path (each backend under its own file name). Fails
+        closed when any of them is not found (`=> not found`) or ldd fails: a server that
+        cannot load its CUDA runtime would fall back or crash per launch."""
+        env = self._env()
+        libs: dict[str, str] = {}
+        missing = []
+        for target in [self.p["binary"], *self._backends()]:
+            r = self.host.run(["ldd", target], timeout=30, env=env)
+            if not r.ok:
+                raise WorkloadError(f"ldd failed for {os.path.basename(target)}: "
+                                    f"{r.err.strip()[-200:]}")
+            if target != self.p["binary"]:
+                libs[os.path.basename(target)] = target
+            for line in r.out.splitlines():
+                m = CUDA_LIB.match(line)
+                if not m:
+                    continue
+                res = m.group(2).strip()
+                if res.startswith("not found") or not res.startswith("/"):
+                    missing.append(f"{m.group(1)} (for {os.path.basename(target)})")
+                    continue
+                libs[m.group(1)] = res.split()[0]
         if missing:
             raise WorkloadError("CUDA libraries not found for the server: "
-                                + ", ".join(missing) + " (set params.env, for example "
-                                "LD_LIBRARY_PATH)")
+                                + ", ".join(missing) + "; set params.env, for example "
+                                "LD_LIBRARY_PATH")
         return libs
 
     def identity(self) -> dict:
@@ -248,14 +268,21 @@ class LlamaServer(Workload):
         paths = self._cuda_libs()
         opts = self._build_options()
         frozen = self.ctx.get("frozen", {})
-        cuda_flag = str((opts or {}).get("GGML_CUDA", "")).upper() in ("ON", "1", "TRUE", "YES")
+        # True: a CUDA library or backend is linked, or the CMake cache says GGML_CUDA;
+        # False: the cache says it is not and nothing CUDA is linked; None: unknown (no
+        # cache, nothing found), which blocks publishing.
+        if paths or str((opts or {}).get("GGML_CUDA", "")).upper() in ("ON", "1", "TRUE",
+                                                                     "YES"):
+            cuda_build: bool | None = True
+        else:
+            cuda_build = False if opts is not None else None
         return {"workload": self.kind,
                 "server_version": (v.out + v.err).strip()[-400:] or None,
                 "binary": os.path.realpath(self.p["binary"]),
                 "binary_sha256": probe.file_sha256(self.p["binary"]),
                 "env": env,
                 "build_options": opts,
-                "cuda_build": cuda_flag or bool(paths),
+                "cuda_build": cuda_build,
                 # soname -> the file it resolves to (its name carries the full version)
                 "cuda_libs": {k: os.path.basename(os.path.realpath(p))
                               for k, p in paths.items()},
