@@ -375,3 +375,57 @@ def test_backend_dl_with_unresolved_cuda_library_fails_closed(machine, prof, tmp
     w = workloads.make(machine, prof, cfg(binary=str(binary)), {})
     with pytest.raises(workloads.WorkloadError, match="libcublas.so.12.*libggml-cuda.so"):
         w.prepare()
+
+
+# hashing happens before the slots -------------------------------------------------------------
+def _files(tmp_path):
+    import hashlib
+    model = tmp_path / "models" / "m.gguf"
+    model.parent.mkdir()
+    model.write_bytes(b"weights" * 1000)
+    binary, _ = _build(tmp_path, backend_dir=None, cmake=True)
+    return model, binary, hashlib.sha256(b"weights" * 1000).hexdigest(), \
+        hashlib.sha256(b"server").hexdigest()
+
+
+def _no_hashing(monkeypatch):
+    from benchhost import probe
+
+    def boom(*a, **k):
+        raise AssertionError("hashed inside a slot")
+    monkeypatch.setattr(probe, "file_sha256", boom)
+
+
+def test_identity_in_a_slot_does_no_hashing(machine, prof, tmp_path, monkeypatch):
+    model, binary, msha, bsha = _files(tmp_path)
+    sdir = tmp_path / "session"
+    sdir.mkdir()
+    c = cfg(model=str(model), binary=str(binary))
+    w = workloads.make(machine, prof, c, {"sdir": str(sdir)})
+    w.prehash()
+    w.ctx["frozen"] = w.prepare()
+    _no_hashing(monkeypatch)
+    ident = w.identity()
+    assert ident["model"][0]["sha256"] == msha and ident["model"][0]["sha256_method"] == "hashed"
+    assert ident["binary_sha256"] == bsha
+    # a resumed driver (a new process) reuses the session's record: no second hash
+    w2 = workloads.make(machine, prof, c, {"sdir": str(sdir)})
+    w2.prehash()
+    w2.ctx["frozen"] = w.ctx["frozen"]
+    assert w2.identity()["model"][0]["sha256"] == msha
+
+
+def test_file_changed_since_prehash_is_not_hashed_in_the_slot(machine, prof, tmp_path,
+                                                             monkeypatch):
+    model, binary, _, _ = _files(tmp_path)
+    sdir = tmp_path / "session"
+    sdir.mkdir()
+    w = workloads.make(machine, prof, cfg(model=str(model), binary=str(binary)),
+                       {"sdir": str(sdir)})
+    w.prehash()
+    w.ctx["frozen"] = w.prepare()
+    model.write_bytes(b"other weights, longer")
+    _no_hashing(monkeypatch)
+    m = w.identity()["model"][0]
+    assert m["sha256"] is None and m["sha256_method"] is None
+    assert "changed" in m["note"]

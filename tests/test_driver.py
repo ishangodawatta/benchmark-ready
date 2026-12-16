@@ -1116,3 +1116,20 @@ def test_unaccounted_exited_cpu_is_still_foreign(machine, prof, tmp_path, monkey
     assert drive(machine, prof, sdir) == 0
     bad, _ = _cpu_ends(sdir)
     assert bad and any("foreign CPU" in x for e in bad for x in e["reasons"])
+
+
+def test_driver_hashes_before_the_first_baseline(machine, prof, tmp_path, monkeypatch):
+    from benchhost import thermal
+    ticking(machine)
+    order = []
+    monkeypatch.setattr(workloads.DrySleep, "prehash", lambda self: order.append("hash"),
+                        raising=False)
+    real = thermal.baseline
+
+    def base(*a, **k):
+        order.append("baseline")
+        return real(*a, **k)
+    monkeypatch.setattr(thermal, "baseline", base)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    assert order[:3] == ["hash", "hash", "baseline"]
