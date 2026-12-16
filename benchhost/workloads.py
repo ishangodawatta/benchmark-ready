@@ -152,7 +152,9 @@ class LlamaServer(Workload):
     else the first request fixes it), reps, cache ("warm" or "cold"), max_runtime_s,
     fit_output (optional file holding the llama-fit-params output the flags came from),
     env (optional table of environment variables for the server and its identity calls,
-    for example LD_LIBRARY_PATH for a build that bundles its CUDA runtime)."""
+    for example LD_LIBRARY_PATH for a build that bundles its CUDA runtime), log_verbosity
+    (optional whole number passed as --log-verbosity). The server's journal is saved as
+    server.log in the iteration folder after each launch."""
     kind = "llama-server"
 
     def __init__(self, *a, **kw):
@@ -160,6 +162,7 @@ class LlamaServer(Workload):
         self.unit: str | None = None
         self.port = int(self.p.get("port", 18180))
         self._pid: int | None = None
+        self.iter_dir: str | None = None
         self.prompt_n: int | None = int(self.p["prompt_n"]) if "prompt_n" in self.p else None
 
     def prepare(self) -> dict:
@@ -184,6 +187,9 @@ class LlamaServer(Workload):
             v = _flag_value(flags, names)
             if v == "":
                 raise WorkloadError(f"{names[0]} needs its value")
+        lv = self.p.get("log_verbosity")
+        if lv is not None and (isinstance(lv, bool) or not isinstance(lv, int) or lv < 0):
+            raise WorkloadError("params.log_verbosity must be a whole number, at least 0")
         out = {"flags": flags, "n_ctx": int(ctx), "n_parallel": 1, "env": self._env()}
         # Fail before the first slot, not once per slot, if the build cannot load its CUDA
         # libraries.
@@ -322,8 +328,11 @@ class LlamaServer(Workload):
         if self.p.get("cache") == "cold" and res > 0.01:
             raise WorkloadError(f"cold start wanted but {res:.1%} of the model is cached")
         self.unit = f"{self.ctx['unit_base']}-srv-{self.ctx['slot']}"
+        self.iter_dir = iter_dir
         argv = [self.p["binary"], "-m", self.p["model"], *frozen["flags"],
                 "--host", "127.0.0.1", "--port", str(self.port)]
+        if self.p.get("log_verbosity") is not None:
+            argv += ["--log-verbosity", str(int(self.p["log_verbosity"]))]
         out["argv"] = argv
         with open(os.path.join(iter_dir, "server.cmd"), "w") as f:
             f.write(shlex.join(argv) + "\n")
@@ -405,8 +414,27 @@ class LlamaServer(Workload):
     def stop(self) -> None:
         if self.unit:
             self.host.run(["systemctl", "--user", "stop", f"{self.unit}.service"], timeout=60)
+            self._save_log()
             self.unit = None
             self._pid = None
+
+    def _save_log(self) -> None:
+        """The stopped server's journal (load, offload and errors) into the iteration
+        folder. Best effort: a missing log never fails the iteration."""
+        if not self.iter_dir:
+            return
+        r = self.host.run(["journalctl", "--user", "-u", f"{self.unit}.service",
+                           "-o", "short-monotonic", "--no-pager"], timeout=60)
+        if not r.ok:
+            self.log(f"server log not saved: {r.err.strip()[-200:]}")
+            return
+        try:
+            fd = os.open(os.path.join(self.iter_dir, "server.log"),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(r.out)
+        except OSError as e:
+            self.log(f"server log not saved: {e}")
 
 
 REGISTRY = {c.kind: c for c in (DrySleep, DryCpu, Command, LlamaServer)}

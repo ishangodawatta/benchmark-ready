@@ -138,7 +138,8 @@ sessions' containers are not exempt, so a shared machine will often make the gat
 
 Results go to `<results_dir>/<session>/`: `plan.toml`, `journal.jsonl` (append-only, fsync per
 record; resume replays it), `iterations/slotNNN-NNNN/` (never reused; `result.json`,
-`samples.jsonl`), `frozen-<config>.json`, `driver.log` and `aggregates/<time>/`.
+`samples.jsonl`; for `llama-server` also `server.cmd` and `server.log`, the server's journal
+saved after it stops, more detailed with `params.log_verbosity`), `frozen-<config>.json`, `driver.log` and `aggregates/<time>/`.
 `public.*` is built from an allow-list (counts instead of container names, no paths, model
 identity from the Hugging Face cache layout) and checked for the home directory. A model's
 sha256 comes from its snapshot entry's own link, read one step, to `models--*/blobs/<sha256>`
