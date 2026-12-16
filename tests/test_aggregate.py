@@ -42,6 +42,7 @@ def _session(tmp_path):
         gpu={"name": "Fake GPU"}, quiet={"containers_stopped": 3, "units_masked": 2,
                                           "containers": ["secret-name"]},
         live_services=["x", "y"], plan_sha256="p")
+    j.append("baseline", cpu=50.0, gpu=45.0, at="t", session=sdir.name)
     vals = {1: [10.0, 12.0, 11.0], 2: [20.0, 20.0, 20.0], 3: [30.0, 31.0, 29.0],
             4: [99.0]}
     status = {1: "clean", 2: "contaminated", 3: "clean", 4: "clean"}
@@ -111,6 +112,8 @@ def _all_clean(tmp_path, dirty=False):
              design="rcb")
     j.append("manifest", purpose="measure", software={"harness": {"commit": "abc",
                                                                    "dirty": dirty}})
+    j.append("baseline", cpu=50.0, gpu=45.0, fan=2000.0, at="2026-01-01T00:10:00+0000",
+             session=sdir.name)
     for slot in (1, 2, 3):
         d = f"slot{slot:03d}-0001"
         os.mkdir(sdir / "iterations" / d)
@@ -218,3 +221,27 @@ def test_identity_changing_between_launches_is_not_publishable(tmp_path):
         _llama_clean(tmp_path, [full_identity(), other, full_identity()])), "measure")
     assert pub["publishable"] is False
     assert any("identity changed" in w for w in pub["not_publishable_because"])
+
+
+def test_baseline_provenance_published_and_required(tmp_path):
+    sdir = _all_clean(tmp_path)
+    pub = aggregate.public(aggregate.collect(sdir), "measure")
+    assert pub["baselines"] == [{"at": "2026-01-01T00:10:00+0000", "cpu": 50.0, "gpu": 45.0,
+                                 "own_session": True}]
+    Journal(os.path.join(sdir, "journal.jsonl")).append(
+        "baseline", cpu=49.0, gpu=45.0, at="x", session="an-earlier-session")
+    pub = aggregate.public(aggregate.collect(sdir), "measure")
+    assert pub["publishable"] is False
+    assert "a baseline was not measured by this session" in pub["not_publishable_because"]
+
+
+def test_measure_session_without_a_baseline_is_not_publishable(tmp_path):
+    sdir = tmp_path / "s"
+    (sdir / "iterations").mkdir(parents=True)
+    j = Journal(str(sdir / "journal.jsonl"))
+    j.append("session", order=[], seed=1, design="rcb")
+    j.append("manifest", purpose="measure", software={"harness": {"commit": "a",
+                                                                   "dirty": False}})
+    j.append("session-end")
+    pub = aggregate.public(aggregate.collect(str(sdir)), "measure")
+    assert "no baseline recorded" in pub["not_publishable_because"]

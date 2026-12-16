@@ -827,7 +827,8 @@ def test_resume_compares_against_the_sessions_first_baseline(machine, tmp_path):
             f.write(THERMAL_PLAN)
         j = Journal(os.path.join(sdir2, "journal.jsonl"))
         j.append("session", **{k: v for k, v in recs[0].items() if k not in ("kind", "at")})
-        j.append("baseline", cpu=first_cpu, gpu=45.0, fan=2100.0, at="x")
+        j.append("baseline", cpu=first_cpu, gpu=45.0, fan=2100.0, at="x",
+                 session=os.path.basename(sdir2))
         j.append("start", slot=1, dir="slot001-0001")
         unit = f"bench-20260101T000000Z-r{want}.service"
         machine.unit(unit, active=True)
@@ -899,3 +900,42 @@ def test_manifest_records_each_configurations_environment(machine, prof, tmp_pat
     man = next(r for r in read_jsonl(os.path.join(sdir, "journal.jsonl"))
                if r["kind"] == "manifest")
     assert man["workload_env"] == {"sleep": {"LD_LIBRARY_PATH": "/opt/b/lib"}}
+
+
+def test_session_measures_its_own_baseline_not_a_stored_one(machine, prof, tmp_path,
+                                                             monkeypatch):
+    """A valid baseline left by an earlier session (or `bench baseline`) is never adopted."""
+    from benchhost import thermal
+    ticking(machine)
+    rec = thermal.baseline(machine, prof, thermal.baseline_path(prof), session="earlier")
+    assert rec["valid"] and rec["session"] == "earlier"
+    calls = []
+    real = thermal.baseline
+
+    def base(*a, **k):
+        calls.append(k.get("session"))
+        return real(*a, **k)
+    monkeypatch.setattr(thermal, "baseline", base)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    own = os.path.basename(sdir)
+    assert calls == [own]
+    b = _baselines(sdir)
+    assert len(b) == 1 and b[0]["session"] == own and b[0]["at"]
+    assert "another session" in b[0]["why"]
+    # each iteration names the baseline its cool-down was judged against
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    end = next(r for r in recs if r["kind"] == "end" and r["status"] == "clean")
+    res = json.load(open(os.path.join(sdir, "iterations", end["dir"], "result.json")))
+    assert res["baseline"]["session"] == own and res["baseline"]["at"] == b[0]["at"]
+
+
+def test_warmer_check_ignores_baselines_of_other_sessions(machine, tmp_path):
+    """Only the session's own first baseline is the reference for "warmer than first"."""
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), thermal={"warmer_retry_s": 600, "warmer_max_s": 1200})
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN)
+    j = Journal(os.path.join(sdir, "journal.jsonl"))
+    j.append("baseline", cpu=40.0, gpu=45.0, fan=2100.0, at="x", session="someone-else")
+    assert drive(machine, prof, sdir) == 0, "a cooler foreign baseline is not the reference"

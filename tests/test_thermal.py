@@ -182,3 +182,11 @@ def test_theil_sen_ignores_a_spike():
     vs[39] = 90.0  # one wild reading at the end would tip a least-squares fit
     assert thermal.robust_slope_per_min(ts, vs) == 0.0
     assert thermal.slope_per_min(ts, vs) > 0.3
+
+
+def test_usable_baseline_belongs_to_the_session(machine, prof, tmp_path):
+    path = str(tmp_path / "b.json")
+    thermal.baseline(machine, prof, path, session="s1")
+    assert thermal.usable_baseline(machine, prof, path, session="s1")[0] is not None
+    b, why = thermal.usable_baseline(machine, prof, path, session="s2")
+    assert b is None and "another session" in why
