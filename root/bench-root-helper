@@ -27,6 +27,8 @@ NO_TURBO=/sys/devices/system/cpu/intel_pstate/no_turbo
 MEMINFO=/proc/meminfo
 FLOOR_KB=$((4 * 1024 * 1024))
 POWERCAP=/sys/class/powercap
+# Root-owned lock and last-read record for cpu-energy (RAPL rate limit, see README).
+ENERGY_LOCK=/run/lipa-bench-root.energy.lock
 
 die() { echo "bench-root-helper: $*" >&2; exit 2; }
 is_mhz() { [[ "$1" =~ ^[0-9]{3,4}$ ]]; }
@@ -69,8 +71,35 @@ swap_reset() {
   return 1
 }
 
+# One cpu-energy read at a time and at most one per second: take an exclusive flock on
+# the root-owned lock file, which also records the time of the previous read.
+energy_gate() {
+  local fd last now diff
+  [ ! -L "$ENERGY_LOCK" ] || die "cpu-energy: $ENERGY_LOCK is a symlink"
+  (umask 077 && : >> "$ENERGY_LOCK")
+  chmod 600 "$ENERGY_LOCK"
+  exec {fd}<> "$ENERGY_LOCK"
+  flock -x "$fd"
+  last=""
+  read -r last <&"$fd" || true
+  [[ "$last" =~ ^[0-9]{1,19}$ ]] || last=0
+  now=$(date +%s%N)
+  [[ "$now" =~ ^[0-9]{1,19}$ ]] || die "cpu-energy: clock unreadable"
+  diff=$((10#$now - 10#$last))
+  if [ "$diff" -lt 0 ]; then
+    diff=0
+  fi
+  if [ "$diff" -lt 1000000000 ]; then
+    sleep "$(printf '%d.%09d' $(((1000000000 - diff) / 1000000000)) \
+      $(((1000000000 - diff) % 1000000000)))"
+    now=$(date +%s%N)
+  fi
+  printf '%s\n' "$now" > "$ENERGY_LOCK"
+}
+
 cpu_energy() {
   local dir zone name uj max n=0
+  energy_gate
   for dir in "$POWERCAP"/intel-rapl:*; do
     zone=${dir##*/}
     # Direct children named like a zone or a subzone only; nothing else is opened.
@@ -86,7 +115,8 @@ cpu_energy() {
       printf 'cpu-energy: skipped %s (unreadable or malformed)\n' "$zone" >&2
       continue
     fi
-    echo "$zone $name $uj $max"
+    # Whole millijoules only: coarser counters for a known side-channel.
+    echo "$zone $name $((10#$uj / 1000 * 1000)) $max"
     n=$((n + 1))
   done
   [ "$n" -gt 0 ] || die "cpu-energy: no RAPL zone readable"
