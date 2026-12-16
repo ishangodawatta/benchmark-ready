@@ -316,6 +316,7 @@ class LlamaServer(Workload):
                 "model": [probe.hf_identity(s, self._hashes(), allow_hash=False)
                           for s in self.shards()],
                 "flags": frozen.get("flags"),
+                "log_verbosity": self.p.get("log_verbosity"),
                 "fit_output": frozen.get("fit_output"),
                 "sampling": {"temperature": 0, "ignore_eos": True, "seed": REQUEST_SEED,
                              "cache_prompt": False,

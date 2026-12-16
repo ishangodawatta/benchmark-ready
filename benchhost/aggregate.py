@@ -145,7 +145,8 @@ def _fingerprint(ident: dict | None) -> str:
     ident = ident or {}
     return json.dumps([ident.get("binary_sha256"), ident.get("cuda_libs"),
                        [m.get("sha256") for m in ident.get("model") or []],
-                       ident.get("flags"), (ident.get("identity") or None)], sort_keys=True)
+                       ident.get("flags"), ident.get("log_verbosity"),
+                       (ident.get("identity") or None)], sort_keys=True)
 
 
 # Public allow-list ---------------------------------------------------------------------------
@@ -176,6 +177,7 @@ def _public_identity(ident: dict | None) -> dict | None:
     if "model" in ident:
         out["model"] = [{k: m.get(k) for k in PUB_MODEL} for m in ident["model"]]
         out["flags"] = ident.get("flags")
+        out["log_verbosity"] = ident.get("log_verbosity")
         out["sampling"] = ident.get("sampling")
         # Basenames of the resolved files (their names carry the full versions), never paths.
         out["cuda_libs"] = {k: os.path.basename(str(v))
