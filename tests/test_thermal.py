@@ -116,3 +116,59 @@ def test_baseline_loop_and_usable(machine, prof, tmp_path):
     machine.t -= prof["thermal"]["baseline_max_age_s"] + 1
     machine.write("/proc/sys/kernel/random/boot_id", "other\n")
     assert "another boot" in thermal.usable_baseline(machine, prof, path)[1]
+
+
+# Flatness on noisy sensors ------------------------------------------------------------------
+def _noisy(rate_per_min, seed, settle=0.0, spiky=False):
+    """121 samples, 5 s apart (600 s), CPU in whole degrees as the sensor reports it: noise
+    of +-3 C between samples (or rare spikes), an optional fall of `settle` C over the
+    first two minutes, and a steady trend."""
+    import random
+    rng = random.Random(seed)
+
+    def cpu(i):
+        t = i * 5
+        v = 53 + rate_per_min * t / 60 + settle * max(0.0, 1 - t / 120)
+        v += rng.choice([0] * 8 + [3, -2]) if spiky else rng.uniform(-3, 3)
+        return float(round(v))
+    return series(121, 5, cpu, lambda i: 45.0)
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_noisy_flat_baseline_is_valid(prof, seed):
+    b = thermal.evaluate_baseline(_noisy(0.0, seed), prof)
+    assert b["valid"], b["reasons"]
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_spiky_flat_and_settling_baselines_are_valid(prof, seed):
+    for s in (_noisy(0.0, seed, spiky=True), _noisy(0.0, seed, settle=5.0)):
+        b = thermal.evaluate_baseline(s, prof)
+        assert b["valid"], b["reasons"]
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_noisy_rising_baseline_is_invalid(prof, seed):
+    b = thermal.evaluate_baseline(_noisy(1.0, seed), prof)
+    assert not b["valid"] and any("cpu not flat" in r for r in b["reasons"])
+
+
+def test_steady_rise_above_the_limit_is_invalid(prof):
+    # 0.5 C/min without noise: 5 C over the window, well within any single sample's noise
+    s = series(121, 5, lambda i: 50 + i * 5 * 0.5 / 60, lambda i: 45.0)
+    b = thermal.evaluate_baseline(s, prof)
+    assert not b["valid"] and b["cpu_slope_per_min"] == pytest.approx(0.5, abs=0.01)
+
+
+def test_gpu_rising_is_invalid_too(prof):
+    s = series(121, 5, lambda i: 53.0, lambda i: 40 + i * 5 / 60)
+    b = thermal.evaluate_baseline(s, prof)
+    assert not b["valid"] and any("gpu not flat" in r for r in b["reasons"])
+
+
+def test_theil_sen_ignores_a_spike():
+    ts = [i * 5.0 for i in range(40)]
+    vs = [50.0] * 40
+    vs[39] = 90.0  # one wild reading at the end would tip a least-squares fit
+    assert thermal.robust_slope_per_min(ts, vs) == 0.0
+    assert thermal.slope_per_min(ts, vs) > 0.3
