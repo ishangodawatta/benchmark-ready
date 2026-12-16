@@ -58,10 +58,11 @@ def _trimmed_mean(v: list[float], cut: float = 0.1) -> float:
 
 
 def late_step(vs: list[float], last_n: int) -> tuple[float, float] | None:
-    """Pure: (step, allowed) for the last `last_n` values against the ones before them.
-    The step is the difference of their 10%-trimmed means; allowed is the larger of a
-    floor and three standard errors of that difference, the noise estimated robustly from
-    successive differences (median absolute deviation). None if too few values."""
+    """Pure: (step, standard error) for the last `last_n` values against the ones before
+    them. The step is the difference of their 10%-trimmed means; the standard error is
+    that of the difference, the noise estimated robustly from successive differences
+    (median absolute deviation). The caller allows the larger of a floor and three
+    standard errors. None if too few values."""
     if last_n < 3 or len(vs) - last_n < 3:
         return None
     last, early = vs[-last_n:], vs[:-last_n]
