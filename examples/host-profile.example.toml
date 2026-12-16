@@ -65,6 +65,7 @@ fan_hwmon = ""                               # hwmon name with fanN_input, if an
 [thermal]
 baseline_min_s = 600
 baseline_slope_max = 0.3
+baseline_step_max_c = 0.75     # the last sixth may not sit further from the rest (C)
 margin_c = 3.0
 fan_margin_rpm = 300
 window_s = 60
