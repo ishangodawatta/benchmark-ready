@@ -142,9 +142,10 @@ helper, a plan that asks for a toggle or a swap reset fails closed. `swap-reset`
 arguments, refuses unless `MemAvailable` is at least the swap in use plus the largest of
 4 GiB, 10% of `MemTotal` and 25% of the swap in use, runs `timeout 600 swapoff -a` and then
 always `swapon -a`, exits non-zero if either failed, and prints one line. Meanwhile it
-ignores HUP, INT, TERM and QUIT (a signal passed on by sudo cannot stop it between the two;
-`timeout` resets them for `swapoff`, so its limit still holds) and an exit trap runs
-`swapon -a`, so swap is never left off. The tests source the helper with fake
+ignores HUP, INT, TERM, QUIT, TSTP, TTIN and TTOU (a signal passed on by sudo cannot end
+or stop it between the two; SIGSTOP cannot be ignored; `timeout` resets the terminating
+signals for `swapoff`, so its limit still holds) and an exit trap runs `swapon -a`, so swap
+is never left off. The tests source the helper with fake
 `timeout`, `swapoff`, `swapon` and `/proc/meminfo`; they never run it as root.
 
 ## Tests

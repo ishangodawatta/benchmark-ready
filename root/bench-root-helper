@@ -10,8 +10,9 @@
 #   swap-reset                swapoff -a (at most 600 s), then always swapon -a, so pages
 #                             swapped out earlier do not swap back in during a sweep;
 #                             refused unless MemAvailable >= swap in use + max(4 GiB,
-#                             10% of MemTotal, 25% of swap in use); HUP, INT, TERM and
-#                             QUIT are ignored meanwhile so swap is never left off
+#                             10% of MemTotal, 25% of swap in use); HUP, INT, TERM, QUIT,
+#                             TSTP, TTIN and TTOU are ignored meanwhile so swap is never
+#                             left off
 #   status                    print the current values
 #
 # The bench tools record each toggle before applying it and undo it on every exit path.
@@ -46,10 +47,11 @@ swap_reset() {
   [ "$avail" -ge $((used + margin)) ] ||
     die "swap-reset refused: MemAvailable ${avail} kB is below swap in use ${used} kB" \
       "plus ${margin} kB"
-  # A signal passed on by sudo must not end the helper between swapoff and swapon. The
-  # timeout runs in its own process group and resets these signals for swapoff, so its
-  # limit still works; the EXIT trap covers any other way out.
-  trap '' HUP INT TERM QUIT
+  # A signal passed on by sudo must not end or stop the helper between swapoff and
+  # swapon. The timeout runs in its own process group and resets these signals for
+  # swapoff, so its limit still works; the EXIT trap covers any other way out. SIGSTOP
+  # (and SIGKILL) cannot be ignored: only root or the owner of the process could send it.
+  trap '' HUP INT TERM QUIT TSTP TTIN TTOU
   trap 'swapon -a' EXIT
   timeout 600 swapoff -a || off_rc=$?
   swapon -a || on_rc=$?  # always, even if swapoff failed or timed out

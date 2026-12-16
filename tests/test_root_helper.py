@@ -114,7 +114,8 @@ def test_sudoers_example_allows_swap_reset_exactly():
     assert "/usr/local/sbin/bench-root-helper swap-reset" in lines[0]
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT,
+                                 signal.SIGTSTP])
 def test_signal_during_swapoff_still_turns_swap_back_on(fake, tmp_path, sig):
     """sudo passes SIGTERM or SIGHUP on to the helper: it must not die between swapoff
     and swapon and leave the machine without swap."""
@@ -134,10 +135,16 @@ def test_signal_during_swapoff_still_turns_swap_back_on(fake, tmp_path, sig):
             break
         time.sleep(0.05)
     assert started.exists()
-    p.send_signal(sig)
-    time.sleep(0.2)
-    go.touch()
-    out, err = p.communicate(timeout=10)
+    try:
+        p.send_signal(sig)
+        time.sleep(0.2)
+        go.touch()
+        out, err = p.communicate(timeout=10)
+    finally:
+        if p.poll() is None:  # a stopped or stuck helper must not outlive the test
+            p.send_signal(signal.SIGCONT)
+            p.kill()
+            p.wait()
     calls = fake["log"].read_text().splitlines()
     assert "swapon -a" in calls, (p.returncode, err)
     assert calls.count("swapon -a") == 1
@@ -145,9 +152,11 @@ def test_signal_during_swapoff_still_turns_swap_back_on(fake, tmp_path, sig):
 
 
 def test_timeout_still_ends_swapoff_with_signals_ignored():
-    """The helper ignores HUP, INT, TERM and QUIT around swapoff; GNU timeout resets them
-    for its child, so the 600 s limit still ends a stuck swapoff."""
+    """The helper ignores HUP, INT, TERM, QUIT, TSTP, TTIN and TTOU around swapoff; GNU
+    timeout resets the terminating ones for its child, so the 600 s limit still ends a
+    stuck swapoff."""
     t0 = time.monotonic()
-    r = subprocess.run(["bash", "-c", "trap '' HUP INT TERM QUIT; timeout 1 sleep 10"],
+    r = subprocess.run(["bash", "-c",
+                        "trap '' HUP INT TERM QUIT TSTP TTIN TTOU; timeout 1 sleep 10"],
                        capture_output=True)
     assert r.returncode == 124 and time.monotonic() - t0 < 5
