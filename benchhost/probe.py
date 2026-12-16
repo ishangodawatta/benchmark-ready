@@ -3,6 +3,7 @@ raises and never invents a zero. Snapshot, gate, sampler and thermal all use thi
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -536,6 +537,21 @@ def volume(host: Host) -> dict | None:
 
 
 # Model files ------------------------------------------------------------------------------
+def file_sha256(path: str, chunk: int = 1 << 20) -> str | None:
+    """sha256 of a file, read in chunks (never whole into memory); None if unreadable."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                b = f.read(chunk)
+                if not b:
+                    break
+                h.update(b)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
 def hf_identity(path: str) -> dict:
     """Identity of a file in a Hugging Face cache, without reading it: the snapshot
     directory is the repo commit and each file links to blobs/<sha256>."""

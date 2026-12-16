@@ -89,7 +89,11 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   use and checks `/props` reports the planned model and context; uncounted warm-up; every
   request's `prompt_n` and `predicted_n` must match the plan; reload figure with page-cache
   residency, optional cold start; full argv, build options and the llama-fit-params output
-  recorded).
+  recorded). `params.env` (a table) sets the server's environment, passed to the unit as
+  `--setenv` and to the `--version` and `ldd` identity calls, for example
+  `LD_LIBRARY_PATH` for a build that bundles its CUDA runtime in `lib/`. Every CUDA library
+  `ldd` lists must resolve (`=> not found` fails the configuration before the first slot);
+  the binary's sha256 and each library's resolved file are recorded.
 - **driver** (`benchhost/driver.py`): plan, order, journal, retries, contamination rule and
   manifest. **aggregate** (`benchhost/aggregate.py`): per-launch medians, then mean, SD,
   min-max and every value across launches; exclusions counted by reason.

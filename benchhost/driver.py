@@ -458,6 +458,10 @@ class Driver:
             "live_identity": probe.live_identity(self.host, self.prof),
             "memory": probe.meminfo(self.host),
             "swap_reset": self.swap_rec,
+            # Environment each configuration's workload runs with (paths such as
+            # LD_LIBRARY_PATH; private, never published).
+            "workload_env": {cid: dict(c["params"]["env"]) for cid, c in self.cfgs.items()
+                             if isinstance(c["params"].get("env"), dict)},
         }
         # A resumed session appends a new manifest record rather than replacing one.
         self.journal.append("manifest", **rec)

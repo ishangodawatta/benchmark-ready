@@ -120,6 +120,13 @@ INVENTED = ("The Hollins family keeps a shared list of chores, school pick-ups a
             "breakfast, and the piano lesson moves to four o'clock during the winter term. ")
 
 
+# Every request uses the same seed (sampling is greedy at temperature 0 anyway).
+REQUEST_SEED = 1
+# CUDA libraries an `ldd` line may name: runtime, BLAS, the ggml CUDA backend, the driver.
+CUDA_LIB = re.compile(r"\s*(lib(?:cudart|cublasLt|cublas|ggml-cuda|cuda|nvrtc)[.-]\S*)"
+                      r"\s*=>\s*(.*)$")
+
+
 def _flag_value(flags: list[str], names: tuple[str, ...]) -> str | None:
     """The value of the last of `names` in an argv list (`-x V` or `--x=V`); '' if it has
     none; None if absent."""
@@ -143,7 +150,9 @@ class LlamaServer(Workload):
     params: binary, model, flags (list; must contain `--fit off`, -ngl, -c and -np 1, and
     any MoE override in full; `--flag=value` forms are accepted), port, n_predict, prompt_repeats, prompt_n (expected prompt tokens;
     else the first request fixes it), reps, cache ("warm" or "cold"), max_runtime_s,
-    fit_output (optional file holding the llama-fit-params output the flags came from)."""
+    fit_output (optional file holding the llama-fit-params output the flags came from),
+    env (optional table of environment variables for the server and its identity calls,
+    for example LD_LIBRARY_PATH for a build that bundles its CUDA runtime)."""
     kind = "llama-server"
 
     def __init__(self, *a, **kw):
@@ -175,7 +184,10 @@ class LlamaServer(Workload):
             v = _flag_value(flags, names)
             if v == "":
                 raise WorkloadError(f"{names[0]} needs its value")
-        out = {"flags": flags, "n_ctx": int(ctx), "n_parallel": 1}
+        out = {"flags": flags, "n_ctx": int(ctx), "n_parallel": 1, "env": self._env()}
+        # Fail before the first slot, not once per slot, if the build cannot load its CUDA
+        # libraries.
+        self._cuda_libs()
         if self.p.get("fit_output"):
             with open(self.p["fit_output"], "rb") as f:
                 raw = f.read()
@@ -187,23 +199,66 @@ class LlamaServer(Workload):
     def shards(self) -> list[str]:
         return probe.model_shards(self.p["model"])
 
+    def _env(self) -> dict[str, str]:
+        """params.env, validated: names as the shell knows them, string values on one line."""
+        env = self.p.get("env", {})
+        if not isinstance(env, dict):
+            raise WorkloadError("params.env must be a table of NAME = \"value\"")
+        for k, v in env.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                raise WorkloadError(f"params.env: {k!r} is not a variable name")
+            if not isinstance(v, str):
+                raise WorkloadError(f"params.env: {k} must be a string")
+            if "\n" in v or "\0" in v:
+                raise WorkloadError(f"params.env: {k} contains a newline or NUL")
+        return dict(env)
+
+    def _cuda_libs(self) -> dict:
+        """CUDA libraries the binary links, from `ldd` under params.env: soname -> resolved
+        path. Fails closed when any of them is not found (`=> not found`) or ldd fails: a
+        server that cannot load its CUDA runtime would fall back or crash per launch."""
+        r = self.host.run(["ldd", self.p["binary"]], timeout=30, env=self._env())
+        if not r.ok:
+            raise WorkloadError(f"ldd failed for the server binary: {r.err.strip()[-200:]}")
+        libs, missing = {}, []
+        for line in r.out.splitlines():
+            m = CUDA_LIB.match(line)
+            if not m:
+                continue
+            target = m.group(2).strip()
+            if target.startswith("not found") or not target.startswith("/"):
+                missing.append(m.group(1))
+                continue
+            libs[m.group(1)] = target.split()[0]
+        if missing:
+            raise WorkloadError("CUDA libraries not found for the server: "
+                                + ", ".join(missing) + " (set params.env, for example "
+                                "LD_LIBRARY_PATH)")
+        return libs
+
     def identity(self) -> dict:
-        v = self.host.run([self.p["binary"], "--version"], timeout=30)
-        ldd = self.host.run(["ldd", self.p["binary"]], timeout=30)
-        libs = {}
-        for line in ldd.out.splitlines() if ldd.ok else []:
-            m = re.match(r"\s*(lib(?:cudart|cublas|cublasLt|ggml-cuda)\S*)\s*=>\s*(\S+)", line)
-            if m:
-                libs[m.group(1)] = os.path.basename(os.path.realpath(m.group(2)))
+        env = self._env()
+        v = self.host.run([self.p["binary"], "--version"], timeout=30, env=env)
+        paths = self._cuda_libs()
+        opts = self._build_options()
         frozen = self.ctx.get("frozen", {})
+        cuda_flag = str((opts or {}).get("GGML_CUDA", "")).upper() in ("ON", "1", "TRUE", "YES")
         return {"workload": self.kind,
                 "server_version": (v.out + v.err).strip()[-400:] or None,
-                "build_options": self._build_options(),
-                "cuda_libs": libs,
+                "binary": os.path.realpath(self.p["binary"]),
+                "binary_sha256": probe.file_sha256(self.p["binary"]),
+                "env": env,
+                "build_options": opts,
+                "cuda_build": cuda_flag or bool(paths),
+                # soname -> the file it resolves to (its name carries the full version)
+                "cuda_libs": {k: os.path.basename(os.path.realpath(p))
+                              for k, p in paths.items()},
+                "cuda_lib_paths": {k: os.path.realpath(p) for k, p in paths.items()},
                 "model": [probe.hf_identity(s) for s in self.shards()],
                 "flags": frozen.get("flags"),
                 "fit_output": frozen.get("fit_output"),
-                "sampling": {"temperature": 0, "ignore_eos": True,
+                "sampling": {"temperature": 0, "ignore_eos": True, "seed": REQUEST_SEED,
+                             "cache_prompt": False,
                              "n_predict": int(self.p.get("n_predict", 128))}}
 
     def _build_options(self) -> dict | None:
@@ -216,7 +271,8 @@ class LlamaServer(Workload):
                     opts = {}
                     for line in f:
                         m = re.match(r"((?:GGML|LLAMA)_\w+|CMAKE_BUILD_TYPE|"
-                                     r"CMAKE_CUDA_ARCHITECTURES):\w+=(.*)", line.strip())
+                                     r"CMAKE_CUDA_ARCHITECTURES|CMAKE_CUDA_COMPILER_VERSION)"
+                                     r":\w+=(.*)", line.strip())
                         if m:
                             opts[m.group(1)] = m.group(2)
                     return opts
@@ -228,7 +284,7 @@ class LlamaServer(Workload):
         prompt = "Summarise the household notes below in three bullet points.\n\n" + \
             INVENTED * int(self.p.get("prompt_repeats", 125))
         body = {"prompt": prompt, "n_predict": n_predict, "cache_prompt": False,
-                "temperature": 0, "seed": 1, "ignore_eos": True}
+                "temperature": 0, "seed": REQUEST_SEED, "ignore_eos": True}
         r = self.host.http_json(f"http://127.0.0.1:{self.port}/completion",
                                 timeout=900, body=body)
         t_end = self.host.monotonic()  # generation ends just before the reply arrives
@@ -276,7 +332,9 @@ class LlamaServer(Workload):
                            "--quiet", "-p", f"BindsTo={self.ctx['driver_unit']}",
                            "-p", f"After={self.ctx['driver_unit']}",
                            "-p", f"RuntimeMaxSec={int(self.p.get('max_runtime_s', 3600))}",
-                           "-p", "StandardOutput=journal", *argv], timeout=60)
+                           "-p", "StandardOutput=journal",
+                           *[f"--setenv={k}={v}" for k, v in frozen.get("env", {}).items()],
+                           *argv], timeout=60)
         if not r.ok:
             raise WorkloadError(f"cannot start server: {r.err.strip()}")
         deadline = t0 + float(self.p.get("load_timeout_s", 600))

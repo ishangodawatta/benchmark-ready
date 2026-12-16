@@ -37,10 +37,12 @@ class Host:
         self.env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 
     # Commands -----------------------------------------------------------------------------
-    def run(self, argv: list[str], timeout: float = 60, stdin: str | None = None) -> Result:
+    def run(self, argv: list[str], timeout: float = 60, stdin: str | None = None,
+            env: dict[str, str] | None = None) -> Result:
+        """`env` adds to (or overrides) the tools' environment for this command only."""
         try:
             p = subprocess.run(argv, input=stdin, capture_output=True, text=True,
-                               timeout=timeout, env=self.env)
+                               timeout=timeout, env={**self.env, **(env or {})})
         except FileNotFoundError:
             return Result(127, "", f"not found: {argv[0]}")
         except subprocess.TimeoutExpired:
