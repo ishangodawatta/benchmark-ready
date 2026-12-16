@@ -1,4 +1,5 @@
 import os
+import time
 
 import pytest
 
@@ -161,6 +162,7 @@ def test_replaced_file_with_its_old_mtime_is_hashed_again(tmp_path, how):
     st = os.stat(f)
     hashes: dict = {}
     assert probe.cached_sha256(str(f), hashes)[0] == hashlib.sha256(b"A" * 4096).hexdigest()
+    time.sleep(0.05)  # the kernel's ctime clock is coarse (a tick, up to 10 ms)
     if how == "in-place":
         f.write_bytes(b"B" * 4096)
     else:

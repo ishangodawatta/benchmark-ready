@@ -555,16 +555,22 @@ def file_sha256(path: str, chunk: int = 1 << 20) -> str | None:
 def cached_sha256(path: str, hashes: dict | None = None,
                   allow_hash: bool = True) -> tuple[str | None, str | None]:
     """(sha256, note) of a file through `hashes`, a record kept by the caller (a session
-    persists it): resolved path -> size, mtime_ns and sha256. A file whose size or mtime
-    differs from its record is hashed again, or with `allow_hash` False (inside a measured
-    slot) left unknown with a note saying why."""
+    persists it): resolved path -> size, mtime_ns, inode, ctime_ns and sha256. A file
+    whose size, mtime, inode or ctime differs from its record is hashed again, or with
+    `allow_hash` False (inside a measured slot) left unknown with a note saying why. The
+    inode and ctime catch new bytes given the old mtime (`cp -p`, `rsync -a`,
+    `touch -r`): a copy into place changes the inode, and setting the mtime changes the
+    ctime (to the kernel's coarse clock, so a change within one tick of the hash, a few
+    milliseconds, could still go unseen)."""
     real = os.path.realpath(path)
     try:
         st = os.stat(real)
     except OSError:
         return None, "unreadable"
     rec = (hashes or {}).get(real)
-    if rec and rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns:
+    key = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino,
+           "ctime_ns": st.st_ctime_ns}
+    if rec and all(rec.get(k) == v for k, v in key.items()):
         return rec["sha256"], None
     if not allow_hash:
         return None, ("changed since it was hashed before the slots" if rec
@@ -573,7 +579,7 @@ def cached_sha256(path: str, hashes: dict | None = None,
     if digest is None:
         return None, "unreadable"
     if hashes is not None:
-        hashes[real] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+        hashes[real] = {**key, "sha256": digest}
     return digest, None
 
 
