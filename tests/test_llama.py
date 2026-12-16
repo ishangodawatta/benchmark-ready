@@ -292,11 +292,15 @@ def test_resolved_cuda_libraries_and_binary_hash_recorded(machine, prof, tmp_pat
     assert ident["cuda_build"] is True
 
 
-def test_request_seed_is_recorded_with_the_sampling(machine, prof, tmp_path):
+def test_request_seed_is_recorded_with_the_sampling(machine, prof, tmp_path, monkeypatch):
+    monkeypatch.setattr(workloads, "REQUEST_SEED", 7)
     calls = fake_server(machine)
     w, d = make(machine, prof, cfg(), tmp_path)
     w.start(d)
-    assert {c["seed"] for c in calls} == {w.identity()["sampling"]["seed"]}
+    w.warmup(1)
+    w.measure()
+    assert len(calls) == 4 and all(c["seed"] == 7 for c in calls), "in every payload"
+    assert w.identity()["sampling"]["seed"] == 7
 
 
 # server log -----------------------------------------------------------------------------------
@@ -430,3 +434,10 @@ def test_file_changed_since_prehash_is_not_hashed_in_the_slot(machine, prof, tmp
     m = w.identity()["model"][0]
     assert m["sha256"] is None and m["sha256_method"] is None
     assert "changed" in m["note"]
+
+
+def test_log_verbosity_is_part_of_the_identity(machine, prof, tmp_path):
+    w, _ = make(machine, prof, cfg(log_verbosity=4), tmp_path)
+    assert w.identity()["log_verbosity"] == 4
+    w, _ = make(machine, prof, cfg(), tmp_path)
+    assert w.identity()["log_verbosity"] is None

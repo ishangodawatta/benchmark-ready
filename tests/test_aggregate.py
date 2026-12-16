@@ -282,3 +282,13 @@ def test_public_wording_never_claims_a_byte_verified_hash(tmp_path):
     agg = aggregate.collect(_llama_clean(tmp_path, [ident] * 3))
     text = json.dumps(aggregate.public(agg, "measure")) + aggregate.markdown(agg)
     assert "verified" not in text
+
+
+def test_log_verbosity_published_and_in_the_fingerprint(tmp_path):
+    loud = full_identity(log_verbosity=4)
+    pub = aggregate.public(aggregate.collect(_llama_clean(tmp_path / "a", [loud] * 3)),
+                           "measure")
+    assert pub["configs"]["a"]["identity"]["log_verbosity"] == 4
+    pub = aggregate.public(aggregate.collect(
+        _llama_clean(tmp_path / "b", [full_identity(), loud, full_identity()])), "measure")
+    assert any("identity changed" in w for w in pub["not_publishable_because"])
