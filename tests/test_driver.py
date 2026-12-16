@@ -1068,3 +1068,51 @@ def test_manifest_unit_counts_match_quiet(machine, tmp_path):
                if r["kind"] == "manifest")
     assert man["quiet"]["units_masked"] == 1 and man["quiet"]["units_stopped_only"] == 1
     assert man["quiet"]["units"] == ["calendar-data.service", "worker.service"]
+
+
+def test_deadman_accounts_its_own_cpu(machine, prof, tmp_path):
+    sdir = str(tmp_path / "s")
+    os.makedirs(sdir)
+    driver.deadman(machine, prof, sdir, "tokd", "bench-s.service")
+    first = json.load(open(os.path.join(sdir, driver.DEADMAN_CPU)))
+    driver.deadman(machine, prof, sdir, "tokd", "bench-s.service")
+    second = json.load(open(os.path.join(sdir, driver.DEADMAN_CPU)))
+    assert first["runs"] == 1 and second["runs"] == 2
+    assert 0 < first["cpu_s"] <= second["cpu_s"]
+
+
+def test_deadman_cpu_in_the_window_is_not_foreign(machine, prof, tmp_path, monkeypatch):
+    """The dead-man's run exits within the window, so its cgroup is gone at the end; the
+    CPU it recorded for itself is taken off the foreign total."""
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    dm = "/user.slice/user-1000.slice/user@1000.service/app.slice/" \
+         "bench-20260101T000000Z-dry-deadman.service"
+    path = os.path.join(sdir, driver.DEADMAN_CPU)
+
+    def deadman_ran(m):
+        m.add_cgroup_cpu(dm, 0.9)
+        m.remove(f"/sys/fs/cgroup{dm}/cpu.stat")  # exited: the cgroup is removed
+        rec = json.load(open(path)) if os.path.exists(path) else {"cpu_s": 0.0, "runs": 0}
+        write_json_atomic(path, {"cpu_s": rec["cpu_s"] + 0.9, "runs": rec["runs"] + 1})
+    _during_measure(monkeypatch, deadman_ran)
+    assert drive(machine, prof, sdir) == 0
+    bad, recs = _cpu_ends(sdir)
+    assert bad == [], [e["reasons"] for e in bad]
+    res = [json.load(open(os.path.join(sdir, "iterations", e["dir"], "result.json")))
+           for e in recs if e["kind"] == "end"]
+    assert any(r["window"].get("deadman_cpu_s") == 0.9 for r in res if "window" in r)
+
+
+def test_unaccounted_exited_cpu_is_still_foreign(machine, prof, tmp_path, monkeypatch):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    other = "/user.slice/user-1000.slice/user@1000.service/app.slice/cron-job.service"
+
+    def ran(m):
+        m.add_cgroup_cpu(other, 0.9)
+        m.remove(f"/sys/fs/cgroup{other}/cpu.stat")
+    _during_measure(monkeypatch, ran)
+    assert drive(machine, prof, sdir) == 0
+    bad, _ = _cpu_ends(sdir)
+    assert bad and any("foreign CPU" in x for e in bad for x in e["reasons"])
