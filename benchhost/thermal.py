@@ -91,7 +91,9 @@ def evaluate_baseline(samples: list[dict], prof: dict, fans: bool = True) -> dic
 
 
 def baseline(host: Host, prof: dict, path: str, seconds: int | None = None,
-             log=lambda m: None) -> dict:
+             log=lambda m: None, session: str | None = None) -> dict:
+    """Measure, judge and store a baseline. `session` names the session that measured it
+    (None: by hand); a session only ever uses its own."""
     th = prof["thermal"]
     secs = max(int(seconds or th["baseline_min_s"]), th["baseline_min_s"])
     snap_before = probe.snapshot(host, prof)
@@ -102,7 +104,7 @@ def baseline(host: Host, prof: dict, path: str, seconds: int | None = None,
         samples.append(sample(host, prof))
         host.sleep(th["interval_s"])
     rec = evaluate_baseline(samples, prof, fans=bool(prof["sensors"]["fan_hwmon"]))
-    rec.update(at=utcnow(), at_epoch=host.now(), boot_id=probe.boot_id(host),
+    rec.update(at=utcnow(), at_epoch=host.now(), boot_id=probe.boot_id(host), session=session,
                snapshot_before=snap_before, snapshot_after=probe.snapshot(host, prof),
                series=[{**s, "t": round(s["t"] - start, 1)} for s in samples])
     write_json_atomic(path, rec)
@@ -111,12 +113,17 @@ def baseline(host: Host, prof: dict, path: str, seconds: int | None = None,
     return rec
 
 
-def usable_baseline(host: Host, prof: dict, path: str) -> tuple[dict | None, str]:
+def usable_baseline(host: Host, prof: dict, path: str,
+                    session: str | None = None) -> tuple[dict | None, str]:
+    """The stored baseline if still valid; with `session`, only one that session measured
+    (an earlier session's baseline, up to its maximum age old, is never adopted)."""
     b = read_json(path)
     if not b:
         return None, "no baseline"
     if not b.get("valid"):
         return None, f"baseline invalid: {b.get('reasons')}"
+    if session is not None and b.get("session") != session:
+        return None, f"stored baseline belongs to another session ({b.get('session')})"
     if b.get("boot_id") != probe.boot_id(host):
         return None, "baseline is from another boot"
     age = host.now() - b.get("at_epoch", 0)

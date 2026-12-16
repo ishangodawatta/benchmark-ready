@@ -60,7 +60,11 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   first cools down against the current baseline (with the minimum gap), and a baseline
   warmer than the session's first (from the journal) by more than the margin is not
   adopted. It is measured again every `thermal.warmer_retry_s` (default 1 h) for up to
-  `thermal.warmer_max_s` (4 h); then the session ends with the reason.
+  `thermal.warmer_max_s` (4 h); then the session ends with the reason. A session uses only
+  baselines it measured itself: one stored by an earlier session or by `bench baseline` is
+  never adopted, and only the session's own first baseline is the reference for "warmer".
+  Each baseline's provenance (session and time) is in the journal, in every iteration's
+  `result.json` and in both summaries; a baseline from another session blocks publishing.
 - **energy** (`benchhost/energy.py`): CPU package energy (RAPL, through the root helper's
   read-only `cpu-energy` verb, as the counters are root-only) and GPU energy (NVML total
   energy, where `nvidia-smi --query-gpu=total_energy_consumption` exists), read at the start

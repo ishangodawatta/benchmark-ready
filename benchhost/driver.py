@@ -476,15 +476,17 @@ class Driver:
         if new_round:
             self._ensure_baseline(force="new round", round_=slot["round"])
             return
-        _, why = thermal.usable_baseline(self.host, self.prof, thermal.baseline_path(self.prof))
+        _, why = thermal.usable_baseline(self.host, self.prof, thermal.baseline_path(self.prof),
+                                         session=self.session)
         if why != "ok":
             self._ensure_baseline(force=why, round_=slot["round"])
 
     def _first_baseline(self) -> dict | None:
         """The session's first adopted baseline, from the journal (so a resume compares
-        against it too)."""
+        against it too). Only one this session measured counts."""
         return next((r for r in self.journal.records()
-                     if r["kind"] == "baseline" and r.get("cpu") is not None), None)
+                     if r["kind"] == "baseline" and r.get("cpu") is not None
+                     and r.get("session") == self.session), None)
 
     def _ensure_baseline(self, force: str | None = None, round_: int | None = None,
                          cooled: bool = False) -> None:
@@ -505,7 +507,7 @@ class Driver:
             b, why = None, force
             self.log(f"re-baselining mid-session ({force})")
         else:
-            b, why = thermal.usable_baseline(self.host, self.prof, path)
+            b, why = thermal.usable_baseline(self.host, self.prof, path, session=self.session)
             warm = self._warmer(first, b) if b else None
             if warm:
                 b, why = None, f"stored baseline: {warm}"
@@ -524,7 +526,8 @@ class Driver:
             for attempt in range(3 if force else 2):
                 self.log(f"baseline needed ({why})")
                 heartbeat(self.sdir, th["baseline_min_s"] * 2 + 600, "baseline")
-                rec = thermal.baseline(self.host, self.prof, path, log=self.log)
+                rec = thermal.baseline(self.host, self.prof, path, log=self.log,
+                                       session=self.session)
                 if rec["valid"]:
                     break
                 why = rec["reasons"]
@@ -549,8 +552,11 @@ class Driver:
             self.host.sleep(th["warmer_retry_s"])
             why = "retry after a warmer baseline"
         self.baseline = b
+        # Provenance: which session measured it and when (only this session's are used).
         self.journal.append("baseline", cpu=b["cpu"], gpu=b["gpu"], fan=b.get("fan"),
-                            at=b["at"], why=reason if reason != "ok" else None,
+                            at=b["at"], at_epoch=b.get("at_epoch"), session=b.get("session"),
+                            boot_id=b.get("boot_id"),
+                            why=reason if reason != "ok" else None,
                             slopes=[b.get("cpu_slope_per_min"), b.get("gpu_slope_per_min")])
 
     def _warmer(self, old: dict | None, new: dict) -> str | None:
@@ -636,7 +642,10 @@ class Driver:
             "unit_base": self.names["base"], "driver_unit": self.unit})
         result: dict = {"slot": slot, "config": cfg["id"], "workload": cfg["workload"],
                         "params": cfg["params"], "toggles": cfg["toggles"],
-                        "frozen": self.frozen[cfg["id"]], "cool": cool, "gate": g}
+                        "frozen": self.frozen[cfg["id"]], "cool": cool, "gate": g,
+                        "baseline": None if self.baseline is None else {
+                            k: self.baseline.get(k)
+                            for k in ("session", "at", "at_epoch", "cpu", "gpu", "fan")}}
         sampler = None
         try:
             result["identity"] = w.identity()

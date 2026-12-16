@@ -121,6 +121,9 @@ def collect(sdir: str) -> dict:
                                  "figures": {}})["planned"] = n
     return {"session": os.path.basename(sdir.rstrip("/")),
             "seed": (session or {}).get("seed"), "design": (session or {}).get("design"),
+            # Every adopted baseline with its provenance (who measured it, when).
+            "baselines": [{k: r.get(k) for k in ("session", "at", "cpu", "gpu", "fan", "why")}
+                          for r in recs if r["kind"] == "baseline" and r.get("cpu") is not None],
             "order": [(s["round"], s["config"]) for s in (session or {}).get("order", [])],
             "manifest": manifests[-1] if manifests else None,
             "manifests": len(manifests),
@@ -192,6 +195,9 @@ def public(agg: dict, purpose: str | None) -> dict:
         "publishable": not why, "not_publishable_because": why,
         "seed": agg["seed"], "design": agg["design"], "order": agg["order"],
         "plan_sha256": m.get("plan_sha256"),
+        "baselines": [{"at": b["at"], "cpu": b["cpu"], "gpu": b["gpu"],
+                       "own_session": b["session"] == agg["session"]}
+                      for b in agg.get("baselines", [])],
         "harness_commit": harness.get("commit"), "harness_dirty": harness.get("dirty"),
         "software": {k: sw.get(k) for k in PUB_SOFTWARE},
         "platform": {k: (m.get("platform") or {}).get(k) for k in PUB_PLATFORM},
@@ -218,6 +224,11 @@ def publish_blockers(agg: dict, purpose: str | None, harness: dict) -> list[str]
     if harness.get("dirty") is not False:
         why.append("harness had uncommitted changes" if harness.get("dirty")
                    else "harness revision unknown")
+    bases = agg.get("baselines", [])
+    if not bases:
+        why.append("no baseline recorded")
+    elif any(b["session"] != agg["session"] for b in bases):
+        why.append("a baseline was not measured by this session")
     for cid, c in agg["configs"].items():
         n, want = len(c["launches"]), c.get("planned")
         if want is None or n != want:

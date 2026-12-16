@@ -907,6 +907,7 @@ def test_session_measures_its_own_baseline_not_a_stored_one(machine, prof, tmp_p
     """A valid baseline left by an earlier session (or `bench baseline`) is never adopted."""
     from benchhost import thermal
     ticking(machine)
+    os.makedirs(prof["paths"]["state_dir"], exist_ok=True)
     rec = thermal.baseline(machine, prof, thermal.baseline_path(prof), session="earlier")
     assert rec["valid"] and rec["session"] == "earlier"
     calls = []
