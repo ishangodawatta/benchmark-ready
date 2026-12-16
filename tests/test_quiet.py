@@ -465,3 +465,38 @@ def test_pending_display_expires_after_a_day(machine, prof):
     assert machine.volume == {"volume": 0.7, "muted": False}, "stale values never applied"
     notes = [f for f in os.listdir(q.history) if "display-expired" in f]
     assert notes, "the dropped values are kept as a note in the history"
+
+
+def _helper_prof(tmp_path):
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    return make_profile(str(tmp_path), root={"helper": str(helper)})
+
+
+def _swap_in_use(machine, kb):
+    machine.write("/proc/meminfo", f"MemAvailable: 20000000 kB\nSwapTotal: 1000 kB\n"
+                  f"SwapFree: {1000 - kb} kB\n")
+
+
+def test_swap_reset_calls_the_helper_and_records_swap_use(machine, tmp_path):
+    prof = _helper_prof(tmp_path)
+    _swap_in_use(machine, 600)
+    r = Quiet(machine, prof).swap_reset()
+    assert machine.helper_calls == [["swap-reset"]]
+    assert machine.sudo_timeouts[-1] >= 600, "the helper may take its full 600 s"
+    assert r["ok"] is True and r["rc"] == 0 and "swap-reset: ok" in r["output"]
+    assert r["before_swap_used_mib"] == pytest.approx(600 / 1024)
+    assert r["after_swap_used_mib"] == 0
+
+
+def test_swap_reset_reports_sudo_refusal(machine, tmp_path):
+    from benchhost.hostio import Result
+    prof = _helper_prof(tmp_path)
+    machine.sudo_result = Result(1, "", "sudo: a password is required")
+    r = Quiet(machine, prof).swap_reset()
+    assert r["ok"] is False and "password" in r["output"]
+
+
+def test_swap_reset_without_helper_fails_closed(machine, prof):
+    with pytest.raises(QuietError, match="root helper not installed"):
+        Quiet(machine, prof).swap_reset()

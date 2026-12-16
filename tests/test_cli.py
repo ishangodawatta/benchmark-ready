@@ -90,3 +90,20 @@ def test_manual_off_disarms_deadman(machine, prof, tmp_path, capsys):
     assert run(machine, tmp_path, "quiet", "off", "--token", out["token"]) == 0
     assert ["systemctl", "--user", "stop",
             f"bench-{out['session']}-deadman.timer"] in machine.calls
+
+
+def test_cli_swap_reset(machine, tmp_path, capsys):
+    from benchhost.hostio import Result
+    from fakes import make_profile
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    make_profile(str(tmp_path), root={"helper": str(helper)})
+    assert run(machine, tmp_path, "swap-reset") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and machine.helper_calls == [["swap-reset"]]
+    machine.sudo_result = Result(1, "", "sudo: a password is required")
+    assert run(machine, tmp_path, "swap-reset") == 1
+
+
+def test_cli_swap_reset_without_helper(machine, prof, tmp_path, capsys):
+    assert run(machine, tmp_path, "swap-reset") == 3

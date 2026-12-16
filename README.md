@@ -20,6 +20,7 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
 | `run PLAN [--follow]`, `resume SESSION`, `stop SESSION` | A session under systemd (below) |
 | `aggregate SESSION` | Private and sanitised public summaries |
 | `recover` | Boot-time recovery (see [systemd/](systemd/)) |
+| `swap-reset` | Empty swap through the root helper (`sudo -n`); exit 0 done, 1 failed or refused, 3 no helper |
 
 ## Components
 
@@ -123,15 +124,24 @@ Pause other agent sessions and interactive work on the machine. Their CPU counts
 makes iterations re-queue or the gate wait.
 
 Clear swap. The gate and the contamination rule allow no swap traffic
-(`max_swap_pages = 0`), and pages swapped out earlier are swapped back in on touch. With
-enough free memory to take it back: `sudo swapoff -a && sudo swapon -a`. It can take minutes
-and is left out of the root helper because it can fail under memory pressure.
+(`max_swap_pages = 0`), and pages swapped out earlier are swapped back in on touch. Once the
+root helper is installed this is automatic: `swap_reset = true` in the plan's `[session]`
+empties swap after bench mode is on (most memory free) and before the baseline, and records
+swap in use before and after in the manifest. It fails closed: without the helper, without
+password-less sudo, or if the reset fails or is refused, the session ends before measuring.
+`bench swap-reset` does the same by hand. Without the helper, the owner step is
+`sudo swapoff -a && sudo swapon -a`.
 
 ## Root toggles
 
-GPU clock lock and CPU turbo-off need root. [root/bench-root-helper](root/bench-root-helper)
-accepts four verbs and validates its arguments; [root/sudoers.example](root/sudoers.example)
-allows exactly those. Without the helper, a plan that asks for a toggle fails closed.
+GPU clock lock, CPU turbo-off and the swap reset need root.
+[root/bench-root-helper](root/bench-root-helper) accepts five verbs and validates their
+arguments; [root/sudoers.example](root/sudoers.example) allows exactly those. Without the
+helper, a plan that asks for a toggle or a swap reset fails closed. `swap-reset` takes no
+arguments, refuses unless `MemAvailable` exceeds the swap in use by at least 2 GiB, runs
+`timeout 600 swapoff -a` and then always `swapon -a` (so swap is never left off), exits
+non-zero if either failed, and prints one line. The tests source the helper with fake
+`timeout`, `swapoff`, `swapon` and `/proc/meminfo`; they never run it as root.
 
 ## Tests
 

@@ -349,11 +349,26 @@ class Quiet:
             self._event(st, "display", note="wpctl refused")
 
     # Root toggles ----------------------------------------------------------------------------
-    def _helper(self, *args: str):
+    def _helper(self, *args: str, timeout: float = 30):
         helper = self.prof["root"]["helper"]
         if not helper or not os.path.exists(helper):
             raise QuietError("root helper not installed (root.helper in the profile)")
-        return self.host.run(["sudo", "-n", helper, *args], timeout=30)
+        return self.host.run(["sudo", "-n", helper, *args], timeout=timeout)
+
+    def swap_reset(self) -> dict:
+        """Empty swap through the root helper (swapoff -a, then always swapon -a), so pages
+        swapped out earlier do not swap back in whilst measuring. Raises QuietError when
+        the helper is not installed; `ok` is False when sudo or the helper refused or
+        failed."""
+        before = probe.meminfo(self.host)["swap_used_mib"]
+        r = self._helper("swap-reset", timeout=660)  # the helper allows swapoff 600 s
+        after = probe.meminfo(self.host)["swap_used_mib"]
+        rec = {"ok": r.ok, "rc": r.rc, "output": (r.out + r.err).strip()[-500:],
+               "before_swap_used_mib": before, "after_swap_used_mib": after,
+               "at": utcnow()}
+        self.log(f"swap reset: {'ok' if r.ok else 'FAILED'}; swap in use {before} -> "
+                 f"{after} MiB ({rec['output']})")
+        return rec
 
     def set_toggles(self, token: str, want: dict) -> None:
         """Apply the configuration's root toggles (gpu_clock_lock=[min,max], cpu_turbo=bool),

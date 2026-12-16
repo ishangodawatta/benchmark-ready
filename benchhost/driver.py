@@ -324,6 +324,7 @@ class Driver:
         self.last_end: float | None = None
         self.baseline: dict | None = None
         self.baseline_round: int | None = None
+        self.swap_rec: dict | None = None
         self.gpu_lock = lease.GpuLock(prof["paths"]["gpu_lock"])
 
     def log(self, m: str) -> None:
@@ -354,6 +355,7 @@ class Driver:
             heartbeat(self.sdir, self.prof["containers"]["ci_wait_max_s"] + 900, "quiet on")
             self._enter()
             sched = self._schedule()
+            self._swap_reset()
             self._manifest()
             first = sched.pending()
             self._ensure_baseline(round_=first[0]["round"] if first else None)
@@ -414,6 +416,22 @@ class Driver:
                 self.host.sleep(self.prof["gate"]["poll_s"])
                 waited += self.prof["gate"]["poll_s"]
 
+    def _swap_reset(self) -> None:
+        """With session.swap_reset, empty swap after the machine is quiet (most memory
+        free) and before the baseline. Fails closed: no helper, no sudo, or a failed or
+        refused reset ends the session."""
+        self.swap_rec = None
+        if not self.plan["session"]["swap_reset"]:
+            return
+        heartbeat(self.sdir, 900, "swap reset")
+        try:
+            rec = self.q.swap_reset()
+        except QuietError as e:
+            raise SessionAbort(f"swap reset unavailable: {e}") from e
+        self.swap_rec = rec
+        if not rec["ok"]:
+            raise SessionAbort(f"swap reset failed: {rec['output']}")
+
     def _manifest(self) -> None:
         st = self.q.state() or {}
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -435,6 +453,7 @@ class Driver:
             "live_services": sorted(gate.live_cgroups(self.host, self.prof)),
             "live_identity": probe.live_identity(self.host, self.prof),
             "memory": probe.meminfo(self.host),
+            "swap_reset": self.swap_rec,
         }
         # A resumed session appends a new manifest record rather than replacing one.
         self.journal.append("manifest", **rec)

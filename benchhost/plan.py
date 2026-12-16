@@ -45,6 +45,9 @@ def validate(plan: dict) -> dict:
     if s["purpose"] not in ("measure", "one-off", "test"):
         raise PlanError("session.purpose must be measure, one-off or test")
     s.setdefault("thermal", True)
+    s.setdefault("swap_reset", False)
+    if not isinstance(s["swap_reset"], bool):
+        raise PlanError("session.swap_reset must be true or false")
     if not s["thermal"] and s["purpose"] != "test":
         raise PlanError("only a test session may skip the baseline and cool-down")
     if s["purpose"] == "one-off" and int(s["rounds"]) != 1:

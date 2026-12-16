@@ -836,3 +836,54 @@ def test_resume_compares_against_the_sessions_first_baseline(machine, tmp_path):
             recs2 = read_jsonl(os.path.join(sdir2, "journal.jsonl"))
             ab = next(r for r in recs2 if r["kind"] == "aborted")
             assert "warmer" in ab["error"]
+
+
+SWAP_PLAN = PLAN.replace('retry_cap = 1', 'retry_cap = 1\nswap_reset = true')
+
+
+def test_plan_swap_reset_runs_before_the_baseline_and_is_in_the_manifest(machine, tmp_path):
+    from fakes import make_profile
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    prof = make_profile(str(tmp_path), root={"helper": str(helper)})
+    machine.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 1000 kB\n"
+                  "SwapFree: 400 kB\n")
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, SWAP_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    kinds = [r["kind"] for r in recs]
+    assert kinds.index("manifest") < kinds.index("baseline")
+    man = next(r for r in recs if r["kind"] == "manifest")
+    assert man["swap_reset"]["ok"] is True
+    assert man["swap_reset"]["before_swap_used_mib"] > 0
+    assert man["swap_reset"]["after_swap_used_mib"] == 0
+    assert ["swap-reset"] in machine.helper_calls
+
+
+@pytest.mark.parametrize("helper_installed", [False, True])
+def test_plan_swap_reset_fails_closed(machine, tmp_path, helper_installed):
+    from benchhost.hostio import Result
+    from fakes import make_profile
+    over = {}
+    if helper_installed:
+        helper = tmp_path / "helper"
+        helper.write_text("#!/bin/sh\n")
+        over = {"root": {"helper": str(helper)}}
+        machine.sudo_result = Result(1, "", "sudo: a password is required")
+    prof = make_profile(str(tmp_path), **over)
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, SWAP_PLAN)
+    assert drive(machine, prof, sdir) == 1
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    ab = next(r for r in recs if r["kind"] == "aborted")
+    assert "swap reset" in ab["error"]
+    assert not any(r["kind"] == "start" for r in recs), "nothing measured"
+    assert Quiet(machine, prof).state() is None
+
+
+def test_plan_swap_reset_must_be_boolean():
+    from benchhost import plan
+    with pytest.raises(plan.PlanError, match="swap_reset"):
+        plan.validate({"session": {"purpose": "test", "swap_reset": "yes"},
+                       "config": [{"id": "a", "workload": "dry-sleep"}]})

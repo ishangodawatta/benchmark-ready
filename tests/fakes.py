@@ -39,6 +39,8 @@ class FakeMachine(Host):
         self.killed: list[int] = []
         self.on_sleep = None  # hook(t) called on every sleep
         self.helper_calls: list[list[str]] = []
+        self.sudo_timeouts: list[float] = []
+        self.sudo_result: Result | None = None  # e.g. sudo refusing without a password
         self.cpu_temp = 50.0
         self.fans = [2000.0, 2100.0]
         self.write("/proc/sys/kernel/random/boot_id", BOOT + "\n")
@@ -323,6 +325,13 @@ class FakeMachine(Host):
                 return Result(0)
         if cmd == "sudo":
             self.helper_calls.append(argv[3:])
+            self.sudo_timeouts.append(timeout)
+            if self.sudo_result is not None:
+                return self.sudo_result
+            if argv[3:] == ["swap-reset"]:  # swap emptied
+                self.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 1000 kB\n"
+                           "SwapFree: 1000 kB\n")
+                return Result(0, "swap-reset: ok; swap in use 600 kB -> 0 kB\n")
             return Result(0)
         if cmd == "systemd-run":
             unit = next((x.split("=", 1)[1] for x in argv if x.startswith("--unit=")), None)

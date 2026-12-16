@@ -12,6 +12,7 @@ design = "rcb"
 warmup = 2
 gate_duration_s = 900
 iteration_budget_s = 1800
+swap_reset = true  # empty swap before the baseline (needs the root helper; fails closed)
 
 [[config]]
 id = "model-a"

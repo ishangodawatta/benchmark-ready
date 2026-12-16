@@ -77,6 +77,8 @@ def build() -> argparse.ArgumentParser:
     a.add_argument("session")
     sub.add_parser("sessions", help="list sessions")
     sub.add_parser("recover", help="boot-time recovery: restore if the owner is gone")
+    sub.add_parser("swap-reset", help="empty swap through the root helper (sudo -n); "
+                   "exit 0 done, 1 failed or refused, 3 no helper")
 
     d = sub.add_parser("drive", help=argparse.SUPPRESS)
     d.add_argument("--session-dir", required=True)
@@ -155,6 +157,10 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
             root = prof["paths"]["results_dir"]
             for s in sorted(os.listdir(root)) if os.path.isdir(root) else []:
                 print(s)
+        elif args.cmd == "swap-reset":
+            rec = q.swap_reset()
+            out(rec)
+            return 0 if rec["ok"] else 1
         elif args.cmd == "recover":
             return driver.recover(host, prof, log=_log)
         elif args.cmd == "drive":
