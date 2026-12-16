@@ -168,11 +168,20 @@ fails or is refused, the session ends before measuring.
 `bench swap-reset` does the same by hand. Without the helper, the owner step is
 `sudo swapoff -a && sudo swapon -a`.
 
+Swap grows back whilst a session runs (about 1 GiB in 2.5 h at the default swappiness of
+60). Two plan options keep it out of later rounds, both through the root helper and both
+failing closed: `swap_reset_round_mib = N` empties swap again before each new round once
+more than N MiB are in use (same checks as above, Ollama included; a `swap-check` or
+`swap-reset` record per round goes in the journal), and `swappiness = N` (0 to 100) lowers
+`vm.swappiness` for the session. Swappiness is recorded with its original value before the
+helper runs, like the other root toggles, so every restore path (`quiet off`, the driver's
+ExecStopPost, the dead-man and boot recovery) puts it back, and `quiet status` lists it.
+
 ## Root toggles
 
-GPU clock lock, CPU turbo-off, the swap reset and reading CPU energy need root.
-[root/bench-root-helper](root/bench-root-helper) accepts six verbs and validates their
-arguments; [root/sudoers.example](root/sudoers.example) allows exactly those. Without the
+GPU clock lock, CPU turbo-off, the swap reset, swappiness and reading CPU energy need root.
+[root/bench-root-helper](root/bench-root-helper) accepts seven verbs and validates their
+arguments (`swappiness N` takes one whole number from 0 to 200, no leading zero); [root/sudoers.example](root/sudoers.example) allows exactly those. Without the
 helper, a plan that asks for a toggle, a swap reset or required CPU energy fails closed.
 `swap-reset` takes no arguments, refuses unless `MemAvailable` is at least the swap in use plus the largest of
 4 GiB, 10% of `MemTotal` and 25% of the swap in use, runs `timeout 600 swapoff -a` and then

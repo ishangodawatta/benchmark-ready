@@ -16,6 +16,9 @@
 #   cpu-energy                read-only: one line per RAPL zone, "<zone> <name> <energy_uj>
 #                             <max_energy_range_uj>", from /sys/class/powercap (energy_uj
 #                             is root-only on this kernel); writes nothing
+#   swappiness N              set vm.swappiness to N (a whole number, 0 to 200, no leading
+#                             zero); bench mode lowers it and every restore puts back the
+#                             recorded value
 #   status                    print the current values
 #
 # The bench tools record each toggle before applying it and undo it on every exit path.
@@ -29,6 +32,7 @@ FLOOR_KB=$((4 * 1024 * 1024))
 POWERCAP=/sys/class/powercap
 # Root-owned lock and last-read record for cpu-energy (RAPL rate limit, see README).
 ENERGY_LOCK=/run/lipa-bench-root.energy.lock
+SWAPPINESS=/proc/sys/vm/swappiness
 
 die() { echo "bench-root-helper: $*" >&2; exit 2; }
 is_mhz() { [[ "$1" =~ ^[0-9]{3,4}$ ]]; }
@@ -122,6 +126,17 @@ cpu_energy() {
   [ "$n" -gt 0 ] || die "cpu-energy: no RAPL zone readable"
 }
 
+set_swappiness() {
+  local old
+  if ! [[ "$1" =~ ^(0|[1-9][0-9]{0,2})$ ]] || [ "$1" -gt 200 ]; then
+    die "swappiness must be a whole number from 0 to 200"
+  fi
+  old=$(cat "$SWAPPINESS")
+  [[ "$old" =~ ^[0-9]{1,3}$ ]] || old=unknown
+  echo "$1" > "$SWAPPINESS"
+  echo "swappiness: $old -> $1"
+}
+
 main() {
   case "${1:-}" in
     gpu-lock-clocks)
@@ -154,9 +169,14 @@ main() {
       [ "$#" -eq 1 ] || die "usage: cpu-energy"
       cpu_energy
       ;;
+    swappiness)
+      [ "$#" -eq 2 ] || die "usage: swappiness N"
+      set_swappiness "$2"
+      ;;
     status)
       [ "$#" -eq 1 ] || die "usage: status"
       echo "no_turbo=$(cat "$NO_TURBO" 2>/dev/null || echo unknown)"
+      echo "swappiness=$(cat "$SWAPPINESS" 2>/dev/null || echo unknown)"
       nvidia-smi -i 0 --query-gpu=clocks.sm,clocks.max.sm,clocks_event_reasons.active \
         --format=csv,noheader
       ;;

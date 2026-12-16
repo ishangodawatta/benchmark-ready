@@ -48,6 +48,16 @@ def validate(plan: dict) -> dict:
     s.setdefault("swap_reset", False)
     if not isinstance(s["swap_reset"], bool):
         raise PlanError("session.swap_reset must be true or false")
+    # Between rounds, empty swap again when more than this many MiB are in use (None: never).
+    s.setdefault("swap_reset_round_mib", None)
+    v = s["swap_reset_round_mib"]
+    if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
+        raise PlanError("session.swap_reset_round_mib must be a number of MiB, at least 0")
+    # vm.swappiness for the whole session (None: left alone); restored with bench mode.
+    s.setdefault("swappiness", None)
+    v = s["swappiness"]
+    if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 100):
+        raise PlanError("session.swappiness must be a whole number from 0 to 100")
     s.setdefault("require_cpu_energy", False)
     if not isinstance(s["require_cpu_energy"], bool):
         raise PlanError("session.require_cpu_energy must be true or false")

@@ -354,6 +354,7 @@ class Driver:
                 raise SessionAbort("GPU benchmark lock held by another tool")
             heartbeat(self.sdir, self.prof["containers"]["ci_wait_max_s"] + 900, "quiet on")
             self._enter()
+            self._swappiness()
             sched = self._schedule()
             self._swap_reset()
             if self.plan["session"]["require_cpu_energy"] and \
@@ -363,11 +364,15 @@ class Driver:
             self._manifest()
             first = sched.pending()
             self._ensure_baseline(round_=first[0]["round"] if first else None)
+            round_ = first[0]["round"] if first else None
             while True:
                 pending = sched.pending()
                 if not pending:
                     break
                 slot = pending[0]
+                if slot["round"] != round_:
+                    round_ = slot["round"]
+                    self._round_swap_reset(round_)
                 self._maybe_rebaseline(slot)
                 status = self._slot(slot)
                 rec = self.journal.append("end", slot=slot["slot"], **status)
@@ -435,6 +440,39 @@ class Driver:
         self.swap_rec = rec
         if not rec["ok"]:
             raise SessionAbort(f"swap reset failed: {rec['output']}")
+
+    def _swappiness(self) -> None:
+        """With session.swappiness, lower vm.swappiness for the session (swap regrows at the
+        default 60 and contaminates later rounds). Restored with bench mode. Fails closed."""
+        v = self.plan["session"]["swappiness"]
+        if v is None:
+            return
+        try:
+            self.q.set_swappiness(self.token, int(v))
+        except QuietError as e:
+            raise SessionAbort(f"swappiness unavailable: {e}") from e
+
+    def _round_swap_reset(self, round_: int) -> None:
+        """With session.swap_reset_round_mib, empty swap again before a new round once more
+        than that is in use. Same checks and failure as the reset at the start (Ollama must
+        be empty, helper and sudo needed); any failure ends the session."""
+        limit = self.plan["session"]["swap_reset_round_mib"]
+        if limit is None:
+            return
+        used = probe.meminfo(self.host)["swap_used_mib"]
+        if used is not None and used <= limit:
+            self.journal.append("swap-check", round=round_, swap_used_mib=round(used, 1),
+                                limit_mib=limit)
+            return
+        self.log(f"round {round_}: swap in use {used} MiB (limit {limit}); resetting")
+        heartbeat(self.sdir, 900, "swap reset")
+        try:
+            rec = self.q.swap_reset()
+        except QuietError as e:
+            raise SessionAbort(f"swap reset before round {round_} unavailable: {e}") from e
+        self.journal.append("swap-reset", round=round_, limit_mib=limit, **rec)
+        if not rec["ok"]:
+            raise SessionAbort(f"swap reset before round {round_} failed: {rec['output']}")
 
     def _manifest(self) -> None:
         st = self.q.state() or {}

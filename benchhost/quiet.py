@@ -378,14 +378,55 @@ class Quiet:
                  f"{after} MiB ({rec['output']})")
         return rec
 
+    SWAPPINESS = "/proc/sys/vm/swappiness"
+    # Toggles that hold for the whole session, not per configuration.
+    SESSION_TOGGLES = ("swappiness",)
+
+    def set_swappiness(self, token: str, value: int) -> None:
+        """Set vm.swappiness for the session through the root helper. Recorded (with the
+        value to put back) before the helper runs, like every root toggle, so `quiet off`,
+        the driver's ExecStopPost, the dead-man and boot recovery all restore it; `quiet
+        status` lists it with the toggles."""
+        with self._lock():
+            st = self.state()
+            if not st or st["owner"].get("token") != token:
+                raise lease.LeaseError("set_swappiness needs the session's lease")
+            cur = next((t for t in st["toggles"] if t["kind"] == "swappiness"
+                        and t["state"] != "undone"), None)
+            if cur is not None and cur["value"] == value and cur["state"] == "applied":
+                return
+            if cur is not None and not self._undo_toggle(st, cur):
+                raise QuietError("cannot reset swappiness")
+            orig = probe.first_line(self.host, self.SWAPPINESS)
+            if orig is None or not orig.isdigit():
+                raise QuietError(f"swappiness unreadable ({orig!r}); nothing to restore to")
+            rec = {"kind": "swappiness", "value": value, "state": "pending",
+                   "original": orig, "at": utcnow()}
+            st["toggles"].append(rec)
+            self._save(st)
+            try:
+                r = self._helper("swappiness", str(int(value)))
+            except QuietError:
+                st["toggles"].remove(rec)  # nothing ran
+                self._save(st)
+                raise
+            if not r.ok:
+                self._undo_toggle(st, rec)
+                raise QuietError(f"root helper failed for swappiness: {r.err.strip()}")
+            rec["state"] = "applied"
+            self._save(st)
+            self.log(f"swappiness {orig} -> {value} for the session")
+
     def set_toggles(self, token: str, want: dict) -> None:
         """Apply the configuration's root toggles (gpu_clock_lock=[min,max], cpu_turbo=bool),
-        recording each before it is applied, and undo toggles the configuration lacks."""
+        recording each before it is applied, and undo toggles the configuration lacks.
+        Session-wide toggles (swappiness) are left alone."""
         with self._lock():
             st = self.state()
             if not st or st["owner"].get("token") != token:
                 raise lease.LeaseError("set_toggles needs the session's lease")
-            active = {t["kind"]: t for t in st["toggles"] if t["state"] != "undone"}
+            active = {t["kind"]: t for t in st["toggles"] if t["state"] != "undone"
+                      and t["kind"] not in self.SESSION_TOGGLES}
             for kind, t in list(active.items()):
                 if want.get(kind) != t["value"] or t["state"] != "applied":
                     if not self._undo_toggle(st, t):
@@ -420,6 +461,8 @@ class Quiet:
                 ok = self._helper("gpu-reset-clocks").ok
             elif t["kind"] == "cpu_turbo":
                 ok = self._helper("cpu-turbo", "off" if t.get("original") == "1" else "on").ok
+            elif t["kind"] == "swappiness" and str(t.get("original", "")).isdigit():
+                ok = self._helper("swappiness", str(t["original"])).ok
             else:
                 ok = False
         except QuietError:

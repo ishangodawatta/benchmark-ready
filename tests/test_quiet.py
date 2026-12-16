@@ -558,6 +558,7 @@ def test_swappiness_fails_closed(machine, tmp_path, prof):
     with pytest.raises(QuietError, match="root helper not installed"):
         q.set_swappiness("tok1", 10)
     q.off(token="tok1")
+    (tmp_path / "h").mkdir()
     q = Quiet(machine, _helper_prof(tmp_path / "h"))
     q.on(owner())
     machine.remove("/proc/sys/vm/swappiness")  # cannot record what to restore

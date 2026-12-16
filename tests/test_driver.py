@@ -1020,7 +1020,7 @@ def test_no_swap_reset_between_rounds_below_the_threshold(machine, tmp_path, mon
     assert not [r for r in recs if r["kind"] == "swap-reset"]
     assert ["swap-reset"] not in machine.helper_calls
     checks = [r for r in recs if r["kind"] == "swap-check"]
-    assert len(checks) == 1 and checks[0]["swap_used_mib"] == 20
+    assert len(checks) == 1 and checks[0]["swap_used_mib"] == 10  # one dry-sleep a round
 
 
 def test_round_swap_reset_refused_with_ollama_loaded_ends_the_session(machine, tmp_path,
