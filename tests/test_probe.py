@@ -62,8 +62,64 @@ def test_hf_identity_from_cache_layout(tmp_path):
     blob.write_bytes(b"x" * 10)
     os.symlink(blob, snap / "m.gguf")
     ident = probe.hf_identity(str(snap / "m.gguf"))
-    assert ident == {"file": "m.gguf", "sha256": "ab" * 32, "repo": "org/Repo-GGUF",
-                     "commit": "c0ffee", "relative": "Q4/m.gguf", "size": 10}
+    assert ident == {"file": "m.gguf", "sha256": "ab" * 32, "sha256_method": "hf-blob-link",
+                     "repo": "org/Repo-GGUF", "commit": "c0ffee", "relative": "Q4/m.gguf",
+                     "size": 10}
+
+
+def _hub(tmp_path, content=b"model bytes"):
+    """A current huggingface_hub cache: the repo's blob is itself a link into a shared
+    content store whose file name is not this file's hash."""
+    import hashlib
+    hub = tmp_path / "hub"
+    repo = hub / "models--org--Repo-GGUF"
+    own = hashlib.sha256(content).hexdigest()
+    shared = hub / "blobs" / "a5" / ("a5" + "6" * 62)
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(content)
+    (repo / "blobs").mkdir(parents=True)
+    os.symlink(os.path.join("..", "..", "blobs", "a5", shared.name), repo / "blobs" / own)
+    snap = repo / "snapshots" / "c0ffee"
+    snap.mkdir(parents=True)
+    os.symlink(os.path.join("..", "..", "blobs", own), snap / "m.gguf")
+    return snap / "m.gguf", own
+
+
+def test_hf_identity_reads_the_snapshot_link_one_step(tmp_path):
+    path, own = _hub(tmp_path)
+    ident = probe.hf_identity(str(path))
+    assert ident["sha256"] == own, "not the shared store's name"
+    assert ident["sha256_method"] == "hf-blob-link"
+    assert ident["size"] == len(b"model bytes")
+
+
+def test_hf_identity_hashes_a_file_outside_the_cache_layout(tmp_path):
+    import hashlib
+    f = tmp_path / "models" / "m.gguf"
+    f.parent.mkdir()
+    f.write_bytes(b"plain file" * 1000)
+    ident = probe.hf_identity(str(f))
+    assert ident["sha256"] == hashlib.sha256(b"plain file" * 1000).hexdigest()
+    assert ident["sha256_method"] == "hashed"
+
+
+def test_hf_identity_hashes_when_the_blob_name_is_not_a_sha256(tmp_path):
+    import hashlib
+    repo = tmp_path / "hub" / "models--org--R"
+    (repo / "blobs").mkdir(parents=True)
+    (repo / "blobs" / "not-a-hash").write_bytes(b"abc")
+    snap = repo / "snapshots" / "c1"
+    snap.mkdir(parents=True)
+    os.symlink("../../blobs/not-a-hash", snap / "m.gguf")
+    ident = probe.hf_identity(str(snap / "m.gguf"))
+    assert ident["sha256"] == hashlib.sha256(b"abc").hexdigest()
+    assert ident["sha256_method"] == "hashed"
+    assert ident["repo"] == "org/R" and ident["commit"] == "c1"
+
+
+def test_hf_identity_of_a_missing_file_is_null(tmp_path):
+    ident = probe.hf_identity(str(tmp_path / "gone.gguf"))
+    assert ident["sha256"] is None and ident["sha256_method"] is None
 
 
 def test_model_shards():
