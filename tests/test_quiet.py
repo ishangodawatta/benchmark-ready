@@ -510,3 +510,57 @@ def test_swap_reset_refused_whilst_ollama_may_hold_a_model(machine, tmp_path, lo
     with pytest.raises(QuietError, match=match):
         Quiet(machine, prof).swap_reset()
     assert machine.helper_calls == [], "the helper is never called"
+
+
+# swappiness ---------------------------------------------------------------------------------
+def _helper_prof(tmp_path):
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    return make_profile(str(tmp_path), root={"helper": str(helper)})
+
+
+def test_swappiness_lowered_for_bench_mode_and_restored(machine, tmp_path):
+    prof = _helper_prof(tmp_path)
+    machine.write("/proc/sys/vm/swappiness", "60\n")
+    q = Quiet(machine, prof)
+    q.on(owner())
+    q.set_swappiness("tok1", 10)
+    assert machine.read("/proc/sys/vm/swappiness").strip() == "10"
+    rec = next(t for t in q.state()["toggles"] if t["kind"] == "swappiness")
+    assert rec["original"] == "60" and rec["state"] == "applied"
+    assert any(t["kind"] == "swappiness" for t in q.status()["toggles"]), "status shows it"
+    q.set_toggles("tok1", {})  # a configuration's toggles never undo the session's
+    assert machine.read("/proc/sys/vm/swappiness").strip() == "10"
+    q.set_swappiness("tok1", 10)  # already applied: nothing to do
+    assert machine.helper_calls.count(["swappiness", "10"]) == 1
+    assert q.off(token="tok1")
+    assert machine.read("/proc/sys/vm/swappiness").strip() == "60"
+    assert q.state() is None
+
+
+def test_swappiness_restored_by_boot_recovery(machine, tmp_path):
+    from benchhost import driver
+    prof = _helper_prof(tmp_path)
+    machine.write("/proc/sys/vm/swappiness", "60\n")
+    q = Quiet(machine, prof)
+    machine.unit("bench-s.service", active=True)
+    q.on(lease.owner_for_unit("bench-s.service", "tokr", "s"))
+    q.set_swappiness("tokr", 5)
+    machine.units["bench-s.service"]["active"] = False  # the driver died
+    assert driver.recover(machine, prof) == 0
+    assert machine.read("/proc/sys/vm/swappiness").strip() == "60"
+
+
+def test_swappiness_fails_closed(machine, tmp_path, prof):
+    q = Quiet(machine, prof)  # no helper
+    q.on(owner())
+    machine.write("/proc/sys/vm/swappiness", "60\n")
+    with pytest.raises(QuietError, match="root helper not installed"):
+        q.set_swappiness("tok1", 10)
+    q.off(token="tok1")
+    q = Quiet(machine, _helper_prof(tmp_path / "h"))
+    q.on(owner())
+    machine.remove("/proc/sys/vm/swappiness")  # cannot record what to restore
+    with pytest.raises(QuietError, match="swappiness"):
+        q.set_swappiness("tok1", 10)
+    assert ["swappiness", "10"] not in machine.helper_calls

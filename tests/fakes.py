@@ -339,6 +339,9 @@ class FakeMachine(Host):
                     return Result(2, "", "bench-root-helper: cpu-energy: no RAPL zone readable")
                 out = self.rapl.pop(0) if len(self.rapl) > 1 else self.rapl[0]
                 return Result(0, out)
+            if argv[3:4] == ["swappiness"] and len(argv) == 5:
+                self.write("/proc/sys/vm/swappiness", argv[4] + "\n")
+                return Result(0, f"swappiness: {argv[4]}\n")
             if argv[3:] == ["swap-reset"]:  # swap emptied
                 self.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 1000 kB\n"
                            "SwapFree: 1000 kB\n")

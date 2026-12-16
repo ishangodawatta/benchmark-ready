@@ -940,3 +940,117 @@ def test_warmer_check_ignores_baselines_of_other_sessions(machine, tmp_path):
     j = Journal(os.path.join(sdir, "journal.jsonl"))
     j.append("baseline", cpu=40.0, gpu=45.0, fan=2100.0, at="x", session="someone-else")
     assert drive(machine, prof, sdir) == 0, "a cooler foreign baseline is not the reference"
+
+
+def _helper_profile(tmp_path):
+    from fakes import make_profile
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    return make_profile(str(tmp_path), root={"helper": str(helper)})
+
+
+def test_plan_swappiness_applied_for_the_session_and_restored(machine, tmp_path,
+                                                             monkeypatch):
+    prof = _helper_profile(tmp_path)
+    machine.write("/proc/sys/vm/swappiness", "60\n")
+    ticking(machine)
+    seen = []
+    real = workloads.DrySleep.measure
+
+    def measure(self):
+        seen.append(machine.read("/proc/sys/vm/swappiness").strip())
+        return real(self)
+    monkeypatch.setattr(workloads.DrySleep, "measure", measure)
+    sdir = make_session(prof, tmp_path, PLAN.replace('retry_cap = 1',
+                                                     'retry_cap = 1\nswappiness = 10'))
+    assert drive(machine, prof, sdir) == 0
+    assert seen and set(seen) == {"10"}
+    assert machine.read("/proc/sys/vm/swappiness").strip() == "60"
+
+
+ROUND_SWAP_PLAN = PLAN.replace('retry_cap = 1', 'retry_cap = 1\nswap_reset_round_mib = 100')
+
+
+def _swap_grows(machine, monkeypatch, mib):
+    """Each dry-sleep measurement leaves `mib` MiB more in swap."""
+    real = workloads.DrySleep.measure
+
+    def measure(self):
+        info = machine.read("/proc/meminfo")
+        total = 4 * 2 ** 20
+        used = 0
+        for line in info.splitlines():
+            if line.startswith("SwapTotal:"):
+                total = int(line.split()[1])
+            if line.startswith("SwapFree:"):
+                used = total - int(line.split()[1])
+        used += mib * 1024
+        machine.write("/proc/meminfo", f"MemAvailable: 20000000 kB\nSwapTotal: {total} kB\n"
+                      f"SwapFree: {total - used} kB\n")
+        return real(self)
+    monkeypatch.setattr(workloads.DrySleep, "measure", measure)
+
+
+def test_swap_reset_between_rounds_above_the_threshold(machine, tmp_path, monkeypatch):
+    prof = _helper_profile(tmp_path)
+    machine.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 4194304 kB\n"
+                  "SwapFree: 4194304 kB\n")
+    ticking(machine)
+    _swap_grows(machine, monkeypatch, 300)
+    sdir = make_session(prof, tmp_path, ROUND_SWAP_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    resets = [r for r in recs if r["kind"] == "swap-reset"]
+    assert len(resets) == 1 and resets[0]["round"] == 2
+    assert resets[0]["before_swap_used_mib"] >= 300 and resets[0]["ok"] is True
+    # between the rounds: after round 1's last slot, before round 2's first
+    kinds = [(r["kind"], r.get("round")) for r in recs if r["kind"] in ("start", "swap-reset")]
+    assert kinds.index(("swap-reset", 2)) == 2
+
+
+def test_no_swap_reset_between_rounds_below_the_threshold(machine, tmp_path, monkeypatch):
+    prof = _helper_profile(tmp_path)
+    machine.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 4194304 kB\n"
+                  "SwapFree: 4194304 kB\n")
+    ticking(machine)
+    _swap_grows(machine, monkeypatch, 10)
+    sdir = make_session(prof, tmp_path, ROUND_SWAP_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    assert not [r for r in recs if r["kind"] == "swap-reset"]
+    assert ["swap-reset"] not in machine.helper_calls
+    checks = [r for r in recs if r["kind"] == "swap-check"]
+    assert len(checks) == 1 and checks[0]["swap_used_mib"] == 20
+
+
+def test_round_swap_reset_refused_with_ollama_loaded_ends_the_session(machine, tmp_path,
+                                                                     monkeypatch):
+    prof = _helper_profile(tmp_path)
+    machine.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 4194304 kB\n"
+                  "SwapFree: 4194304 kB\n")
+    ticking(machine)
+    _swap_grows(machine, monkeypatch, 300)
+    grown = workloads.DrySleep.measure
+
+    def measure(self):
+        r = grown(self)
+        machine.ollama = ["some-model"]  # loaded after the measurement, before round 2
+        return r
+    monkeypatch.setattr(workloads.DrySleep, "measure", measure)
+    sdir = make_session(prof, tmp_path, ROUND_SWAP_PLAN)
+    assert drive(machine, prof, sdir) == 1
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    ab = next(r for r in recs if r["kind"] == "aborted")
+    assert "Ollama" in ab["error"]
+    assert ["swap-reset"] not in machine.helper_calls
+    assert Quiet(machine, prof).state() is None
+
+
+@pytest.mark.parametrize("key,value", [("swappiness", 101), ("swappiness", "10"),
+                                       ("swappiness", True), ("swap_reset_round_mib", -1),
+                                       ("swap_reset_round_mib", "100")])
+def test_plan_swap_options_validated(key, value):
+    from benchhost import plan
+    with pytest.raises(plan.PlanError, match=key):
+        plan.validate({"session": {"purpose": "test", key: value},
+                       "config": [{"id": "a", "workload": "dry-sleep"}]})

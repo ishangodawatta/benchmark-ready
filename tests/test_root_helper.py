@@ -268,3 +268,49 @@ def test_cpu_energy_holds_an_exclusive_lock(tmp_path, powercap):
     r = run_energy(tmp_path, "cpu-energy", now_ns=99_000_000_000)
     holder.wait()
     assert r.returncode == 0 and time.monotonic() - t0 >= 0.5
+
+
+# swappiness ---------------------------------------------------------------------------------
+def run_swappiness(tmp_path, *args, start="60"):
+    f = tmp_path / "swappiness"
+    f.write_text(start + "\n")
+    script = f'source "{HELPER}"; SWAPPINESS="{f}"; main "$@"'
+    r = subprocess.run(["bash", "-c", script, "helper", *args], capture_output=True,
+                       text=True)
+    return r, f.read_text().strip()
+
+
+@pytest.mark.parametrize("value", ["0", "10", "100", "200"])
+def test_swappiness_sets_the_value(tmp_path, value):
+    r, now = run_swappiness(tmp_path, "swappiness", value)
+    assert r.returncode == 0, r.stderr
+    assert now == value and r.stdout.strip() == f"swappiness: 60 -> {value}"
+
+
+@pytest.mark.parametrize("args", [["swappiness"], ["swappiness", "201"],
+                                  ["swappiness", "-1"], ["swappiness", "1e2"],
+                                  ["swappiness", "010"], ["swappiness", ""],
+                                  ["swappiness", "10", "20"], ["swappiness", "10;id"]])
+def test_swappiness_rejects_anything_else(tmp_path, args):
+    r, now = run_swappiness(tmp_path, *args)
+    assert r.returncode == 2 and now == "60" and r.stdout == ""
+
+
+def test_status_shows_swappiness(tmp_path):
+    f = tmp_path / "swappiness"
+    f.write_text("10\n")
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "nvidia-smi").write_text("#!/bin/sh\necho 210, 2100, 0x1\n")
+    (bin_ / "nvidia-smi").chmod(0o755)
+    script = (f'source "{HELPER}"; SWAPPINESS="{f}"; PATH="{bin_}:$PATH"; '
+              f'NO_TURBO=/nonexistent; main status')
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert r.returncode == 0 and "swappiness=10" in r.stdout.splitlines()
+
+
+def test_sudoers_example_allows_swappiness():
+    text = open(os.path.join(os.path.dirname(HELPER), "sudoers.example")).read()
+    lines = [x for x in text.splitlines() if "swappiness" in x and not x.startswith("#")]
+    assert len(lines) == 1
+    assert "/usr/local/sbin/bench-root-helper swappiness *" in lines[0]
