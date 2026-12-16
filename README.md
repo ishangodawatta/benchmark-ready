@@ -148,8 +148,8 @@ fails or is refused, the session ends before measuring.
 GPU clock lock, CPU turbo-off, the swap reset and reading CPU energy need root.
 [root/bench-root-helper](root/bench-root-helper) accepts six verbs and validates their
 arguments; [root/sudoers.example](root/sudoers.example) allows exactly those. Without the
-helper, a plan that asks for a toggle, a swap reset or required CPU energy fails closed. `swap-reset` takes no
-arguments, refuses unless `MemAvailable` is at least the swap in use plus the largest of
+helper, a plan that asks for a toggle, a swap reset or required CPU energy fails closed.
+`swap-reset` takes no arguments, refuses unless `MemAvailable` is at least the swap in use plus the largest of
 4 GiB, 10% of `MemTotal` and 25% of the swap in use, runs `timeout 600 swapoff -a` and then
 always `swapon -a`, exits non-zero if either failed, and prints one line. Meanwhile it
 ignores HUP, INT, TERM, QUIT, TSTP, TTIN and TTOU (a signal passed on by sudo cannot end
