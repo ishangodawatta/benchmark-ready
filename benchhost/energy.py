@@ -97,14 +97,17 @@ def window(before: dict, after: dict) -> dict:
 
 
 def power_points(samples: list[dict]) -> list[tuple[float, float]]:
-    """(monotonic time, GPU watts) from the sampler's records; samples without a monotonic
-    time or a power reading are left out (the wall-clock `t` is never used)."""
-    pts = []
+    """(monotonic time, GPU watts) from the sampler's records, timed when the GPU reading
+    was taken (`gpu_mono`; older records only have the write time `mono`). A reading
+    repeated in several records counts once. Samples without a monotonic time or a power
+    reading are left out (the wall-clock `t` is never used)."""
+    pts = {}
     for s in samples:
-        t, w = s.get("mono"), (s.get("gpu") or {}).get("power_draw")
+        t = s.get("gpu_mono") if s.get("gpu_mono") is not None else s.get("mono")
+        w = (s.get("gpu") or {}).get("power_draw")
         if isinstance(t, (int, float)) and isinstance(w, (int, float)):
-            pts.append((float(t), float(w)))
-    return sorted(pts)
+            pts.setdefault(float(t), float(w))
+    return sorted(pts.items())
 
 
 def integrate(pts: list[tuple[float, float]], start: float, end: float) -> float | None:

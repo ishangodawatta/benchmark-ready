@@ -73,8 +73,9 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   (with `cpu_warning` if a package's subzones add up to more than the package). Where the
   driver lacks the NVML field (550 on this laptop), `gpu_j_sampled` estimates GPU energy
   from the 1 Hz power samples, integrated over exactly the window between the two readings
-  (both on the monotonic clock; power is interpolated at the edges and the last reading
-  held to the end). The aggregate and public summary give joules per request
+  (both on the monotonic clock; each power sample is timed when `nvidia-smi` delivered
+  it, not when the record was written; power is interpolated at the edges and the last
+  reading held to the end). The aggregate and public summary give joules per request
   (`cpu_j_per_request`, `gpu_j_per_request`, `gpu_sampled_j_per_request`) beside the tokens
   each request covers (`prompt_tokens_per_request`, `generated_tokens_per_request`): the
   window is mostly prompt processing, so it is never divided by generated tokens alone.
