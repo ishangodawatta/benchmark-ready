@@ -45,6 +45,8 @@ class FakeMachine(Host):
         self.sudo_result: Result | None = None  # e.g. sudo refusing without a password
         self.cpu_temp = 50.0
         self.fans = [2000.0, 2100.0]
+        self.ldd_out = ""  # what `ldd` prints
+        self.envs: list[tuple[list[str], dict | None]] = []  # (argv, extra env) per run
         self.write("/proc/sys/kernel/random/boot_id", BOOT + "\n")
         self.set_cpu(total=1000, idle=990)
         for top in ("/system.slice", "/user.slice", "/init.scope"):
@@ -285,8 +287,10 @@ class FakeMachine(Host):
         return Result(0, "| NVIDIA-SMI 550 Driver Version: 550 CUDA Version: 12.4 |\n")
 
     # dispatcher -----------------------------------------------------------------------------
-    def run(self, argv: list[str], timeout: float = 60, stdin=None) -> Result:
+    def run(self, argv: list[str], timeout: float = 60, stdin=None,
+            env: dict | None = None) -> Result:
         self.calls.append(list(argv))
+        self.envs.append((list(argv), env))
         cmd = argv[0]
         if cmd == "docker":
             return self._docker(argv[1:])
@@ -352,7 +356,9 @@ class FakeMachine(Host):
                 return Result(1, "", "fincore failed")
             size = 1000
             return Result(0, f"{int(size * self.residency)} {size}\n")
-        if cmd in ("git", "ldd"):
+        if cmd == "ldd":
+            return Result(0, self.ldd_out)
+        if cmd == "git":
             return Result(0, "")
         return Result(127, "", f"fake: unknown command {shlex.join(argv)}")
 

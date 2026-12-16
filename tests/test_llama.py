@@ -212,3 +212,80 @@ def test_refuses_server_with_more_than_one_slot(machine, prof, tmp_path):
     w, d = make(machine, prof, cfg(), tmp_path)
     with pytest.raises(workloads.WorkloadError, match="slots"):
         w.start(d)
+
+
+# environment and CUDA libraries ---------------------------------------------------------------
+ENV = {"LD_LIBRARY_PATH": "/opt/llama/lib"}
+
+
+def test_env_is_passed_to_the_unit_and_the_identity_calls(machine, prof, tmp_path):
+    fake_server(machine)
+    w, d = make(machine, prof, cfg(env=ENV), tmp_path)
+    assert w.ctx["frozen"]["env"] == ENV
+    w.start(d)
+    name, argv = machine.started_units[-1]
+    i = argv.index("/opt/llama-server")
+    assert "--setenv=LD_LIBRARY_PATH=/opt/llama/lib" in argv[:i], "a unit property, not argv"
+    ident = w.identity()
+    for cmd in (["ldd", "/opt/llama-server"], ["/opt/llama-server", "--version"]):
+        env = next(e for a, e in machine.envs if a == cmd)
+        assert env == ENV
+    assert ident["env"] == ENV  # private: paths, not secrets
+
+
+@pytest.mark.parametrize("env,msg", [
+    ({"BAD KEY": "x"}, "env"),
+    ({"1X": "x"}, "env"),
+    ({"X": 1}, "string"),
+    ({"X": "a\nb"}, "newline"),
+    (["X=1"], "table"),
+])
+def test_env_is_validated(machine, prof, env, msg):
+    w = workloads.make(machine, prof, cfg(env=env), {})
+    with pytest.raises(workloads.WorkloadError, match=msg):
+        w.prepare()
+
+
+def _libs(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, real in (("libcudart.so.12", "libcudart.so.12.4.127"),
+                       ("libcublas.so.12", "libcublas.so.12.4.5.8"),
+                       ("libcublasLt.so.12", "libcublasLt.so.12.4.5.8")):
+        (lib / real).write_bytes(b"x")
+        os.symlink(real, lib / name)
+    return lib
+
+
+def test_unresolved_cuda_library_fails_closed(machine, prof, tmp_path):
+    lib = _libs(tmp_path)
+    machine.ldd_out = (
+        "\tlinux-vdso.so.1 (0x00007fe8061b5000)\n"
+        "\tlibcudart.so.12 => not found\n"
+        f"\tlibcublas.so.12 => {lib}/libcublas.so.12 (0x00007fe8061b5000)\n"
+        "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007fe7f360c000)\n")
+    w = workloads.make(machine, prof, cfg(), {})
+    with pytest.raises(workloads.WorkloadError, match="libcudart.so.12"):
+        w.prepare()
+    w.ctx["frozen"] = {"flags": GOOD}
+    with pytest.raises(workloads.WorkloadError, match="not found"):
+        w.identity()
+
+
+def test_resolved_cuda_libraries_and_binary_hash_recorded(machine, prof, tmp_path):
+    import hashlib
+    lib = _libs(tmp_path)
+    binary = tmp_path / "bin" / "llama-server"
+    binary.parent.mkdir()
+    binary.write_bytes(b"fake server")
+    machine.ldd_out = "".join(
+        f"\t{n} => {lib}/{n} (0x00007fe8061b5000)\n"
+        for n in ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12"))
+    w, d = make(machine, prof, cfg(binary=str(binary)), tmp_path)
+    ident = w.identity()
+    assert ident["cuda_libs"] == {"libcudart.so.12": "libcudart.so.12.4.127",
+                                  "libcublas.so.12": "libcublas.so.12.4.5.8",
+                                  "libcublasLt.so.12": "libcublasLt.so.12.4.5.8"}
+    assert "not" not in ident["cuda_libs"]
+    assert ident["binary_sha256"] == hashlib.sha256(b"fake server").hexdigest()
+    assert ident["cuda_build"] is True

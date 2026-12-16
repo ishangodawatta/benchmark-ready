@@ -569,7 +569,7 @@ def test_llama_flags_must_be_frozen(machine, prof):
                               "-np", "1"]
     assert workloads.make(machine, prof, cfg, {}).prepare() == {
         "flags": ["--fit", "off", "-ngl", "99", "--n-cpu-moe", "20", "-c", "4096", "-np", "1"],
-        "n_ctx": 4096, "n_parallel": 1}
+        "n_ctx": 4096, "n_parallel": 1, "env": {}}
 
 
 def test_launch_refused_whilst_held_leaves_nothing(machine, prof, tmp_path):
@@ -888,3 +888,14 @@ def test_plan_swap_reset_must_be_boolean():
     with pytest.raises(plan.PlanError, match="swap_reset"):
         plan.validate({"session": {"purpose": "test", "swap_reset": "yes"},
                        "config": [{"id": "a", "workload": "dry-sleep"}]})
+
+
+def test_manifest_records_each_configurations_environment(machine, prof, tmp_path):
+    ticking(machine)
+    plan = PLAN.replace('params = { seconds = 2 }',
+                        'params = { seconds = 2, env = { LD_LIBRARY_PATH = "/opt/b/lib" } }')
+    sdir = make_session(prof, tmp_path, plan)
+    assert drive(machine, prof, sdir) == 0
+    man = next(r for r in read_jsonl(os.path.join(sdir, "journal.jsonl"))
+               if r["kind"] == "manifest")
+    assert man["workload_env"] == {"sleep": {"LD_LIBRARY_PATH": "/opt/b/lib"}}
