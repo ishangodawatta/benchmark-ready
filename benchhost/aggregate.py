@@ -159,7 +159,7 @@ PUB_GPU = ("name", "driver_version", "power_limit", "enforced_power_limit",
 PUB_MODEL = ("repo", "commit", "relative", "sha256", "sha256_method", "size")
 # Build options that tell two builds apart; values holding a path are never published.
 PUB_BUILD = ("CMAKE_CUDA_COMPILER_VERSION", "CMAKE_CUDA_ARCHITECTURES")
-SHA256_METHODS = ("hf-blob-link", "hashed")
+SHA256_METHODS = ("hf-cache-link", "hashed")
 
 
 def _public_build(opts: dict | None) -> dict | None:
@@ -253,7 +253,8 @@ def publish_blockers(agg: dict, purpose: str | None, harness: dict) -> list[str]
 
 def identity_blockers(ident: dict | None) -> list[str]:
     """Why a llama-server identity cannot back a published figure: every model file's
-    sha256 verified by a known method, the server binary's sha256, and for a CUDA build
+    sha256 with a known method (read from the cache link, which is not checked against the
+    bytes, or hashed), the server binary's sha256, and for a CUDA build
     every CUDA library resolved."""
     if not ident:
         return ["no identity recorded"]
@@ -263,7 +264,7 @@ def identity_blockers(ident: dict | None) -> list[str]:
         why.append("no model identity")
     for m in models:
         if not m.get("sha256") or m.get("sha256_method") not in SHA256_METHODS:
-            why.append(f"model {m.get('file')} sha256 not verified")
+            why.append(f"model {m.get('file')} sha256 missing or of unknown method")
     if not ident.get("binary_sha256"):
         why.append("server binary sha256 missing")
     if ident.get("cuda_build") is None:
@@ -293,7 +294,8 @@ def markdown(agg_or_pub: dict) -> str:
         lines.append(f"## {cid} ({c['workload']})")
         for m in ident.get("model") or []:
             lines.append(f"- model: {m.get('repo')} @ {m.get('commit')} "
-                         f"{m.get('relative')} sha256 {m.get('sha256')}")
+                         f"{m.get('relative')} sha256 {m.get('sha256')} "
+                         f"({m.get('sha256_method')})")
         if ident.get("binary_sha256") or ident.get("cuda_libs"):
             libs = ", ".join(f"{v}" for v in (ident.get("cuda_libs") or {}).values())
             lines.append(f"- server: binary sha256 {ident.get('binary_sha256')}; "

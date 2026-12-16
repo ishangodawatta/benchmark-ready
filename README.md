@@ -154,7 +154,9 @@ saved after it stops, more detailed with `params.log_verbosity`), `frozen-<confi
 identity from the Hugging Face cache layout) and checked for the home directory. A model's
 sha256 comes from its snapshot entry's own link, read one step, to `models--*/blobs/<sha256>`
 (the blob may itself link into a shared store under another name, so the fully resolved
-path is not used); any other file is hashed, and `sha256_method` records which. Hashing
+path is not used); any other file is hashed. `sha256_method` says which: `hf-cache-link`
+(the name the Hugging Face cache gave the blob, not checked against the bytes) or `hashed`;
+both are accepted as identity, and the public summary carries the method. Hashing
 (models and the server binary) happens once per session at start or resume, before the first
 cool-down, and is kept in `file-sha256.json` by path, size and mtime, so a resume hashes
 only what changed; inside a slot nothing is hashed, and a file changed since then has an

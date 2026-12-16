@@ -584,7 +584,7 @@ def hf_identity(path: str, hashes: dict | None = None, allow_hash: bool = True) 
     whose file name is not this file's hash. Anything else (not a link, a target outside
     the repo's blobs, a name that is not 64 hex digits) is hashed instead, through
     `hashes` (see cached_sha256; never inside a slot). `sha256_method` says which:
-    "hf-blob-link", "hashed" or None (unknown, with a `note`)."""
+    "hf-cache-link", "hashed" or None (unknown, with a `note`)."""
     real = os.path.realpath(path)
     parts = path.split(os.sep)
     out = {"file": os.path.basename(path), "sha256": None, "sha256_method": None,
@@ -609,7 +609,7 @@ def hf_identity(path: str, hashes: dict | None = None, allow_hash: bool = True) 
         if target is not None and \
                 os.path.dirname(target) == os.path.normpath(os.path.join(repo_dir, "blobs")) \
                 and re.fullmatch(r"[0-9a-f]{64}", os.path.basename(target)):
-            out["sha256"], out["sha256_method"] = os.path.basename(target), "hf-blob-link"
+            out["sha256"], out["sha256_method"] = os.path.basename(target), "hf-cache-link"
             return out
     digest, note = cached_sha256(path, hashes, allow_hash)
     if digest is None:
