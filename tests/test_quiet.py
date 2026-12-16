@@ -500,3 +500,13 @@ def test_swap_reset_reports_sudo_refusal(machine, tmp_path):
 def test_swap_reset_without_helper_fails_closed(machine, prof):
     with pytest.raises(QuietError, match="root helper not installed"):
         Quiet(machine, prof).swap_reset()
+
+
+@pytest.mark.parametrize("loaded,match", [(["m:7b"], "Ollama has a model loaded"),
+                                          (None, "cannot tell whether Ollama")])
+def test_swap_reset_refused_whilst_ollama_may_hold_a_model(machine, tmp_path, loaded, match):
+    prof = _helper_prof(tmp_path)
+    machine.ollama = loaded
+    with pytest.raises(QuietError, match=match):
+        Quiet(machine, prof).swap_reset()
+    assert machine.helper_calls == [], "the helper is never called"

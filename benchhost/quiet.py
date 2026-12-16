@@ -360,6 +360,14 @@ class Quiet:
         swapped out earlier do not swap back in whilst measuring. Raises QuietError when
         the helper is not installed; `ok` is False when sudo or the helper refused or
         failed."""
+        # A loaded model would be forced back into RAM or fight swapoff for it; the live
+        # assistant does not use Ollama, so it must be empty, and unknown counts as loaded.
+        loaded = probe.ollama_loaded(self.host, self.prof["live"]["ollama_url"])
+        if loaded is None:
+            raise QuietError("swap reset refused: cannot tell whether Ollama has a model "
+                             "loaded")
+        if loaded:
+            raise QuietError(f"swap reset refused: Ollama has a model loaded ({loaded})")
         before = probe.meminfo(self.host)["swap_used_mib"]
         r = self._helper("swap-reset", timeout=660)  # the helper allows swapoff 600 s
         after = probe.meminfo(self.host)["swap_used_mib"]
