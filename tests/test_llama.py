@@ -322,3 +322,56 @@ def test_server_log_verbosity(machine, prof, tmp_path):
     for bad in ("4", -1, True):
         with pytest.raises(workloads.WorkloadError, match="log_verbosity"):
             workloads.make(machine, prof, cfg(log_verbosity=bad), {}).prepare()
+
+
+# CUDA build detection -------------------------------------------------------------------------
+def _build(tmp_path, backend_dir="bin", cmake=False):
+    """A build tree: bin/llama-server, optionally a ggml CUDA backend loaded at run time
+    (GGML_BACKEND_DL) and a CMakeCache.txt."""
+    root = tmp_path / "build"
+    (root / "bin").mkdir(parents=True)
+    binary = root / "bin" / "llama-server"
+    binary.write_bytes(b"server")
+    backend = None
+    if backend_dir:
+        (root / backend_dir).mkdir(exist_ok=True)
+        backend = root / backend_dir / "libggml-cuda.so"
+        backend.write_bytes(b"backend")
+    if cmake:
+        (root / "CMakeCache.txt").write_text("GGML_CUDA:BOOL=OFF\n")
+    return binary, backend
+
+
+def test_unknown_cuda_build_when_nothing_says(machine, prof, tmp_path):
+    binary, _ = _build(tmp_path, backend_dir=None)
+    w, _ = make(machine, prof, cfg(binary=str(binary)), tmp_path)
+    ident = w.identity()
+    assert ident["cuda_build"] is None and ident["cuda_libs"] == {}
+
+
+def test_cpu_build_known_from_the_cmake_cache(machine, prof, tmp_path):
+    binary, _ = _build(tmp_path, backend_dir=None, cmake=True)
+    w, _ = make(machine, prof, cfg(binary=str(binary)), tmp_path)
+    assert w.identity()["cuda_build"] is False
+
+
+@pytest.mark.parametrize("backend_dir", ["bin", "lib"])
+def test_backend_dl_cuda_libraries_resolved(machine, prof, tmp_path, backend_dir):
+    lib = _libs(tmp_path)
+    binary, backend = _build(tmp_path, backend_dir=backend_dir)
+    machine.ldd_out = {str(binary): "\tlibc.so.6 => /lib/libc.so.6 (0x1)\n",
+                       str(backend): f"\tlibcudart.so.12 => {lib}/libcudart.so.12 (0x1)\n"}
+    w, _ = make(machine, prof, cfg(binary=str(binary), env=ENV), tmp_path)
+    ident = w.identity()
+    assert ident["cuda_build"] is True
+    assert ident["cuda_libs"] == {"libggml-cuda.so": "libggml-cuda.so",
+                                  "libcudart.so.12": "libcudart.so.12.4.127"}
+    assert [e for a, e in machine.envs if a == ["ldd", str(backend)]][0] == ENV
+
+
+def test_backend_dl_with_unresolved_cuda_library_fails_closed(machine, prof, tmp_path):
+    binary, backend = _build(tmp_path)
+    machine.ldd_out = {str(backend): "\tlibcublas.so.12 => not found\n"}
+    w = workloads.make(machine, prof, cfg(binary=str(binary)), {})
+    with pytest.raises(workloads.WorkloadError, match="libcublas.so.12.*libggml-cuda.so"):
+        w.prepare()

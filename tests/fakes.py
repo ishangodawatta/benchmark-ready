@@ -362,7 +362,9 @@ class FakeMachine(Host):
         if cmd == "journalctl":
             unit = argv[argv.index("-u") + 1] if "-u" in argv else ""
             return Result(0, f"[ 1.0] {unit}: server listening\n")
-        if cmd == "ldd":
+        if cmd == "ldd":  # one output for every file, or a map of path -> output
+            if isinstance(self.ldd_out, dict):
+                return Result(0, self.ldd_out.get(argv[-1], ""))
             return Result(0, self.ldd_out)
         if cmd == "git":
             return Result(0, "")
