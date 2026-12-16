@@ -565,3 +565,18 @@ def test_swappiness_fails_closed(machine, tmp_path, prof):
     with pytest.raises(QuietError, match="swappiness"):
         q.set_swappiness("tok1", 10)
     assert ["swappiness", "10"] not in machine.helper_calls
+
+
+def test_status_and_counts_include_stopped_only_units(machine, tmp_path):
+    prof = make_profile(str(tmp_path), units={"mask_runtime": ["calendar-data.service",
+                                                               "worker.service"]})
+    machine.unit("worker.service", active=True)["user_config"] = True
+    logs = []
+    q = Quiet(machine, prof, logs.append)
+    st = q.on(owner())
+    status = q.status()
+    assert status["units_masked"] == ["calendar-data.service"]
+    assert status["units_stopped_only"] == ["worker.service"]
+    assert Quiet.unit_counts(st) == {"units_masked": 1, "units_stopped_only": 1}
+    assert any(m.startswith("on:") and "1 units masked, 1 stopped only" in m for m in logs)
+    assert q.off(token="tok1")

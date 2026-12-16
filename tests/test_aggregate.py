@@ -266,3 +266,12 @@ def test_launch_context_published(tmp_path):
     sdir = _llama_clean(tmp_path, [full_identity()] * 3)
     pub = aggregate.public(aggregate.collect(sdir), "measure")
     assert pub["configs"]["a"]["identity"]["sampling"]["seed"] == 1
+
+
+def test_public_quiet_counts_stopped_only_units(tmp_path):
+    sdir = _all_clean(tmp_path)
+    Journal(os.path.join(sdir, "journal.jsonl")).append(
+        "manifest", purpose="measure", software={"harness": {"commit": "a", "dirty": False}},
+        quiet={"containers_stopped": 2, "units_masked": 3, "units_stopped_only": 1})
+    q = aggregate.public(aggregate.collect(sdir), "measure")["quiet"]
+    assert q["background_units_masked"] == 3 and q["background_units_stopped_only"] == 1

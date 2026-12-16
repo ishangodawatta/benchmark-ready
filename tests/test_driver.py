@@ -1054,3 +1054,17 @@ def test_plan_swap_options_validated(key, value):
     with pytest.raises(plan.PlanError, match=key):
         plan.validate({"session": {"purpose": "test", key: value},
                        "config": [{"id": "a", "workload": "dry-sleep"}]})
+
+
+def test_manifest_unit_counts_match_quiet(machine, tmp_path):
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), units={"mask_runtime": ["calendar-data.service",
+                                                               "worker.service"]})
+    machine.unit("worker.service", active=True)["user_config"] = True
+    ticking(machine)
+    sdir = make_session(prof, tmp_path)
+    assert drive(machine, prof, sdir) == 0
+    man = next(r for r in read_jsonl(os.path.join(sdir, "journal.jsonl"))
+               if r["kind"] == "manifest")
+    assert man["quiet"]["units_masked"] == 1 and man["quiet"]["units_stopped_only"] == 1
+    assert man["quiet"]["units"] == ["calendar-data.service", "worker.service"]
