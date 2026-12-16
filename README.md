@@ -14,7 +14,7 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
 |---|---|
 | `probe`, `identity` | Read-only snapshot of sensors, GPU, memory, containers; software and platform identity |
 | `quiet on --max 2h [--owner-pid PID]`, `quiet off/status/check/reconcile` | Bench mode by hand. `on` needs `--max` and prints the lease token that `off` needs; a dead-man timer restores after `--max` or once the owner has gone. The owner is the calling shell unless `--owner-pid` names a longer-lived process (for example a terminal's shell when `on` runs from a script) |
-| `baseline [--seconds N]` | Idle baseline, at least 600 s, accepted only when the last third is flat |
+| `baseline [--seconds N]` | Idle baseline, at least 600 s, accepted only when the last two thirds are flat (median pairwise slope, robust to sensor jitter) |
 | `cooldown` | Wait until cool against the baseline; fails closed on missing sensors |
 | `gate [--duration S] [--wait S]` | Quiet-state check: exit 0 pass, 75 wait, 2 abort |
 | `run PLAN [--follow]`, `resume SESSION`, `stop SESSION` | A session under systemd (below) |

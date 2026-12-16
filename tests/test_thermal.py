@@ -134,17 +134,27 @@ def _noisy(rate_per_min, seed, settle=0.0, spiky=False):
     return series(121, 5, cpu, lambda i: 45.0)
 
 
+def test_noisy_flat_baselines_are_valid(prof):
+    """+-3 C of jitter on a flat package: the old least-squares fit over the last third
+    rejected about 28% of such baselines; the median slope over the last two thirds about
+    0.2% (a few in a thousand, by chance)."""
+    bad = [seed for seed in range(200)
+           if not thermal.evaluate_baseline(_noisy(0.0, seed), prof)["valid"]]
+    assert len(bad) <= 2, bad
+
+
 @pytest.mark.parametrize("seed", range(25))
-def test_noisy_flat_baseline_is_valid(prof, seed):
-    b = thermal.evaluate_baseline(_noisy(0.0, seed), prof)
+def test_spiky_flat_baseline_is_valid(prof, seed):
+    b = thermal.evaluate_baseline(_noisy(0.0, seed, spiky=True), prof)
     assert b["valid"], b["reasons"]
 
 
-@pytest.mark.parametrize("seed", range(10))
-def test_spiky_flat_and_settling_baselines_are_valid(prof, seed):
-    for s in (_noisy(0.0, seed, spiky=True), _noisy(0.0, seed, settle=5.0)):
-        b = thermal.evaluate_baseline(s, prof)
-        assert b["valid"], b["reasons"]
+def test_settling_in_the_first_third_is_allowed(prof):
+    # 8 C falling over the first two minutes, then flat with +-2 C of jitter
+    s = series(121, 5, lambda i: 53 + 8 * max(0.0, 1 - i * 5 / 120) + (2, -2, 0)[i % 3],
+               lambda i: 45.0)
+    b = thermal.evaluate_baseline(s, prof)
+    assert b["valid"], b["reasons"]
 
 
 @pytest.mark.parametrize("seed", range(25))

@@ -1,8 +1,13 @@
 """thermal: the only definition of "cool".
 
-- `baseline`: at least 600 s of idle samples in bench mode, accepted only when the last
-  third is flat (least-squares slope within a limit for CPU package and GPU) and no sample
-  is missing. Stored with a full snapshot. Never reused across boots or beyond its age.
+- `baseline`: at least 600 s of idle samples in bench mode, accepted only when the last two
+  thirds are flat and no sample is missing. Flat means the Theil-Sen slope (the median of
+  the slopes between every pair of samples) of the CPU package and of the GPU is within a
+  limit: the package sensor jumps several degrees between samples, which tips a
+  least-squares fit over a short tail, whereas the median slope follows the trend. The
+  first third is left out so the machine may still settle after bench mode starts. The
+  reference value is the median of the last third. Stored with a full snapshot. Never
+  reused across boots, beyond its age or by another session.
 - `cooldown`: fail closed. A missing value is never "cool". Passes need the rolling median
   of the CPU package within margin of the baseline, the GPU within margin and not still
   falling fast, the fans within margin, K consecutive times, and the minimum gap since the
@@ -33,6 +38,16 @@ def slope_per_min(ts: list[float], vs: list[float]) -> float | None:
     return 60.0 * sum((t - mt) * (v - mv) for t, v in zip(ts, vs)) / den
 
 
+def robust_slope_per_min(ts: list[float], vs: list[float]) -> float | None:
+    """Theil-Sen slope in units per minute: the median of the pairwise slopes, so spikes
+    and sensor jitter do not tip it. None with fewer than 3 points."""
+    if len(ts) < 3 or len(ts) != len(vs):
+        return None
+    slopes = [(vs[j] - vs[i]) / (ts[j] - ts[i])
+              for i in range(len(ts)) for j in range(i + 1, len(ts)) if ts[j] != ts[i]]
+    return 60.0 * statistics.median(slopes) if slopes else None
+
+
 def sample(host: Host, prof: dict) -> dict:
     g = probe.gpu(host, ["temperature.gpu"])
     return {"t": host.monotonic(), "cpu": probe.cpu_package_c(host, prof),
@@ -53,21 +68,22 @@ def evaluate_baseline(samples: list[dict], prof: dict, fans: bool = True) -> dic
         missing = sum(1 for s in samples if s[k] is None)
         if missing:
             reasons.append(f"{missing} missing {k} samples")
-    tail = samples[len(samples) * 2 // 3:]
+    last = samples[len(samples) * 2 // 3:]  # the reference value
+    tail = samples[len(samples) // 3:]  # judged for flatness
     rec: dict = {"samples": len(samples), "span_s": round(span, 1)}
     for k in keys:
-        vals = [s[k] for s in tail if s[k] is not None]
-        ts = [s["t"] for s in tail if s[k] is not None]
+        vals = [s[k] for s in last if s[k] is not None]
         rec[k] = statistics.median(vals) if vals else None
         rec[f"{k}_range"] = [min(vals), max(vals)] if vals else None
         if k == "fan":
             continue
-        sl = slope_per_min(ts, vals)
+        pts = [(s["t"], s[k]) for s in tail if s[k] is not None]
+        sl = robust_slope_per_min([t for t, _ in pts], [v for _, v in pts])
         rec[f"{k}_slope_per_min"] = None if sl is None else round(sl, 3)
         if sl is None:
             reasons.append(f"no {k} slope")
         elif abs(sl) > th["baseline_slope_max"]:
-            reasons.append(f"{k} not flat in the last third ({sl:+.2f} C/min, "
+            reasons.append(f"{k} not flat in the last two thirds ({sl:+.2f} C/min, "
                            f"limit {th['baseline_slope_max']})")
     rec["valid"] = not reasons
     rec["reasons"] = reasons
