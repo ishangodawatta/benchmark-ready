@@ -141,7 +141,12 @@ sha256 comes from its snapshot entry's own link, read one step, to `models--*/bl
 (the blob may itself link into a shared store under another name, so the fully resolved
 path is not used); any other file is hashed, and `sha256_method` records which. It is marked
 publishable only for a complete `measure` or `one-off` session whose every planned repeat is
-clean, run from a committed harness; otherwise it lists why not.
+clean, run from a committed harness, and, for `llama-server`, whose identity is complete and
+the same in every launch (each model file's sha256 with its method, the server binary's
+sha256 and, for a CUDA build, every CUDA library resolved); otherwise it lists why not. The
+public identity carries the binary's sha256, the CUDA libraries' resolved file names (for
+example `libcudart.so.12.4.127`) and the `GGML_*` and CUDA build options, never a path or
+the server's environment.
 
 ### Before a published sweep (owner steps)
 

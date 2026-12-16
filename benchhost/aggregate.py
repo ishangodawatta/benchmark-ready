@@ -104,9 +104,11 @@ def collect(sdir: str) -> dict:
         c["launches"].append({"slot": e["slot"], "round": res["slot"]["round"],
                               "values": per_launch(res)})
         c["identity"] = c["identity"] or res.get("identity")
+        c.setdefault("identity_fingerprints", set()).add(_fingerprint(res.get("identity")))
         c["workload"], c["toggles"], c["params"] = res["workload"], res["toggles"], \
             res.get("params")
     for c in configs.values():
+        c["identity_changed"] = len(c.pop("identity_fingerprints", set())) > 1
         keys = sorted({k for launch in c["launches"] for k in launch["values"]})
         c["figures"] = {k: summarise([launch["values"].get(k) for launch in c["launches"]])
                         for k in keys}
@@ -126,6 +128,15 @@ def collect(sdir: str) -> dict:
             "configs": configs}
 
 
+def _fingerprint(ident: dict | None) -> str:
+    """What must stay the same across a configuration's launches: binary, libraries, model
+    and flags."""
+    ident = ident or {}
+    return json.dumps([ident.get("binary_sha256"), ident.get("cuda_libs"),
+                       [m.get("sha256") for m in ident.get("model") or []],
+                       ident.get("flags"), (ident.get("identity") or None)], sort_keys=True)
+
+
 # Public allow-list ---------------------------------------------------------------------------
 PUB_SOFTWARE = ("kernel", "os", "nvidia_driver", "cuda_supported", "ollama_version")
 PUB_PLATFORM = ("cpu_model", "microcode", "bios_version", "platform_profile", "epp",
@@ -133,7 +144,17 @@ PUB_PLATFORM = ("cpu_model", "microcode", "bios_version", "platform_profile", "e
                 "thp", "swappiness", "nvidia_powerd")
 PUB_GPU = ("name", "driver_version", "power_limit", "power_default_limit", "power_max_limit",
            "persistence_mode", "vbios_version")
-PUB_MODEL = ("repo", "commit", "relative", "sha256", "size")
+PUB_MODEL = ("repo", "commit", "relative", "sha256", "sha256_method", "size")
+# Build options that tell two builds apart; values holding a path are never published.
+PUB_BUILD = ("CMAKE_CUDA_COMPILER_VERSION", "CMAKE_CUDA_ARCHITECTURES")
+SHA256_METHODS = ("hf-blob-link", "hashed")
+
+
+def _public_build(opts: dict | None) -> dict | None:
+    if opts is None:
+        return None
+    return {k: v for k, v in opts.items()
+            if (k in PUB_BUILD or k.startswith("GGML_")) and "/" not in str(v)}
 
 
 def _public_identity(ident: dict | None) -> dict | None:
@@ -144,7 +165,12 @@ def _public_identity(ident: dict | None) -> dict | None:
         out["model"] = [{k: m.get(k) for k in PUB_MODEL} for m in ident["model"]]
         out["flags"] = ident.get("flags")
         out["sampling"] = ident.get("sampling")
-        out["cuda_libs"] = ident.get("cuda_libs")
+        # Basenames of the resolved files (their names carry the full versions), never paths.
+        out["cuda_libs"] = {k: os.path.basename(str(v))
+                            for k, v in (ident.get("cuda_libs") or {}).items()}
+        out["cuda_build"] = ident.get("cuda_build")
+        out["binary_sha256"] = ident.get("binary_sha256")
+        out["build_options"] = _public_build(ident.get("build_options"))
         sv = ident.get("server_version") or ""
         out["server_version"] = " ".join(line for line in sv.splitlines()
                                          if line.startswith("version"))
@@ -196,6 +222,32 @@ def publish_blockers(agg: dict, purpose: str | None, harness: dict) -> list[str]
         n, want = len(c["launches"]), c.get("planned")
         if want is None or n != want:
             why.append(f"{cid}: {n} clean of {want} planned")
+        if c.get("workload") == "llama-server" and c["launches"]:
+            why += [f"{cid}: {w}" for w in identity_blockers(c["identity"])]
+            if c.get("identity_changed"):
+                why.append(f"{cid}: identity changed between launches")
+    return why
+
+
+def identity_blockers(ident: dict | None) -> list[str]:
+    """Why a llama-server identity cannot back a published figure: every model file's
+    sha256 verified by a known method, the server binary's sha256, and for a CUDA build
+    every CUDA library resolved."""
+    if not ident:
+        return ["no identity recorded"]
+    why = []
+    models = ident.get("model") or []
+    if not models:
+        why.append("no model identity")
+    for m in models:
+        if not m.get("sha256") or m.get("sha256_method") not in SHA256_METHODS:
+            why.append(f"model {m.get('file')} sha256 not verified")
+    if not ident.get("binary_sha256"):
+        why.append("server binary sha256 missing")
+    if ident.get("cuda_build") is None:
+        why.append("CUDA build unknown")
+    elif ident["cuda_build"] and not ident.get("cuda_libs"):
+        why.append("CUDA libraries not resolved")
     return why
 
 
@@ -220,6 +272,10 @@ def markdown(agg_or_pub: dict) -> str:
         for m in ident.get("model") or []:
             lines.append(f"- model: {m.get('repo')} @ {m.get('commit')} "
                          f"{m.get('relative')} sha256 {m.get('sha256')}")
+        if ident.get("binary_sha256") or ident.get("cuda_libs"):
+            libs = ", ".join(f"{v}" for v in (ident.get("cuda_libs") or {}).values())
+            lines.append(f"- server: binary sha256 {ident.get('binary_sha256')}; "
+                         f"CUDA libraries: {libs or 'none'}")
         if ident.get("flags"):
             lines.append(f"- flags: {' '.join(ident['flags'])}")
         if c.get("toggles"):
