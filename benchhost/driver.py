@@ -689,8 +689,10 @@ class Driver:
             result["snapshot_after"] = probe.snapshot(self.host, self.prof)
             result.update(m)
             result["energy"] = energy.window(e0, e1)
-            result["energy"]["gpu_j_sampled"] = energy.sampled_gpu_j(
-                read_jsonl(os.path.join(idir, "samples.jsonl")))
+            smp = read_jsonl(os.path.join(idir, "samples.jsonl"))
+            result["energy"]["gpu_j_sampled"] = energy.sampled_gpu_j(smp, e0["t"], e1["t"])
+            result["energy"]["gpu_sampled_phase_j"] = energy.sampled_gpu_phases(
+                smp, m.get("requests") or [])
             if s["require_cpu_energy"] and result["energy"]["cpu_package_j"] is None:
                 raise WorkloadError("CPU energy required but unavailable for this iteration")
             live_paths = {v for v in live.values() if v}

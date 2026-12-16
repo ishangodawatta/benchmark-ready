@@ -231,10 +231,12 @@ class LlamaServer(Workload):
                 "temperature": 0, "seed": 1, "ignore_eos": True}
         r = self.host.http_json(f"http://127.0.0.1:{self.port}/completion",
                                 timeout=900, body=body)
+        t_end = self.host.monotonic()  # generation ends just before the reply arrives
         t = r.get("timings") or {}
         counts = {k: t.get(k) for k in ("prompt_n", "predicted_n", "prompt_ms",
                                          "predicted_ms", "prompt_per_second",
                                          "predicted_per_second")}
+        counts["t_end"] = float(t_end)
         if counts["predicted_n"] != n_predict:
             raise WorkloadError(f"predicted_n {counts['predicted_n']} differs from the "
                                 f"plan's {n_predict}")

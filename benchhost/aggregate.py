@@ -48,20 +48,31 @@ def per_launch(result: dict) -> dict[str, float]:
         out["sw_power_cap_fraction"] = win["sw_power_cap_fraction"]
     if win.get("own_read_bytes") is not None:  # the session's own page-in whilst measuring
         out["own_read_mib"] = round(win["own_read_bytes"] / 2 ** 20, 1)
-    # Energy over the measured window, and per generated token and per request.
+    # Energy over the measured window and per request, with the tokens a request covers.
+    # The window is dominated by prompt processing, so it is never divided by generated
+    # tokens alone. Only the sampled GPU power can be split by phase (RAPL gives one CPU
+    # total per window), so only it gets per prompt token and per generated token figures.
     en = result.get("energy") or {}
     reqs = result.get("requests") or []
-    tokens = sum(r.get("predicted_n") or 0 for r in reqs)
+    if reqs:
+        for key, label in (("prompt_n", "prompt"), ("predicted_n", "generated")):
+            n = [r.get(key) for r in reqs]
+            if all(isinstance(x, (int, float)) for x in n):
+                out[f"{label}_tokens_per_request"] = statistics.fmean(n)
     for key, label in (("cpu_package_j", "cpu"), ("gpu_j", "gpu"),
                        ("gpu_j_sampled", "gpu_sampled")):
         j = en.get(key)
         if j is None:
             continue
         out[key] = j
-        if tokens:
-            out[f"{label}_j_per_token"] = j / tokens
         if reqs:
             out[f"{label}_j_per_request"] = j / len(reqs)
+    ph = en.get("gpu_sampled_phase_j") or {}
+    for key, nkey, label in (("prompt_j", "prompt_n", "prompt"),
+                             ("generated_j", "predicted_n", "generated")):
+        tokens = sum(r.get(nkey) or 0 for r in reqs)
+        if ph.get(key) is not None and tokens:
+            out[f"gpu_sampled_j_per_{label}_token"] = ph[key] / tokens
     for key in ("cpu_package_w", "gpu_w"):
         if en.get(key) is not None:
             out[key] = en[key]

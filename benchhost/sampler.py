@@ -64,6 +64,7 @@ class Sampler:
                 prev = cur
                 rec = {
                     "t": round(self.host.now(), 3),
+                    "mono": round(self.host.monotonic(), 3),  # the energy readings' clock
                     "gpu": dict(self._gpu_latest),
                     "cpu_package_c": probe.cpu_package_c(self.host, self.prof),
                     "core_mhz": probe.core_freqs_mhz(self.host),

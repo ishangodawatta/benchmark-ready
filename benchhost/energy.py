@@ -5,10 +5,13 @@ CPU: the RAPL counters are root-only on this kernel, so they come from the root 
 read-only `cpu-energy` verb. Each zone is a microjoule counter that wraps at
 `max_energy_range_uj`. GPU: NVML's total energy since the driver loaded (millijoules),
 where nvidia-smi exposes it; some drivers do not, so the 1 Hz power samples also give an
-estimate (`gpu_j_sampled`). A reading that cannot be had is null, not an error.
+estimate (`gpu_j_sampled`), which can be split between each request's prompt processing
+and generation. The readings and the samples share the monotonic clock. A reading that
+cannot be had is null, not an error.
 """
 from __future__ import annotations
 
+import bisect
 import re
 
 from . import probe
@@ -61,7 +64,8 @@ def delta_uj(before: int, after: int, max_uj: int) -> int | None:
 
 def window(before: dict, after: dict) -> dict:
     secs = max(after["t"] - before["t"], 1e-9)
-    out: dict = {"seconds": round(after["t"] - before["t"], 3), "cpu_zones": {},
+    out: dict = {"seconds": round(after["t"] - before["t"], 3),
+                 "t_start": before["t"], "t_end": after["t"], "cpu_zones": {},
                  "cpu_package_j": None, "cpu_package_w": None,
                  "gpu_j": None, "gpu_w": None}
     b, a = before.get("cpu") or {}, after.get("cpu") or {}
@@ -76,6 +80,12 @@ def window(before: dict, after: dict) -> dict:
         out["cpu_zones"][zone] = {"name": a[zone]["name"], "joules": round(j, 6)}
         if zone.count(":") == 1 and a[zone]["name"].startswith("package-"):
             pkg = (pkg or 0.0) + j
+    # Subzones are parts of their package: a sum above it means a counter is suspect.
+    over = [z for z, v in out["cpu_zones"].items() if z.count(":") == 1 and
+            sum(s["joules"] for k, s in out["cpu_zones"].items()
+                if k.startswith(z + ":")) > v["joules"] + 0.002]
+    if over:
+        out["cpu_warning"] = "subzones exceed their package in " + ", ".join(over)
     if pkg is not None:
         out["cpu_package_j"] = round(pkg, 6)
         out["cpu_package_w"] = round(pkg / secs, 3)
@@ -86,14 +96,57 @@ def window(before: dict, after: dict) -> dict:
     return out
 
 
-def sampled_gpu_j(samples: list[dict]) -> float | None:
-    """GPU energy estimated from the 1 Hz power samples: each reading held until the next
-    sample (a missing reading adds nothing)."""
-    pts = [(s["t"], (s.get("gpu") or {}).get("power_draw")) for s in samples if "t" in s]
-    if len(pts) < 2:
+def power_points(samples: list[dict]) -> list[tuple[float, float]]:
+    """(monotonic time, GPU watts) from the sampler's records; samples without a monotonic
+    time or a power reading are left out (the wall-clock `t` is never used)."""
+    pts = []
+    for s in samples:
+        t, w = s.get("mono"), (s.get("gpu") or {}).get("power_draw")
+        if isinstance(t, (int, float)) and isinstance(w, (int, float)):
+            pts.append((float(t), float(w)))
+    return sorted(pts)
+
+
+def integrate(pts: list[tuple[float, float]], start: float, end: float) -> float | None:
+    """Joules over exactly [start, end]: power is linear between samples, interpolated at
+    both edges, and held at the first or last reading beyond them."""
+    if not pts or end < start:
         return None
-    j = 0.0
-    for (t0, w), (t1, _) in zip(pts, pts[1:]):
-        if w is not None:
-            j += w * (t1 - t0)
-    return round(j, 3)
+    ts = [t for t, _ in pts]
+
+    def watts(t: float) -> float:
+        i = bisect.bisect_left(ts, t)
+        if i == 0:
+            return pts[0][1]
+        if i == len(pts):
+            return pts[-1][1]
+        (t0, w0), (t1, w1) = pts[i - 1], pts[i]
+        return w1 if t1 == t0 else w0 + (w1 - w0) * (t - t0) / (t1 - t0)
+
+    knots = [start] + [t for t in ts if start < t < end] + [end]
+    return sum((watts(a) + watts(b)) / 2 * (b - a) for a, b in zip(knots, knots[1:]))
+
+
+def sampled_gpu_j(samples: list[dict], start: float, end: float) -> float | None:
+    """GPU energy over the measured window estimated from the 1 Hz power samples."""
+    j = integrate(power_points(samples), start, end)
+    return None if j is None else round(j, 3)
+
+
+def sampled_gpu_phases(samples: list[dict], requests: list[dict]) -> dict | None:
+    """Sampled GPU energy of the requests' prompt processing and generation. Each request's
+    generation ends at its `t_end` and lasts `predicted_ms`; prompt processing lasts
+    `prompt_ms` just before it (the server's own timings). Null unless every request has
+    them. With 1 Hz samples a phase of a second or two is an estimate, not a measurement."""
+    pts = power_points(samples)
+    if not pts or not requests:
+        return None
+    prompt = gen = 0.0
+    for r in requests:
+        t_end, p_ms, g_ms = r.get("t_end"), r.get("prompt_ms"), r.get("predicted_ms")
+        if not all(isinstance(x, (int, float)) for x in (t_end, p_ms, g_ms)):
+            return None
+        g0 = t_end - g_ms / 1e3
+        prompt += integrate(pts, g0 - p_ms / 1e3, g0) or 0.0
+        gen += integrate(pts, g0, t_end) or 0.0
+    return {"prompt_j": round(prompt, 3), "generated_j": round(gen, 3)}
