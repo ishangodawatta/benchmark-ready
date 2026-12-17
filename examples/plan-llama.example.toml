@@ -14,7 +14,7 @@ gate_duration_s = 900
 iteration_budget_s = 1800
 swap_reset = true  # empty swap before the baseline (needs the root helper; fails closed)
 swap_reset_round_mib = 256  # and again before a round once more than 256 MiB are in use
-swap_reset_slot_mib = 1  # and before a retry or a slot after swap moved (README)
+swap_reset_slot_mib = 1  # and before every slot once more than 1 MiB is in use (README)
 swappiness = 10  # for the session; restored with bench mode (root helper)
 require_cpu_energy = true  # CPU energy per token is part of the result (root helper)
 

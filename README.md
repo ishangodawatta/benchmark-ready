@@ -200,18 +200,23 @@ more than N MiB are in use (same checks as above, Ollama included; a `swap-check
 helper runs, like the other root toggles, so every restore path (`quiet off`, the driver's
 ExecStopPost, the dead-man and boot recovery) puts it back, and `quiet status` lists it.
 
-Swap also moves within a round: a large model's first load pushes other processes' pages
-out, and they trickle back in (a few to a hundred pages per window) during later slots,
-retries included, until a slot reaches the retry cap. `swap_reset_slot_mib = N` empties
-swap before a slot at risk once more than N MiB are in use: the driver run's first slot, a
-retry, and the slot after one whose measured window moved swap pages (or could not tell)
-or that first launched its configuration in this run. The check and reset run before the
-slot's cool-down, gate and any re-baseline, so the reset's I/O stays outside every measured
-and idle-reference window. Each one is journalled (`swap-check` or `swap-reset`, with the
-slot, round, trigger and floor) and the reset is also in the slot's `result.json`. The plan
-fails closed without the root helper, but a reset that fails or is refused (too little
-free memory, Ollama holding a model) is only recorded: the session carries on and the
-contamination rule judges the slot as usual.
+Swap also moves within a round: a large model's load pushes other processes' pages out,
+and they trickle back in (a few to a hundred pages per window) during later slots, retries
+included, until a slot reaches the retry cap. A reset pulls the pages back into RAM, so the
+next launch can push them out again. `swap_reset_slot_mib = N` therefore checks swap before
+every slot and empties it once more than N MiB are in use. The check and reset run before
+the slot's cool-down, gate and any re-baseline, so the reset's I/O stays outside every
+measured and idle-reference window. Each check is journalled (`swap-check` or `swap-reset`,
+with the slot, round, floor and a trigger label saying why the slot was most at risk:
+`first-slot`, `retry`, `swap-moved`, `after-first-launch` or `every-slot`) and kept as
+`swap_check` in the slot's `result.json`, which also records the swap pages moved from just
+before the launch (`window.swap_pages_since_launch`, not judged). The aggregate counts
+checks, resets and failed resets. The plan fails closed without the root helper, before bench
+mode. A reset refused before swap is touched (the helper's memory check, or Ollama holding a
+model) is recorded and the session carries on, the contamination rule judging the slot as
+usual. Any other failure (sudo refusing, swapoff or swapon failing) or swap left off after a
+reset ends the session through the normal restore path; the resets at the start and between
+rounds also end it if swap is left off.
 
 ## Root toggles
 
