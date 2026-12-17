@@ -381,12 +381,14 @@ class Quiet:
                              "loaded")
         if loaded:
             raise QuietError(f"swap reset refused: Ollama has a model loaded ({loaded})")
-        before = probe.meminfo(self.host)["swap_used_mib"]
+        m0 = probe.meminfo(self.host)
         r = self._helper("swap-reset", timeout=660)  # the helper allows swapoff 600 s
-        after = probe.meminfo(self.host)["swap_used_mib"]
+        m1 = probe.meminfo(self.host)
+        before, after = m0["swap_used_mib"], m1["swap_used_mib"]
         rec = {"ok": r.ok, "rc": r.rc, "output": (r.out + r.err).strip()[-500:],
                "before_swap_used_mib": before, "after_swap_used_mib": after,
-               "at": utcnow()}
+               "before_swap_total_mib": m0["swap_total_mib"],
+               "after_swap_total_mib": m1["swap_total_mib"], "at": utcnow()}
         self.log(f"swap reset: {'ok' if r.ok else 'FAILED'}; swap in use {before} -> "
                  f"{after} MiB ({rec['output']})")
         return rec

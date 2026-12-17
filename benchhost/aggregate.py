@@ -17,6 +17,7 @@ import os
 import statistics
 import time
 
+from .driver import swap_left_off
 from .journal import CLEAN
 from .store import ensure_private_dir, read_json, read_jsonl
 
@@ -136,7 +137,20 @@ def collect(sdir: str) -> dict:
             "manifest": manifests[-1] if manifests else None,
             "manifests": len(manifests),
             "complete": any(r["kind"] == "session-end" for r in recs),
+            "swap": swap_counts(recs, manifests),
             "configs": configs}
+
+
+def swap_counts(recs: list[dict], manifests: list[dict]) -> dict:
+    """Swap checks and resets of the session: the reset at each start (in its manifest),
+    between rounds and before slots. A failed reset was not ok or left swap off (records
+    from before swap totals were kept count only by `ok`)."""
+    resets = [m["swap_reset"] for m in manifests if m.get("swap_reset")] + \
+        [r for r in recs if r["kind"] == "swap-reset"]
+    return {"checks": sum(r["kind"] == "swap-check" for r in recs), "resets": len(resets),
+            "failed_resets": sum(not r.get("ok") or ("after_swap_total_mib" in r
+                                                         and swap_left_off(r))
+                                 for r in resets)}
 
 
 def _fingerprint(ident: dict | None) -> str:
@@ -201,6 +215,7 @@ def public(agg: dict, purpose: str | None) -> dict:
     why = publish_blockers(agg, purpose, harness)
     return {
         "session": agg["session"], "purpose": purpose, "complete": agg["complete"],
+        "swap": agg.get("swap"),
         # Repeated figures (mean and spread) or a labelled one-off such as a cold start,
         # every planned repeat clean, from a committed harness.
         "publishable": not why, "not_publishable_because": why,
@@ -291,6 +306,10 @@ def markdown(agg_or_pub: dict) -> str:
     lines = [f"# Bench session {agg_or_pub['session']}", "",
              (f"Seed {agg_or_pub['seed']}, design {agg_or_pub['design']}, "
               f"complete: {agg_or_pub['complete']}."), ""]
+    sw = agg_or_pub.get("swap")
+    if sw:
+        lines += [(f"Swap: {sw['checks']} checks, {sw['resets']} resets, "
+                   f"{sw['failed_resets']} failed."), ""]
     for cid, c in agg_or_pub["configs"].items():
         ident = c.get("identity") or {}
         lines.append(f"## {cid} ({c['workload']})")

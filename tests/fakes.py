@@ -44,6 +44,7 @@ class FakeMachine(Host):
         self.rapl: list[str] = []
         self.sudo_result: Result | None = None  # e.g. sudo refusing without a password
         self.swap_reset_result: Result | None = None  # e.g. the helper refusing for memory
+        self.swap_reset_leaves_off = False  # the reset ends with no swap device on
         self.cpu_temp = 50.0
         self.fans = [2000.0, 2100.0]
         self.ldd_out = ""  # what `ldd` prints
@@ -343,8 +344,13 @@ class FakeMachine(Host):
             if argv[3:4] == ["swappiness"] and len(argv) == 5:
                 self.write("/proc/sys/vm/swappiness", argv[4] + "\n")
                 return Result(0, f"swappiness: {argv[4]}\n")
+            if argv[3:] == ["swap-reset"] and self.swap_reset_leaves_off:
+                self.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 0 kB\n"
+                           "SwapFree: 0 kB\n")
             if argv[3:] == ["swap-reset"] and self.swap_reset_result is not None:
                 return self.swap_reset_result
+            if argv[3:] == ["swap-reset"] and self.swap_reset_leaves_off:
+                return Result(0, "swap-reset: ok; swap in use 600 kB -> 0 kB\n")
             if argv[3:] == ["swap-reset"]:  # swap emptied
                 self.write("/proc/meminfo", "MemAvailable: 20000000 kB\nSwapTotal: 1000 kB\n"
                            "SwapFree: 1000 kB\n")

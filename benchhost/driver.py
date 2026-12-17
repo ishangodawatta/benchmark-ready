@@ -339,23 +339,43 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
     return reasons
 
 
-def slot_swap_trigger(slot: dict, prev: dict | None) -> str | None:
-    """Pure: why swap is checked before `slot` (and emptied above the plan's floor), or None.
+def slot_swap_trigger(slot: dict, prev: dict | None, first: bool) -> str:
+    """Pure: the label recorded with the swap check before `slot`. Swap is checked before
+    every slot (a reset pulls pages back into RAM, so any later launch can push them out
+    again); the label says why the slot was most at risk, for the audit.
 
-    `prev` describes the slot this driver run measured just before (None: `slot` is the
-    run's first): `swap_pages` moved in its measured window (None: unknown, as when the
-    workload failed mid-window) and `first_launch` (it started its configuration for the
-    first time in this run; a large model's first load pushes other processes' pages out,
-    and they trickle back in during later windows)."""
-    if prev is None:
+    `first`: no slot has been checked yet in this driver run. `prev` describes the last slot
+    this run launched (None: none yet): `swap_pages` moved in its measured window (None:
+    unknown, as when the workload failed mid-window) and `first_launch` (it started its
+    configuration for the first time in this run; a large model's first load pushes other
+    processes' pages out, and they trickle back in during later windows)."""
+    if first:
         return "first-slot"
     if slot.get("try", 0) > 0:
         return "retry"
-    if prev.get("swap_pages") is None or prev["swap_pages"] > 0:
+    if prev is not None and (prev.get("swap_pages") is None or prev["swap_pages"] > 0):
         return "swap-moved"
-    if prev.get("first_launch"):
+    if prev is not None and prev.get("first_launch"):
         return "after-first-launch"
-    return None
+    return "every-slot"
+
+
+def swap_reset_refused(rec: dict) -> bool:
+    """Pure: whether a failed swap reset was refused before swap was touched, so the session
+    may carry on: the driver's own refusal (Ollama holds a model or cannot be asked) or the
+    root helper's memory check (`die`, exit 2, "swap-reset refused"). Anything else (sudo
+    refusing, swapoff or swapon failing, a usage error) is not a clean refusal."""
+    if rec.get("ok"):
+        return False
+    if rec.get("refused"):
+        return True
+    return rec.get("rc") == 2 and "swap-reset refused" in (rec.get("output") or "")
+
+
+def swap_left_off(rec: dict) -> bool:
+    """Pure: whether swap that was on before a reset is not on (or unknown) after it."""
+    before, after = rec.get("before_swap_total_mib"), rec.get("after_swap_total_mib")
+    return (before is None or before > 0) and not after
 
 
 # The driver --------------------------------------------------------------------------------
@@ -377,8 +397,9 @@ class Driver:
         self.baseline: dict | None = None
         self.baseline_round: int | None = None
         self.swap_rec: dict | None = None
-        self.slot_swap_rec: dict | None = None  # the reset just before the current slot
-        self.prev_slot: dict | None = None  # see slot_swap_trigger
+        self.slot_swap_rec: dict | None = None  # the check just before the current slot
+        self.slot_checked = False  # a slot's swap check has run in this driver run
+        self.prev_slot: dict | None = None  # the last launched slot; see slot_swap_trigger
         self.launched: set[str] = set()  # configurations started in this driver run
         self.gpu_lock = lease.GpuLock(prof["paths"]["gpu_lock"])
 
@@ -402,6 +423,9 @@ class Driver:
         try:
             arm_deadman(self.host, self.prof, self.profile_path, self.sdir, self.token,
                         self.session)
+            if s["swap_reset_slot_mib"] is not None and not self.q.has_helper():
+                raise SessionAbort("swap_reset_slot_mib needs the root helper (root.helper "
+                                   "in the profile)")
             heartbeat(self.sdir, self.prof["gate"]["wait_max_s"] + 600, "lock and quiet")
             self.log("waiting for the GPU benchmark lock")
             if not self.gpu_lock.acquire(self.host, timeout=self.prof["gate"]["wait_max_s"],
@@ -410,9 +434,6 @@ class Driver:
             heartbeat(self.sdir, self.prof["containers"]["ci_wait_max_s"] + 900, "quiet on")
             self._enter()
             self._swappiness()
-            if s["swap_reset_slot_mib"] is not None and not self.q.has_helper():
-                raise SessionAbort("swap_reset_slot_mib needs the root helper (root.helper "
-                                   "in the profile)")
             sched = self._schedule()
             self._swap_reset()
             if self.plan["session"]["require_cpu_energy"] and \
@@ -501,6 +522,8 @@ class Driver:
         self.swap_rec = rec
         if not rec["ok"]:
             raise SessionAbort(f"swap reset failed: {rec['output']}")
+        if swap_left_off(rec):
+            raise SessionAbort(f"swap reset left swap off: {rec['output']}")
 
     def _swappiness(self) -> None:
         """With session.swappiness, lower vm.swappiness for the session (swap regrows at the
@@ -534,25 +557,30 @@ class Driver:
         self.journal.append("swap-reset", round=round_, limit_mib=limit, **rec)
         if not rec["ok"]:
             raise SessionAbort(f"swap reset before round {round_} failed: {rec['output']}")
+        if swap_left_off(rec):
+            raise SessionAbort(f"swap reset before round {round_} left swap off: "
+                               f"{rec['output']}")
 
     def _slot_swap_reset(self, slot: dict) -> None:
-        """With session.swap_reset_slot_mib, empty swap before a slot at risk of swap
-        traffic (see slot_swap_trigger) once more than that is in use. Each check or reset
-        is journalled with its slot, trigger and floor. Unlike the resets at the start and
-        between rounds, a failed or refused reset does not end the session: it is recorded
-        (journal and the slot's result) and the contamination rule judges the slot."""
+        """With session.swap_reset_slot_mib, check swap before every slot and empty it once
+        more than that is in use. Each check is journalled (`swap-check` or `swap-reset`,
+        with the slot, trigger label and floor) and kept for the slot's result. A reset
+        refused before swap was touched (swap_reset_refused) is recorded and the session
+        carries on, the contamination rule judging the slot; any other failure, or swap
+        left off, ends the session through the normal restore path."""
         self.slot_swap_rec = None
         floor = self.plan["session"]["swap_reset_slot_mib"]
         if floor is None:
             return
-        trigger = slot_swap_trigger(slot, self.prev_slot)
-        if trigger is None:
-            return
+        trigger = slot_swap_trigger(slot, self.prev_slot, not self.slot_checked)
+        self.slot_checked = True
         used = probe.meminfo(self.host)["swap_used_mib"]
         ctx = {"slot": slot["slot"], "round": slot["round"], "trigger": trigger,
                "floor_mib": floor}
         if used is not None and used <= floor:
-            self.journal.append("swap-check", swap_used_mib=round(used, 1), **ctx)
+            rec = {**ctx, "swap_used_mib": round(used, 1)}
+            self.journal.append("swap-check", **rec)
+            self.slot_swap_rec = {"action": "check", **rec}
             return
         self.log(f"slot {slot['slot']} ({trigger}): swap in use {used} MiB (floor {floor}); "
                  "resetting")
@@ -560,14 +588,20 @@ class Driver:
         try:
             rec = self.q.swap_reset()
         except QuietError as e:
-            rec = {"ok": False, "rc": None, "output": str(e), "before_swap_used_mib": used,
-                   "after_swap_used_mib": None, "at": utcnow()}
-        rec = {**ctx, **rec}
+            rec = {"ok": False, "rc": None, "output": str(e),
+                   "refused": str(e).startswith("swap reset refused"),
+                   "before_swap_used_mib": used, "after_swap_used_mib": None, "at": utcnow()}
+        rec = {**ctx, **rec, "refused": swap_reset_refused(rec)}
         self.journal.append("swap-reset", **rec)
-        self.slot_swap_rec = rec
-        if not rec["ok"]:
-            self.log(f"swap reset before slot {slot['slot']} failed; carrying on (the "
+        self.slot_swap_rec = {"action": "reset", **rec}
+        if rec["ok"] and not swap_left_off(rec):
+            return
+        if rec["refused"]:
+            self.log(f"swap reset before slot {slot['slot']} refused; carrying on (the "
                      "contamination rule judges the slot)")
+            return
+        what = "left swap off" if rec["ok"] else "failed"
+        raise SessionAbort(f"swap reset before slot {slot['slot']} {what}: {rec['output']}")
 
     def _manifest(self) -> None:
         st = self.q.state() or {}
@@ -744,7 +778,6 @@ class Driver:
         heartbeat(self.sdir, self.prof["thermal"]["timeout_s"] + self.prof["gate"]["wait_max_s"]
                   + s["iteration_budget_s"] + 600, f"slot {slot['slot']}")
         self.log(f"slot {slot['slot']}: round {slot['round']} {cfg['id']} (try {slot['try']})")
-        self.prev_slot = {"swap_pages": 0, "first_launch": False}  # nothing launched yet
         drift = self.q.reconcile(self.token)
         if drift:
             self.log(f"reconciled before the iteration: {drift}")
@@ -782,15 +815,18 @@ class Driver:
         result: dict = {"slot": slot, "config": cfg["id"], "workload": cfg["workload"],
                         "params": cfg["params"], "toggles": cfg["toggles"],
                         "frozen": self.frozen[cfg["id"]], "cool": cool, "gate": g,
-                        "swap_reset": self.slot_swap_rec,
+                        "swap_check": self.slot_swap_rec,
                         "baseline": None if self.baseline is None else {
                             k: self.baseline.get(k)
                             for k in ("session", "at", "at_epoch", "cpu", "gpu", "fan")}}
         sampler = None
         try:
             result["identity"] = w.identity()
+            # Set only once the slot launches: a gate or cool-down timeout keeps the facts
+            # of the slot before.
             self.prev_slot = {"swap_pages": None, "first_launch": cfg["id"] not in self.launched}
             self.launched.add(cfg["id"])
+            sw_launch = probe.swap_pages(self.host)
             result["launch"] = w.start(idir)
             w.warmup(int(s["warmup"]))
             live = gate.live_cgroups(self.host, self.prof)
@@ -885,6 +921,10 @@ class Driver:
                                 "kernel_cpu_s": round(act["kernel_ticks"] / hz, 3),
                                 "own_cpu_s": round(act["own_ticks"] / hz, 3),
                                 "swap_pages": window["swap_pages"],
+                                # from just before the launch: a load's swap-out, outside
+                                # the window and not judged, but on record
+                                "swap_pages_since_launch": None if sw_launch is None or
+                                sw1 is None else sw1 - sw_launch,
                                 "disk_bytes": window["disk_bytes"],
                                 "own_read_bytes": own_r, "own_write_bytes": own_w,
                                 "gpu_clock_event_bits": hex(seen_bits),

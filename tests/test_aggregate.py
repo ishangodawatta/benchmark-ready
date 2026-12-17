@@ -59,6 +59,22 @@ def _session(tmp_path):
     return str(sdir)
 
 
+def test_swap_checks_and_resets_counted(tmp_path):
+    sdir = _session(tmp_path)
+    j = Journal(os.path.join(sdir, "journal.jsonl"))
+    j.append("manifest", purpose="measure", swap_reset={"ok": True})
+    j.append("swap-check", slot=1, trigger="first-slot", swap_used_mib=0)
+    j.append("swap-reset", slot=2, trigger="swap-moved", ok=True)
+    j.append("swap-reset", round=2, ok=True, before_swap_total_mib=8, after_swap_total_mib=0)
+    j.append("swap-reset", slot=3, trigger="retry", ok=False, refused=True)
+    agg = aggregate.collect(sdir)
+    want = {"checks": 1, "resets": 4, "failed_resets": 2}
+    assert agg["swap"] == want
+    pub = aggregate.public(agg, "measure")
+    assert pub["swap"] == want
+    assert "Swap: 1 checks, 4 resets, 2 failed." in aggregate.markdown(pub)
+
+
 def test_unclean_iterations_excluded_and_counted(tmp_path):
     agg = aggregate.collect(_session(tmp_path))
     a = agg["configs"]["a"]

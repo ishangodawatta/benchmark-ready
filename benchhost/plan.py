@@ -53,9 +53,8 @@ def validate(plan: dict) -> dict:
     v = s["swap_reset_round_mib"]
     if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
         raise PlanError("session.swap_reset_round_mib must be a number of MiB, at least 0")
-    # Before a slot at risk of swap traffic (the run's first slot, a retry, or the slot after
-    # one that moved swap pages or first launched its configuration), empty swap when more
-    # than this many MiB are in use (None: never). A failed reset is recorded, not fatal.
+    # Before every slot, empty swap when more than this many MiB are in use (None: never).
+    # A reset refused before swap is touched is recorded and the session carries on.
     s.setdefault("swap_reset_slot_mib", None)
     v = s["swap_reset_slot_mib"]
     if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):

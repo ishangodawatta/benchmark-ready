@@ -194,6 +194,7 @@ def meminfo(host: Host) -> dict:
         if n is not None:
             out[k] = n / 1024.0  # MiB
     return {"mem_available_mib": out.get("MemAvailable"),
+            "swap_total_mib": out.get("SwapTotal"),
             "swap_used_mib": (out["SwapTotal"] - out["SwapFree"])
             if "SwapTotal" in out and "SwapFree" in out else None}
 
