@@ -200,6 +200,19 @@ more than N MiB are in use (same checks as above, Ollama included; a `swap-check
 helper runs, like the other root toggles, so every restore path (`quiet off`, the driver's
 ExecStopPost, the dead-man and boot recovery) puts it back, and `quiet status` lists it.
 
+Swap also moves within a round: a large model's first load pushes other processes' pages
+out, and they trickle back in (a few to a hundred pages per window) during later slots,
+retries included, until a slot reaches the retry cap. `swap_reset_slot_mib = N` empties
+swap before a slot at risk once more than N MiB are in use: the driver run's first slot, a
+retry, and the slot after one whose measured window moved swap pages (or could not tell)
+or that first launched its configuration in this run. The check and reset run before the
+slot's cool-down, gate and any re-baseline, so the reset's I/O stays outside every measured
+and idle-reference window. Each one is journalled (`swap-check` or `swap-reset`, with the
+slot, round, trigger and floor) and the reset is also in the slot's `result.json`. The plan
+fails closed without the root helper, but a reset that fails or is refused (too little
+free memory, Ollama holding a model) is only recorded: the session carries on and the
+contamination rule judges the slot as usual.
+
 ## Root toggles
 
 GPU clock lock, CPU turbo-off, the swap reset, swappiness and reading CPU energy need root.
