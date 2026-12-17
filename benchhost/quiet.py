@@ -358,9 +358,13 @@ class Quiet:
             self._event(st, "display", note="wpctl refused")
 
     # Root toggles ----------------------------------------------------------------------------
+    def has_helper(self) -> bool:
+        helper = self.prof["root"]["helper"]
+        return bool(helper) and os.path.exists(helper)
+
     def _helper(self, *args: str, timeout: float = 30):
         helper = self.prof["root"]["helper"]
-        if not helper or not os.path.exists(helper):
+        if not self.has_helper():
             raise QuietError("root helper not installed (root.helper in the profile)")
         return self.host.run(["sudo", "-n", helper, *args], timeout=timeout)
 

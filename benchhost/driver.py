@@ -339,6 +339,25 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
     return reasons
 
 
+def slot_swap_trigger(slot: dict, prev: dict | None) -> str | None:
+    """Pure: why swap is checked before `slot` (and emptied above the plan's floor), or None.
+
+    `prev` describes the slot this driver run measured just before (None: `slot` is the
+    run's first): `swap_pages` moved in its measured window (None: unknown, as when the
+    workload failed mid-window) and `first_launch` (it started its configuration for the
+    first time in this run; a large model's first load pushes other processes' pages out,
+    and they trickle back in during later windows)."""
+    if prev is None:
+        return "first-slot"
+    if slot.get("try", 0) > 0:
+        return "retry"
+    if prev.get("swap_pages") is None or prev["swap_pages"] > 0:
+        return "swap-moved"
+    if prev.get("first_launch"):
+        return "after-first-launch"
+    return None
+
+
 # The driver --------------------------------------------------------------------------------
 class Driver:
     def __init__(self, host: Host, prof: dict, profile_path: str | None, sdir: str,
@@ -358,6 +377,9 @@ class Driver:
         self.baseline: dict | None = None
         self.baseline_round: int | None = None
         self.swap_rec: dict | None = None
+        self.slot_swap_rec: dict | None = None  # the reset just before the current slot
+        self.prev_slot: dict | None = None  # see slot_swap_trigger
+        self.launched: set[str] = set()  # configurations started in this driver run
         self.gpu_lock = lease.GpuLock(prof["paths"]["gpu_lock"])
 
     def log(self, m: str) -> None:
@@ -388,6 +410,9 @@ class Driver:
             heartbeat(self.sdir, self.prof["containers"]["ci_wait_max_s"] + 900, "quiet on")
             self._enter()
             self._swappiness()
+            if s["swap_reset_slot_mib"] is not None and not self.q.has_helper():
+                raise SessionAbort("swap_reset_slot_mib needs the root helper (root.helper "
+                                   "in the profile)")
             sched = self._schedule()
             self._swap_reset()
             if self.plan["session"]["require_cpu_energy"] and \
@@ -406,6 +431,9 @@ class Driver:
                 if slot["round"] != round_:
                     round_ = slot["round"]
                     self._round_swap_reset(round_)
+                # Before any re-baseline and the slot's cool-down and gate, so the reset's
+                # I/O and CPU stay outside every measured or idle reference window.
+                self._slot_swap_reset(slot)
                 self._maybe_rebaseline(slot)
                 status = self._slot(slot)
                 rec = self.journal.append("end", slot=slot["slot"], **status)
@@ -506,6 +534,40 @@ class Driver:
         self.journal.append("swap-reset", round=round_, limit_mib=limit, **rec)
         if not rec["ok"]:
             raise SessionAbort(f"swap reset before round {round_} failed: {rec['output']}")
+
+    def _slot_swap_reset(self, slot: dict) -> None:
+        """With session.swap_reset_slot_mib, empty swap before a slot at risk of swap
+        traffic (see slot_swap_trigger) once more than that is in use. Each check or reset
+        is journalled with its slot, trigger and floor. Unlike the resets at the start and
+        between rounds, a failed or refused reset does not end the session: it is recorded
+        (journal and the slot's result) and the contamination rule judges the slot."""
+        self.slot_swap_rec = None
+        floor = self.plan["session"]["swap_reset_slot_mib"]
+        if floor is None:
+            return
+        trigger = slot_swap_trigger(slot, self.prev_slot)
+        if trigger is None:
+            return
+        used = probe.meminfo(self.host)["swap_used_mib"]
+        ctx = {"slot": slot["slot"], "round": slot["round"], "trigger": trigger,
+               "floor_mib": floor}
+        if used is not None and used <= floor:
+            self.journal.append("swap-check", swap_used_mib=round(used, 1), **ctx)
+            return
+        self.log(f"slot {slot['slot']} ({trigger}): swap in use {used} MiB (floor {floor}); "
+                 "resetting")
+        heartbeat(self.sdir, 900, "swap reset")
+        try:
+            rec = self.q.swap_reset()
+        except QuietError as e:
+            rec = {"ok": False, "rc": None, "output": str(e), "before_swap_used_mib": used,
+                   "after_swap_used_mib": None, "at": utcnow()}
+        rec = {**ctx, **rec}
+        self.journal.append("swap-reset", **rec)
+        self.slot_swap_rec = rec
+        if not rec["ok"]:
+            self.log(f"swap reset before slot {slot['slot']} failed; carrying on (the "
+                     "contamination rule judges the slot)")
 
     def _manifest(self) -> None:
         st = self.q.state() or {}
@@ -682,6 +744,7 @@ class Driver:
         heartbeat(self.sdir, self.prof["thermal"]["timeout_s"] + self.prof["gate"]["wait_max_s"]
                   + s["iteration_budget_s"] + 600, f"slot {slot['slot']}")
         self.log(f"slot {slot['slot']}: round {slot['round']} {cfg['id']} (try {slot['try']})")
+        self.prev_slot = {"swap_pages": 0, "first_launch": False}  # nothing launched yet
         drift = self.q.reconcile(self.token)
         if drift:
             self.log(f"reconciled before the iteration: {drift}")
@@ -719,12 +782,15 @@ class Driver:
         result: dict = {"slot": slot, "config": cfg["id"], "workload": cfg["workload"],
                         "params": cfg["params"], "toggles": cfg["toggles"],
                         "frozen": self.frozen[cfg["id"]], "cool": cool, "gate": g,
+                        "swap_reset": self.slot_swap_rec,
                         "baseline": None if self.baseline is None else {
                             k: self.baseline.get(k)
                             for k in ("session", "at", "at_epoch", "cpu", "gpu", "fan")}}
         sampler = None
         try:
             result["identity"] = w.identity()
+            self.prev_slot = {"swap_pages": None, "first_launch": cfg["id"] not in self.launched}
+            self.launched.add(cfg["id"])
             result["launch"] = w.start(idir)
             w.warmup(int(s["warmup"]))
             live = gate.live_cgroups(self.host, self.prof)
@@ -795,6 +861,7 @@ class Driver:
                       "swap_pages": None if sw0 is None or sw1 is None else sw1 - sw0,
                       "disk_bytes": None if d0 is None or d1 is None else d1 - d0,
                       "own_disk_bytes": own_r + own_w}
+            self.prev_slot["swap_pages"] = window["swap_pages"]
             foreign, seen_bits, cap_samples, gpu_samples = [], 0, 0, 0
             for line in read_jsonl(os.path.join(idir, "samples.jsonl")):
                 for a in line.get("gpu_apps") or []:

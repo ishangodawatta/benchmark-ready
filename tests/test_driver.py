@@ -1048,12 +1048,225 @@ def test_round_swap_reset_refused_with_ollama_loaded_ends_the_session(machine, t
 
 @pytest.mark.parametrize("key,value", [("swappiness", 101), ("swappiness", "10"),
                                        ("swappiness", True), ("swap_reset_round_mib", -1),
-                                       ("swap_reset_round_mib", "100")])
+                                       ("swap_reset_round_mib", "100"),
+                                       ("swap_reset_slot_mib", -1),
+                                       ("swap_reset_slot_mib", "1"),
+                                       ("swap_reset_slot_mib", True)])
 def test_plan_swap_options_validated(key, value):
     from benchhost import plan
     with pytest.raises(plan.PlanError, match=key):
         plan.validate({"session": {"purpose": "test", key: value},
                        "config": [{"id": "a", "workload": "dry-sleep"}]})
+
+
+# Swap reset before slots -------------------------------------------------------------------
+SLOT_SWAP_PLAN = PLAN.replace('retry_cap = 1', 'retry_cap = 1\nswap_reset_slot_mib = 1')
+SWAP_TOTAL_KB = 4 * 2 ** 20
+
+
+def _swap_used_kb(machine):
+    info = dict(line.split(":", 1) for line in machine.read("/proc/meminfo").splitlines())
+    return int(info["SwapTotal"].split()[0]) - int(info["SwapFree"].split()[0])
+
+
+def _set_swap_used_kb(machine, used):
+    machine.write("/proc/meminfo", f"MemAvailable: 20000000 kB\nSwapTotal: {SWAP_TOTAL_KB} kB\n"
+                  f"SwapFree: {SWAP_TOTAL_KB - used} kB\n")
+
+
+def _load_then_trickle(machine, monkeypatch, load_mib=500, pages=12):
+    """The run's first workload start (a large model load) pushes `load_mib` MiB of other
+    processes' pages out to swap before the measured window. From then on, whilst anything
+    is in swap, every measured window sees `pages` pages swap back in, as observed on the
+    bench host (3, 4, 12, 64, 125 pages per run)."""
+    _set_swap_used_kb(machine, 0)
+    state = {"loaded": False}
+    real_start = workloads.Workload.start
+
+    def start(self, idir):
+        if not state["loaded"]:
+            state["loaded"] = True
+            _set_swap_used_kb(machine, _swap_used_kb(machine) + load_mib * 1024)
+        return real_start(self, idir)
+    monkeypatch.setattr(workloads.Workload, "start", start)
+    for cls in (workloads.DrySleep, workloads.DryCpu):
+        def measure(self, _real=cls.measure):
+            if _swap_used_kb(machine) > 0:
+                vm = dict(x.split() for x in machine.read("/proc/vmstat").splitlines())
+                machine.write("/proc/vmstat", f"pswpin {int(vm['pswpin']) + pages}\n"
+                              f"pswpout {vm['pswpout']}\n")
+            return _real(self)
+        monkeypatch.setattr(cls, "measure", measure)
+
+
+def _ends(sdir):
+    return [r for r in read_jsonl(os.path.join(sdir, "journal.jsonl")) if r["kind"] == "end"]
+
+
+def test_in_round_swap_trickle_exhausts_retries_without_slot_reset(machine, tmp_path,
+                                                                  monkeypatch):
+    """The failure seen on the bench host: after the first load, the trickle of pages
+    swapping back in contaminates the retries too and every slot reaches the retry cap."""
+    prof = _helper_profile(tmp_path)
+    ticking(machine)
+    _load_then_trickle(machine, monkeypatch)
+    sdir = make_session(prof, tmp_path, PLAN)
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    assert sum(r["kind"] == "dropped" for r in recs) == 4
+    assert not any(e["status"] == "clean" for e in _ends(sdir))
+
+
+def test_slot_swap_reset_stops_the_trickle_before_retries(machine, tmp_path, monkeypatch):
+    prof = _helper_profile(tmp_path)
+    ticking(machine)
+    _load_then_trickle(machine, monkeypatch)
+    sdir = make_session(prof, tmp_path, SLOT_SWAP_PLAN)
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    ends = _ends(sdir)
+    # Only the slot whose own start swapped pages out is contaminated; its retry is clean.
+    assert [e["status"] for e in ends].count("contaminated") == 1
+    assert not any(r["kind"] == "dropped" for r in recs)
+    resets = [r for r in recs if r["kind"] == "swap-reset"]
+    assert len(resets) == 1
+    r = resets[0]
+    assert r["ok"] is True and r["slot"] == 2 and r["trigger"] == "swap-moved"
+    assert r["floor_mib"] == 1 and r["before_swap_used_mib"] >= 500
+    # auditable from the iteration it preceded, too
+    end2 = next(e for e in ends if e["slot"] == 2)
+    res = json.load(open(os.path.join(sdir, "iterations", end2["dir"], "result.json")))
+    assert res["swap_reset"]["ok"] is True and res["swap_reset"]["trigger"] == "swap-moved"
+    # the first slot of the run was checked, with nothing in swap yet
+    first = next(r for r in recs if r["kind"] == "swap-check")
+    assert first["slot"] == 1 and first["trigger"] == "first-slot"
+    assert first["swap_used_mib"] == 0
+    assert Quiet(machine, prof).state() is None
+
+
+def test_slot_swap_reset_before_a_retry(machine, tmp_path, monkeypatch):
+    """Swap that grew without moving pages in a window is emptied before the retry."""
+    prof = _helper_profile(tmp_path)
+    ticking(machine)
+    _set_swap_used_kb(machine, 0)
+    plan = SLOT_SWAP_PLAN.replace("rounds = 2", "rounds = 1").split("[[config]]")
+    plan = plan[0] + "[[config]]" + plan[2]  # dry-cpu only
+    real = workloads.DryCpu.measure
+    calls = {"n": 0}
+
+    def measure(self):
+        calls["n"] += 1
+        if calls["n"] == 1:  # Ollama woke up, and swap grew 50 MiB without a page moving
+            machine.set_cgroup_cpu("/system.slice/ollama.service", 55)
+            _set_swap_used_kb(machine, 50 * 1024)
+        return real(self)
+    monkeypatch.setattr(workloads.DryCpu, "measure", measure)
+    sdir = make_session(prof, tmp_path, plan)
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    assert [e["status"] for e in _ends(sdir)] == ["contaminated", "clean"]
+    resets = [r for r in recs if r["kind"] == "swap-reset"]
+    assert len(resets) == 1 and resets[0]["trigger"] == "retry" and resets[0]["slot"] == 2
+    kinds = [(r["kind"], r.get("slot")) for r in recs if r["kind"] in ("start", "swap-reset")]
+    assert kinds == [("start", 1), ("swap-reset", 2), ("start", 2)]
+
+
+def test_slot_swap_reset_precedes_the_cool_down(machine, tmp_path, monkeypatch):
+    """The reset's I/O never falls between a cool-down (or baseline) and its measurement."""
+    from benchhost import thermal
+    prof = _helper_profile(tmp_path)
+    ticking(machine)
+    _load_then_trickle(machine, monkeypatch)
+    events = []
+    real_cool, real_base, real_reset = thermal.cooldown, thermal.baseline, Quiet.swap_reset
+    real_measure = {c: c.measure for c in (workloads.DrySleep,)}
+
+    def cool(*a, **k):
+        events.append("cool")
+        return real_cool(*a, **k)
+
+    def base(*a, **k):
+        events.append("baseline")
+        return real_base(*a, **k)
+
+    def reset(self):
+        events.append("reset")
+        return real_reset(self)
+
+    def measure(self):
+        events.append("measure")
+        return real_measure[workloads.DrySleep](self)
+    monkeypatch.setattr(thermal, "cooldown", cool)
+    monkeypatch.setattr(thermal, "baseline", base)
+    monkeypatch.setattr(Quiet, "swap_reset", reset)
+    monkeypatch.setattr(workloads.DrySleep, "measure", measure)
+    sdir = make_session(prof, tmp_path, THERMAL_PLAN.replace(
+        "warmup = 0", "warmup = 0\nswap_reset_slot_mib = 1"))
+    assert drive(machine, prof, sdir) == 0
+    assert "reset" in events
+    for i, e in enumerate(events):
+        if e == "reset":
+            assert events[i + 1] == "cool", events
+    # between any cool-down and the measurement that follows it, no reset
+    for i, e in enumerate(events):
+        if e == "measure":
+            last_cool = max(j for j in range(i) if events[j] == "cool")
+            assert "reset" not in events[last_cool:i], events
+
+
+@pytest.mark.parametrize("how", ["refused", "unavailable"])
+def test_failed_slot_swap_reset_is_recorded_and_the_session_carries_on(machine, tmp_path,
+                                                                       monkeypatch, how):
+    from benchhost.hostio import Result
+    from benchhost.quiet import QuietError
+    prof = _helper_profile(tmp_path)
+    machine.write("/proc/sys/vm/swappiness", "60\n")
+    ticking(machine)
+    _load_then_trickle(machine, monkeypatch)
+    if how == "refused":
+        machine.swap_reset_result = Result(1, "", "swap-reset: refused: MemAvailable too low")
+    else:
+        def refuse(self):
+            raise QuietError("swap reset refused: Ollama has a model loaded (m)")
+        monkeypatch.setattr(Quiet, "swap_reset", refuse)
+    sdir = make_session(prof, tmp_path, SLOT_SWAP_PLAN.replace(
+        "swap_reset_slot_mib = 1", "swap_reset_slot_mib = 1\nswappiness = 10"))
+    assert drive(machine, prof, sdir) == 0
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    resets = [r for r in recs if r["kind"] == "swap-reset"]
+    assert resets and all(r["ok"] is False for r in resets)
+    assert all(r["trigger"] and r["slot"] for r in resets)
+    what = "MemAvailable too low" if how == "refused" else "Ollama has a model loaded"
+    assert what in resets[0]["output"]
+    # the contamination rule still judges every slot: none of the trickle counts as clean
+    assert not any(e["status"] == "clean" for e in _ends(sdir))
+    assert any(r["kind"] == "session-end" for r in recs)
+    assert machine.read("/proc/sys/vm/swappiness").strip() == "60"
+    assert Quiet(machine, prof).state() is None
+
+
+def test_slot_swap_reset_without_the_helper_fails_closed(machine, prof, tmp_path):
+    ticking(machine)
+    sdir = make_session(prof, tmp_path, SLOT_SWAP_PLAN)
+    assert drive(machine, prof, sdir) == 1
+    recs = read_jsonl(os.path.join(sdir, "journal.jsonl"))
+    ab = next(r for r in recs if r["kind"] == "aborted")
+    assert "swap_reset_slot_mib" in ab["error"] and "helper" in ab["error"]
+    assert not any(r["kind"] == "start" for r in recs), "nothing measured"
+    assert Quiet(machine, prof).state() is None
+
+
+@pytest.mark.parametrize("slot,prev,want", [
+    ({"try": 0}, None, "first-slot"),
+    ({"try": 1}, None, "first-slot"),
+    ({"try": 1}, {"swap_pages": 0, "first_launch": True}, "retry"),
+    ({"try": 0}, {"swap_pages": 3, "first_launch": True}, "swap-moved"),
+    ({"try": 0}, {"swap_pages": None, "first_launch": False}, "swap-moved"),
+    ({"try": 0}, {"swap_pages": 0, "first_launch": True}, "after-first-launch"),
+    ({"try": 0}, {"swap_pages": 0, "first_launch": False}, None),
+])
+def test_slot_swap_trigger(slot, prev, want):
+    assert driver.slot_swap_trigger(slot, prev) == want
 
 
 def test_manifest_unit_counts_match_quiet(machine, tmp_path):
