@@ -196,6 +196,8 @@ def public(agg: dict, purpose: str | None) -> dict:
         "software": {k: sw.get(k) for k in PUB_SOFTWARE},
         "platform": {k: (m.get("platform") or {}).get(k) for k in PUB_PLATFORM},
         "gpu": {k: (m.get("gpu") or {}).get(k) for k in PUB_GPU},
+        # Limits (W) and nvidia-powerd state; null for a session from before they were kept.
+        "gpu_power": m.get("gpu_power"),
         "quiet": {"background_containers_stopped": (m.get("quiet") or {}).get(
                       "containers_stopped"),
                   "background_units_masked": (m.get("quiet") or {}).get("units_masked"),

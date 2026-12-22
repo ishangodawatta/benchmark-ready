@@ -63,6 +63,18 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
         add(ABORT, f"not on mains power ({plat['ac_online']})")
     if g["power_profile"] and plat["power_profile"] != g["power_profile"]:
         add(ABORT, f"power profile is {plat['power_profile']}, want {g['power_profile']}")
+    # Dynamic Boost changes the GPU's power limit: a run compares only with runs in the same
+    # state. Recorded always; judged unless the profile says "any".
+    powerd = probe.nvidia_powerd(host)
+    want = g["nvidia_powerd"]
+    if want != "any":
+        now = powerd["active_state"]
+        if now is None:
+            add(WAIT, "cannot read the state of nvidia-powerd")
+        elif now in ("activating", "deactivating", "reloading"):
+            add(WAIT, f"nvidia-powerd is {now}")
+        elif (now == "active") != (want == "active"):
+            add(ABORT, f"nvidia-powerd is {now} ({powerd['load_state']}), want {want}")
 
     # Timers due within the iteration.
     tm = probe.timers(host)
@@ -185,6 +197,7 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
         "live_cpu_pct": live_pct, "swap_pages": swap, "gpu": gp, "gpu_apps": apps,
         "cpu_package_c": cpu_c, "fans_rpm": probe.fans_rpm(host, prof),
         "ac_online": plat["ac_online"], "power_profile": plat["power_profile"],
+        "nvidia_powerd": powerd,
     }
 
 

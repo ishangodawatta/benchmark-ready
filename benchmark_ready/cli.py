@@ -113,7 +113,8 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
         elif args.cmd == "identity":
             repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             out({"software": identity.software(host, prof, repo),
-                 "platform": probe.platform(host), "gpu": probe.gpu(host)})
+                 "platform": probe.platform(host), "gpu": probe.gpu(host),
+                 "gpu_power": identity.gpu_power(host)})
         elif args.cmd == "quiet":
             return _quiet(host, prof, q, args, out)
         elif args.cmd == "gate":

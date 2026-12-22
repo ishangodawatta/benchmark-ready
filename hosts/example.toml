@@ -53,6 +53,9 @@ max_proc_cpu_pct = 5.0
 vram_tolerance_mib = 64
 require_ac = true
 power_profile = "performance"
+# nvidia-powerd (Dynamic Boost) moves power between CPU and GPU, changing the GPU power limit:
+# "active", "inactive" (not running, installed or not) or "any" (recorded, not checked).
+nvidia_powerd = "any"
 forbidden_comm = ["apt", "apt-get", "dpkg", "unattended-upgr", "gnome-software"]
 timer_margin_s = 60
 max_swap_pages = 0                           # swap pages in+out allowed per gate sample

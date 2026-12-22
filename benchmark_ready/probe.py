@@ -405,6 +405,17 @@ def _unit_active(host: Host, unit: str) -> str | None:
     return r.out.strip() or None if r.ok else None
 
 
+NVIDIA_POWERD = "nvidia-powerd.service"
+
+
+def nvidia_powerd(host: Host) -> dict:
+    """State of NVIDIA's Dynamic Boost daemon (a system unit): `active_state` (active,
+    inactive, failed...) and `load_state` (loaded, or not-found when it is not installed);
+    both null when systemd cannot be asked."""
+    s = unit_state(host, NVIDIA_POWERD, user=False)
+    return {"active_state": s["ActiveState"], "load_state": s["LoadState"]}
+
+
 def platform(host: Host) -> dict:
     cpuinfo = host.read("/proc/cpuinfo") or ""
     model = re.search(r"^model name\s*:\s*(.+)$", cpuinfo, re.MULTILINE)
@@ -489,4 +500,5 @@ def snapshot(host: Host, prof: dict) -> dict:
         "containers_running": None if cs is None else sorted(
             c["name"] for c in cs if c["running"]),
         "ollama_loaded": ollama_loaded(host, prof["live"]["ollama_url"]),
+        "nvidia_powerd": nvidia_powerd(host),
     }

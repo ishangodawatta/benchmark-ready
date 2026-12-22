@@ -76,3 +76,17 @@ def git_revision(host: Host, d: str) -> dict | None:
         return None
     dirty = host.run(["git", "-C", d, "status", "--porcelain", "--", "."], timeout=10)
     return {"commit": r.out.strip(), "dirty": bool(dirty.out.strip()) if dirty.ok else None}
+
+
+GPU_POWER_FIELDS = ["power.limit", "enforced.power.limit", "power.default_limit",
+                    "power.min_limit", "power.max_limit"]
+
+
+def gpu_power(host: Host) -> dict:
+    """The GPU's power limits (W) and the state of nvidia-powerd, which moves power between
+    CPU and GPU (Dynamic Boost): figures compare only between runs with the same limits.
+    `enforced_power_limit` is the cap that applies; `power_limit` is N/A on some laptops.
+    Queried on their own, so a field an old driver lacks nulls only these."""
+    out = probe.gpu(host, GPU_POWER_FIELDS)
+    out["nvidia_powerd"] = probe.nvidia_powerd(host)
+    return out

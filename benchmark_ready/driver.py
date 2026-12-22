@@ -189,6 +189,8 @@ class Driver:
             "purpose": self.plan["session"]["purpose"],
             "software": identity.software(self.host, self.prof, repo),
             "platform": probe.platform(self.host), "gpu": g,
+            # The power limits and Dynamic Boost state the session ran with.
+            "gpu_power": identity.gpu_power(self.host),
             "vram_free_reference_mib": self.vram_ref,
             "quiet": {"containers_stopped": len([c for c in st.get("containers", [])
                                                  if c["stopped"]]),

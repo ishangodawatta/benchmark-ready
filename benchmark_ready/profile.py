@@ -68,6 +68,10 @@ DEFAULTS: dict = {
         "vram_tolerance_mib": 64,
         "require_ac": True,
         "power_profile": "performance",
+        # Expected state of nvidia-powerd (NVIDIA Dynamic Boost, which moves power between
+        # CPU and GPU and so changes the GPU's power limit): "active", "inactive" (not
+        # running, installed or not) or "any" (not checked; the state is still recorded).
+        "nvidia_powerd": "any",
         # Processes that must not exist during a measurement (downloads, package managers).
         "forbidden_comm": [],
         "timer_margin_s": 60,
@@ -138,6 +142,9 @@ DEFAULTS: dict = {
 }
 
 
+POWERD_STATES = ("active", "inactive", "any")
+
+
 class ProfileError(ValueError):
     pass
 
@@ -172,6 +179,9 @@ def load(path: str | None) -> dict:
     prof["root"]["helper"] = expand(prof["root"]["helper"])
     if prof["containers"]["unknown"] not in ("refuse", "stop"):
         raise ProfileError("containers.unknown must be refuse or stop")
+    if prof["gate"]["nvidia_powerd"] not in POWERD_STATES:
+        raise ProfileError("gate.nvidia_powerd must be one of "
+                           + ", ".join(f'"{s}"' for s in POWERD_STATES))
     if prof["other_bench"]["action"] != "refuse":
         raise ProfileError("other_bench.action must be refuse: another session's "
                            "processes are never killed")
