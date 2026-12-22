@@ -330,13 +330,15 @@ def ensure_baseline(host: Host, prof: dict, rec: dict, log,
     return new, "ok", OK
 
 
-def run(host: Host, prof: dict, profile_path: str | None, session: str, token: str,
+def run(host: Host, prof: dict, profile_path: str | None, session: str,
         log=_stderr) -> int:
-    """The lease unit's main program (hidden subcommand `lease-run`)."""
+    """The lease unit's main program (hidden subcommand `lease-run`). It takes only the
+    session; the token is read from the mode-700 lease folder."""
     rec = leasefile.load(prof, session)
-    if rec is None or rec.get("token") != token:
-        log(f"lease-run: no lease {session} with this token")
+    if rec is None or not rec.get("token"):
+        log(f"lease-run: no lease {session}")
         return USAGE
+    token = rec["token"]
     q = Quiet(host, prof, log)
     gpu_lock = lease.GpuLock(prof["paths"]["gpu_lock"])
     child: dict = {}
@@ -351,7 +353,7 @@ def run(host: Host, prof: dict, profile_path: str | None, session: str, token: s
         # Supervision first: ExecStopPost and RuntimeMaxSec came with the unit; the dead-man
         # timer is the second line, armed before any waiting.
         supervise.arm_manual_deadman(host, prof, profile_path, token, session,
-                                     float(rec["deadline"]))
+                                     float(rec["deadline"]), token_on_argv=False)
         st = q.state()
         if st is not None and st["owner"].get("token") != token:
             ok, why = lease.authorise(host, st, None, False)
@@ -528,20 +530,19 @@ def _start_baseline_job(host: Host, prof: dict, rec: dict, why: str, cooled: boo
     bs.pop("last_job", None)
     write_json_atomic(_baseline_state_path(rec), bs)
     argv = supervise.lease_python(rec.get("profile_path")) + [
-        "lease-baseline", "--session", rec["session"], "--token", rec["token"],
-        "--reason", why] + (["--cooled"] if cooled else [])
+        "lease-baseline", "--session", rec["session"], "--reason", why] + (["--cooled"] if cooled else [])
     r = supervise.launch_child(host, prof, rec, _baseline_unit(prof, rec), "baseline", argv)
     if not r.ok:
         raise LeaseFailure(REFUSED, f"cannot start the baseline unit: {r.err.strip()}")
 
 
-def baseline_job(host: Host, prof: dict, session: str, token: str, why: str,
+def baseline_job(host: Host, prof: dict, session: str, why: str,
                  cooled: bool = False, log=_stderr) -> int:
     """A re-baseline under the lease (hidden subcommand `lease-baseline`): cool down
     against the current baseline first (idle means idle), unless that just timed out, then
     measure under the life-cycle rules. Its result is kept for the next `ready`."""
     rec = leasefile.load(prof, session)
-    if rec is None or rec.get("token") != token:
+    if rec is None or rec.get("ended_at"):
         return USAGE
     cur = read_json(os.path.join(rec["dir"], "baseline.json"))
     code, reason = OK, "ok"

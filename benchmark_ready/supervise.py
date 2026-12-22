@@ -133,13 +133,15 @@ def arm_deadman(host: Host, prof: dict, profile_path, sdir: str, token: str,
 
 
 def arm_manual_deadman(host: Host, prof: dict, profile_path, token: str, session: str,
-                       deadline: float) -> None:
+                       deadline: float, token_on_argv: bool = True) -> None:
     """Manual bench mode: every minute, restore if the owner process has gone or the
-    maximum duration has passed."""
+    maximum duration has passed. A lease's timer names only its session
+    (token_on_argv=False); the dead-man reads the token from the lease folder."""
     n = unit_names(prof, session)
     argv = ["systemd-run", "--user", f"--unit={n['deadman']}", "--quiet",
             "--on-active=60", "--on-unit-active=60", "--timer-property=AccuracySec=5s",
-            *_py(profile_path), "deadman-manual", "--token", token, "--session", session,
+            *_py(profile_path), "deadman-manual",
+            *(["--token", token] if token_on_argv else []), "--session", session,
             "--deadline", str(int(deadline))]
     r = host.run(argv, timeout=60)
     if not r.ok:
@@ -247,14 +249,14 @@ def launch_lease(host: Host, prof: dict, profile_path: str | None, rec: dict,
     keeps the lease (`prepare`). ExecStopPost restores after any end, SIGKILL included,
     and RuntimeMaxSec is the hard cap."""
     py = _py(profile_path)
-    stop_post = shlex.join(py + ["quiet", "off", "--token", rec["token"], "--reason",
+    stop_post = shlex.join(py + ["quiet", "off", "--session", rec["session"], "--reason",
                                  "stop-post"])
     argv = ["systemd-run", "--user", f"--unit={rec['unit']}", "--collect", "--quiet",
             "-p", f"ExecStopPost={stop_post}", "-p", f"RuntimeMaxSec={int(rec['max_s'])}",
             "-p", f"TimeoutStopSec={int(prof['containers']['health_wait_s']) + 600}",
             *([f"--working-directory={rec['cwd']}"] if rec.get("cwd") else []),
             *[f"--setenv={n}" for n in names],
-            *py, "lease-run", "--session", rec["session"], "--token", rec["token"]]
+            *py, "lease-run", "--session", rec["session"]]
     r = host.run(argv, timeout=60)
     if not r.ok:
         raise SessionAbort(f"systemd-run failed: {r.err.strip()}")

@@ -52,6 +52,8 @@ def build() -> argparse.ArgumentParser:
     q = sub.add_parser("quiet", help="bench mode: on, off, status, check, reconcile")
     q.add_argument("action", choices=["on", "off", "status", "check", "reconcile"])
     q.add_argument("--token", help="the session's lease token")
+    q.add_argument("--session", help="off: a lease's session (its token is read from the "
+                   "lease folder)")
     q.add_argument("--owner-pid", type=int,
                    help="manual on: the process that owns bench mode (default: parent)")
     q.add_argument("--force", action="store_true", help="off: end another owner's bench mode")
@@ -129,10 +131,8 @@ def build() -> argparse.ArgumentParser:
 
     lr = sub.add_parser("lease-run", help=argparse.SUPPRESS)
     lr.add_argument("--session", required=True)
-    lr.add_argument("--token", required=True)
     lb = sub.add_parser("lease-baseline", help=argparse.SUPPRESS)
     lb.add_argument("--session", required=True)
-    lb.add_argument("--token", required=True)
     lb.add_argument("--reason", default="re-baseline")
     lb.add_argument("--cooled", action="store_true")
     le = sub.add_parser("lease-exec", help=argparse.SUPPRESS)
@@ -151,7 +151,7 @@ def build() -> argparse.ArgumentParser:
     dm.add_argument("--token", required=True)
     dm.add_argument("--unit", required=True)
     dmm = sub.add_parser("deadman-manual", help=argparse.SUPPRESS)
-    dmm.add_argument("--token", required=True)
+    dmm.add_argument("--token", help="omitted for a lease: read from its folder")
     dmm.add_argument("--session", required=True)
     dmm.add_argument("--deadline", type=float, required=True)
     return ap
@@ -252,7 +252,12 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
             return supervise.deadman(host, prof, args.session_dir, args.token, args.unit,
                                   log=_log)
         elif args.cmd == "deadman-manual":
-            return supervise.manual_deadman(host, prof, args.token, args.session, args.deadline,
+            token = args.token or (leasefile.load(prof, args.session) or {}).get("token")
+            if not token:
+                _log(f"dead-man: no lease {args.session}; disarming")
+                supervise.disarm_deadman(host, prof, args.session)
+                return 0
+            return supervise.manual_deadman(host, prof, token, args.session, args.deadline,
                                          log=_log)
     except (QuietError, lease.LeaseError, LeakError) as e:
         _log(str(e))
@@ -291,7 +296,11 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
              "note": "end with: quiet off --token TOKEN"})
     elif args.action == "off":
         st = q.state()
-        rec = leasefile.find(prof, args.token)
+        rec = leasefile.find(prof, args.token) if args.token else \
+            leasefile.load(prof, args.session) if args.session else None
+        if args.session and rec is None:
+            _log(f"no lease {args.session}; nothing done")
+            return 1
         if rec is not None and not args.force and not args.waive:
             # A lease's token (its unit's ExecStopPost, for one): end the lease, which stops
             # its units, restores and writes the restore record.
@@ -385,10 +394,10 @@ def _lease_cmd(host, prof, args, out) -> int:
         elif args.cmd == "status":
             rc, res = 0, leases.status(host, prof)
         elif args.cmd == "lease-run":
-            return leases.run(host, prof, args.profile, args.session, args.token, log=_log)
+            return leases.run(host, prof, args.profile, args.session, log=_log)
         elif args.cmd == "lease-baseline":
-            return leases.baseline_job(host, prof, args.session, args.token, args.reason,
-                                       args.cooled, log=_log)
+            return leases.baseline_job(host, prof, args.session, args.reason, args.cooled,
+                                       log=_log)
         elif args.cmd == "lease-exec":
             return leases.exec_with_env(host, prof, args.session, _command(args.command))
         elif args.cmd == "lease-sample":
