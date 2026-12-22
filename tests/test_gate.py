@@ -161,10 +161,23 @@ def test_live_service_restart_waits(machine, prof):
 
 
 def test_similar_session_name_is_not_exempt(machine, prof):
-    """Own processes are matched by exact unit name: session s1 does not exempt s10."""
+    """Own processes are matched on whole unit names under the session's marker: session
+    s1 does not exempt s10, and nothing outside the marker (an agent's own shell) is own."""
     assert cgroups.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1.service")
     assert cgroups.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1-srv-3.service")
     assert cgroups.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1-deadman.service")
     assert not cgroups.is_own_cgroup("bench-s1", "/u/app.slice/bench-s10.service")
-    assert not cgroups.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1-x.service")
+    assert not cgroups.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1x.service")
     assert not cgroups.is_own_cgroup("bench-s1", "/u/app.slice/other.service")
+    assert not cgroups.is_own_cgroup("bench-s1", "/u/session-2.scope")
+
+
+def test_every_unit_under_the_marker_is_own():
+    """A lease's units (`with`, exec, sampler, baseline) are all named
+    `<prefix>-<session>-*.service` or `.scope`; every one of them is the benchmark's own."""
+    for unit in ("bench-s1-x.service", "bench-s1-exec-llama.service",
+                 "bench-s1-win-w0001.service", "bench-s1-run.scope"):
+        assert cgroups.is_own_cgroup("bench-s1", f"/u/app.slice/{unit}/sub"), unit
+    assert not cgroups.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1-.service")
+    assert not cgroups.is_own_cgroup("bench-s1", "/u/app.slice/bench-s1-x.timer")
+    assert not cgroups.is_own_cgroup(None, "/u/app.slice/bench-s1.service")

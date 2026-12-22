@@ -10,12 +10,14 @@ from .hostio import Host
 
 
 def is_own_cgroup(marker: str | None, cg: str) -> bool:
-    """True if the cgroup belongs to one of the session's own units: the driver
-    (`<marker>.service`), its servers (`<marker>-srv-N.service`) or its dead-man. Matched
-    on whole path segments, so session s1 never exempts session s10."""
+    """True if the cgroup belongs to one of the session's own units: the driver or the
+    lease (`<marker>.service`) and every unit named under the marker
+    (`<marker>-*.service` or `.scope`: servers, exec units, window samplers, the dead-man).
+    Matched on whole path segments, so session s1 never exempts session s10, and anything
+    outside the marker (an agent's own shell, for example) stays foreign."""
     if not marker:
         return False
-    pat = re.compile(re.escape(marker) + r"(-srv-\d+|-deadman)?\.service")
+    pat = re.compile(re.escape(marker) + r"(\.service|-[^/]+\.(service|scope))")
     return any(pat.fullmatch(seg) for seg in cg.split("/"))
 
 
