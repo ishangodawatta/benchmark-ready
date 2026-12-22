@@ -922,7 +922,7 @@ def _add_many(d, n):
 
 # Unattended limit ------------------------------------------------------------------------------
 def test_max_above_the_unattended_limit_needs_the_owner(m, prof, tmp_path, capsys):
-    assert prof["lease"]["max_unattended"] == "2h"
+    assert leases.MAX_UNATTENDED_S == 2 * 3600
     for cmd in (["with", "--max", "3h", "--", "x"],
                 ["prepare", "--max", "2h1s", "--idle", "10m"],
                 ["with", "--max", "3h", "--owner-approved", " ", "--", "x"]):
@@ -948,15 +948,10 @@ def test_owner_approval_is_recorded(m, prof, tmp_path, capsys):
         assert "owner_approved" not in json.dumps(r["public"])
 
 
-def test_unattended_limit_comes_from_the_profile(machine, tmp_path, capsys):
-    prof = make_profile(str(tmp_path), lease={"max_unattended": "30m"})
-    assert bench(machine, tmp_path, capsys, "with", "--max", "1h", "--", "x")[0] == 3
-    assert bench(machine, tmp_path, capsys, "with", "--max", "30m", "--", "x")[0] == 0
-    assert prof["lease"]["max_unattended"] == "30m"
-
-
-@pytest.mark.parametrize("bad", ["", "soon", "25h", "0"])
-def test_bad_unattended_limit_is_a_profile_error(tmp_path, bad):
+def test_unattended_limit_is_policy_not_a_profile_key(tmp_path):
+    """The two-hour rule is the owner's policy, fixed in code; the profile holds machine
+    specifics only."""
     from benchmark_ready import profile
+    assert "max_unattended" not in json.dumps(profile.DEFAULTS)
     with pytest.raises(profile.ProfileError):
-        make_profile(str(tmp_path), lease={"max_unattended": bad})
+        make_profile(str(tmp_path), lease={"max_unattended": "24h"})
