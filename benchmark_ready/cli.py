@@ -8,8 +8,10 @@ import re
 import sys
 import time
 
-from . import aggregate, driver, gate, identity, lease, probe, profile, supervise, thermal
-from .errors import SessionAbort
+# Restore paths (quiet, deadman, deadman-manual, recover) must not depend on the session or
+# workload code: driver and aggregate are imported only by the commands that need them.
+from . import gate, identity, lease, probe, profile, supervise, thermal
+from .errors import LeakError, SessionAbort
 from .hostio import Host
 from .quiet import Quiet, QuietError
 
@@ -151,6 +153,7 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
             r = host.run(["systemctl", "--user", "stop", unit], timeout=600)
             return 0 if r.ok else 1
         elif args.cmd == "aggregate":
+            from . import aggregate
             sdir = args.session if os.path.isdir(args.session) else \
                 os.path.join(prof["paths"]["results_dir"], args.session)
             path = aggregate.write(sdir)
@@ -166,6 +169,7 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
         elif args.cmd == "recover":
             return supervise.recover(host, prof, log=_log)
         elif args.cmd == "drive":
+            from . import driver
             return driver.Driver(host, prof, args.profile, args.session_dir, args.token,
                                  args.unit).run()
         elif args.cmd == "deadman":
@@ -174,7 +178,7 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
         elif args.cmd == "deadman-manual":
             return supervise.manual_deadman(host, prof, args.token, args.session, args.deadline,
                                          log=_log)
-    except (QuietError, lease.LeaseError, aggregate.LeakError) as e:
+    except (QuietError, lease.LeaseError, LeakError) as e:
         _log(str(e))
         return 3
     return 0

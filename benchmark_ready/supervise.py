@@ -21,7 +21,6 @@ import sys
 import time
 
 from . import lease, probe
-from . import plan as plan_mod
 from .errors import SessionAbort
 from .hostio import Host
 from .quiet import Quiet
@@ -45,6 +44,9 @@ def unit_names(prof: dict, session: str) -> dict:
 # Launch ---------------------------------------------------------------------------------------
 def launch(host: Host, prof: dict, profile_path: str | None, plan_path: str,
            resume: str | None = None, log=print) -> dict:
+    # Imported here: the restore paths in this module (deadman, recover) must not load
+    # plan or workload code.
+    from . import plan as plan_mod
     st = Quiet(host, prof).state()
     if st is not None:
         ok, why = lease.authorise(host, st, None, False)

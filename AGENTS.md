@@ -30,7 +30,11 @@ them when running anything here on a real machine.
   alias, because installed profiles depend on it (`LIVE_SCHEMA` in
   `tests/test_interface.py` lists the keys in use).
 - A new workload is a module in `benchmark_ready/workloads/` registered with `@register`
-  (README.md, "Adding a workload"); plan, driver and aggregate code never names a kind.
+  and imported in its `__init__.py` (README.md, "Adding a workload"); plan, driver and
+  aggregate code never names a kind.
+- The restore paths (`quiet`, `deadman`, `deadman-manual`, `recover`) must not import
+  `driver`, `aggregate`, `plan` or `workloads`; `cli` and `supervise` import those only
+  inside the commands that need them (checked by `tests/test_interface.py`).
 - Every change to the machine is recorded before it is made and restored per item. A value
   that cannot be read is null, never zero. Another session's processes are never killed.
 - The root helper (`root/bench-root-helper`) is installed as a root-owned copy and allowed

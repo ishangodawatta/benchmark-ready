@@ -19,6 +19,7 @@ import time
 
 from .swap import swap_left_off
 from .workloads import workload_class
+from .errors import LeakError
 from .journal import CLEAN
 from .store import ensure_private_dir, read_json, read_jsonl
 
@@ -237,10 +238,6 @@ def publish_blockers(agg: dict, purpose: str | None, harness: dict) -> list[str]
             if c.get("identity_changed"):
                 why.append(f"{cid}: identity changed between launches")
     return why
-
-
-class LeakError(ValueError):
-    pass
 
 
 def leak_check(text: str, extra: list[str] | None = None) -> None:

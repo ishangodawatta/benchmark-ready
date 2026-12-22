@@ -234,11 +234,13 @@ touches machine state or gates. Two ways to add one:
   0.22]}}`); `warmup_argv` runs uncounted first and `params.identity` (a table) is recorded
   and published as the program's identity. Use this for a script in another project.
 - **As a module**: add `benchmark_ready/workloads/<name>.py` with a subclass of
-  `workloads.base.Workload` that sets `kind` and is decorated with `@register`. Every
-  module in the package is imported with it, so plans can name the new kind at once; no
-  other module changes. The interface (`check_params`, `prepare`, `prehash`, `identity`,
-  `start`, `warmup`, `measure`, `stop`, `pid`, and the class methods `fingerprint`,
-  `public_identity` and `publish_blockers` for the summaries) is described in
+  `workloads.base.Workload` that sets `kind` and is decorated with `@register`, and add one
+  import line for it in `workloads/__init__.py`; no other module changes. Modules are listed
+  rather than discovered, so a stray file there cannot break anything, and the restore paths
+  (`quiet`, the dead-man, `recover`) never import workloads at all. The interface
+  (`check_params`, `prepare`, `prehash`, `identity`, `start`, `warmup`, `measure`, `stop`,
+  `pid`, and the class methods `fingerprint`, `public_identity` and `publish_blockers` for
+  the summaries) is described in
   [benchmark_ready/workloads/base.py](benchmark_ready/workloads/base.py);
   [llama.py](benchmark_ready/workloads/llama.py) is the full example. Name any transient
   unit `<unit_base>-srv-<slot>` and bind it to the driver unit (both in `ctx`), so the gate
