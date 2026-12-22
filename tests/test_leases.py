@@ -917,3 +917,46 @@ def test_deadman_cpu_updates_are_locked(tmp_path):
 def _add_many(d, n):
     for _ in range(n):
         supervise.account_deadman_cpu(d, 0.001)
+
+
+
+# Unattended limit ------------------------------------------------------------------------------
+def test_max_above_the_unattended_limit_needs_the_owner(m, prof, tmp_path, capsys):
+    assert prof["lease"]["max_unattended"] == "2h"
+    for cmd in (["with", "--max", "3h", "--", "x"],
+                ["prepare", "--max", "2h1s", "--idle", "10m"],
+                ["with", "--max", "3h", "--owner-approved", " ", "--", "x"]):
+        rc, out = bench(m, tmp_path, capsys, *cmd)
+        assert rc == 3 and "owner" in out["error"] and "--owner-approved" in out["error"]
+    assert not m.started_units and leasefile.all_leases(prof) == []
+    assert leasefile.claim_holder(prof) is None
+    rc, out = bench(m, tmp_path, capsys, "with", "--max", "2h", "--", "x")
+    assert rc == 0 and "owner_approved" not in out
+
+
+def test_owner_approval_is_recorded(m, prof, tmp_path, capsys):
+    rc, out = bench(m, tmp_path, capsys, "with", "--max", "6h", "--owner-approved",
+                    "A. Owner in chat, 22 Dec 2026 10:00", "--", "bench-script")
+    assert rc == 0
+    assert lease_rec(prof, out)["owner_approved"] == "A. Owner in chat, 22 Dec 2026 10:00"
+    m.spawn_hook = lambda argv, env: 0
+    unit_main(m, prof, tmp_path, out)
+    d = lease_rec(prof, out)["dir"]
+    for kind in ("prepare", "restore"):
+        r = json.load(open(os.path.join(d, f"record-{kind}.json")))
+        assert r["private"]["owner_approved"] == "A. Owner in chat, 22 Dec 2026 10:00"
+        assert "owner_approved" not in json.dumps(r["public"])
+
+
+def test_unattended_limit_comes_from_the_profile(machine, tmp_path, capsys):
+    prof = make_profile(str(tmp_path), lease={"max_unattended": "30m"})
+    assert bench(machine, tmp_path, capsys, "with", "--max", "1h", "--", "x")[0] == 3
+    assert bench(machine, tmp_path, capsys, "with", "--max", "30m", "--", "x")[0] == 0
+    assert prof["lease"]["max_unattended"] == "30m"
+
+
+@pytest.mark.parametrize("bad", ["", "soon", "25h", "0"])
+def test_bad_unattended_limit_is_a_profile_error(tmp_path, bad):
+    from benchmark_ready import profile
+    with pytest.raises(profile.ProfileError):
+        make_profile(str(tmp_path), lease={"max_unattended": bad})
