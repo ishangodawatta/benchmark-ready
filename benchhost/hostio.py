@@ -9,7 +9,6 @@ import dataclasses
 import glob
 import json
 import os
-import signal
 import socket
 import subprocess
 import time
@@ -91,10 +90,7 @@ class Host:
         prefix = "" if self.root == "/" else self.root.rstrip("/")
         return sorted(g[len(prefix):] for g in glob.glob(self.path(pattern)))
 
-    def exists(self, p: str) -> bool:
-        return os.path.exists(self.path(p))
-
-    # Time and processes -------------------------------------------------------------------
+    # Time and identity --------------------------------------------------------------------
     def now(self) -> float:
         return time.time()
 
@@ -104,13 +100,6 @@ class Host:
     def sleep(self, s: float) -> None:
         if s > 0:
             time.sleep(s)
-
-    def kill(self, pid: int, sig: int = signal.SIGTERM) -> bool:
-        try:
-            os.kill(pid, sig)
-            return True
-        except OSError:
-            return False
 
     def uid(self) -> int:
         return os.getuid()

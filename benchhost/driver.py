@@ -475,7 +475,7 @@ class Driver:
             self.log(f"stopped by {e}")
             self.journal.append("stopped", signal=str(e))
             return 130
-        except (SessionAbort, thermal.ThermalError, lease.LeaseError, Exception) as e:
+        except Exception as e:  # noqa: BLE001 - any failure ends the session and restores
             self.log(f"session aborted: {e!r}")
             self.journal.append("aborted", error=repr(e))
             return 1

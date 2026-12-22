@@ -26,10 +26,6 @@ from .hostio import Host
 from .store import read_json, utcnow, write_json_atomic
 
 
-class ThermalError(RuntimeError):
-    pass
-
-
 def slope_per_min(ts: list[float], vs: list[float]) -> float | None:
     """Least-squares slope in units per minute; None with fewer than 3 points."""
     if len(ts) < 3 or len(ts) != len(vs):
