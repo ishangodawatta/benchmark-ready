@@ -25,6 +25,18 @@ COMMANDS = {
     "sessions": set(),
     "recover": set(),
     "swap-reset": set(),
+    # Leases: the main interface.
+    "with": {"--max", "--idle", "--wait-lease", "--toggle", "--follow", "command"},
+    "prepare": {"--max", "--idle", "--wait-lease", "--toggle", "--owner-pid"},
+    "restore": {"--token"},
+    "ready": {"--token", "--duration", "--wait", "--swap-reset-above"},
+    "window": {"action", "--token", "--window", "--duration"},
+    "exec": {"--token", "--name", "command"},
+    "record": {"--token", "--public", "--out"},
+    "status": set(),
+    "lease-run": {"--session", "--token"},
+    "lease-baseline": {"--session", "--token", "--reason", "--cooled"},
+    "lease-sample": {"--session", "--window"},
     # Hidden: armed systemd units call these with the arguments they were started with.
     "drive": {"--session-dir", "--token", "--unit"},
     "deadman": {"--session-dir", "--token", "--unit"},
@@ -91,6 +103,18 @@ def test_global_profile_option_and_environment(monkeypatch):
 
 def test_gate_exit_codes():
     assert gate.EXIT == {"pass": 0, "wait": 75, "abort": 2}
+
+
+def test_lease_exit_codes():
+    from benchmark_ready import leases
+    assert leases.EXIT == {"ok": 0, "not_clean": 1, "usage": 2, "refused": 3,
+                           "needs_person": 4, "lease_lost": 5, "not_yet": 75}
+
+
+def test_window_actions():
+    w = _subparsers(cli.build())["window"]
+    action = next(a for a in w._actions if a.dest == "action")
+    assert {"open", "close"} <= set(action.choices)
 
 
 def test_bad_profile_exits_2(tmp_path):
