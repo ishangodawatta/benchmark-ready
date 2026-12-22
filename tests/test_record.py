@@ -130,3 +130,28 @@ def test_write_keeps_both_parts_and_public_only(machine, prof, tmp_path):
     assert json.load(open(path))["private"]["kernel_cmdline"]
     assert "private" not in record.public_view(r)
     assert record.public_view(r)["comparability_key"] == r["comparability_key"]
+
+
+@pytest.mark.parametrize("reason,category", [
+    ("command exited with 0", "command-ok"),
+    ("command exited with 3", "command-failed"),
+    ("command could not start: no such file /opt/x", "command-failed"),
+    ("dead-man: maximum duration passed", "max-duration"),
+    ("maximum duration reached (RuntimeMaxSec)", "max-duration"),
+    ("no token call for 600 s (--idle)", "idle"),
+    ("owner process gone", "owner-gone"),
+    ("restore requested", "restore-requested"),
+    ("dead-man: lease unit gone", "unit-ended"),
+    ("lease unit ended: signal (killed KILL)", "unit-ended"),
+    ("prepare failed: gate: abort: not on mains power", "prepare-failed"),
+    ("stopped (SIGTERM)", "stopped"),
+    ("boot recovery", "boot-recovery"),
+    ("lease error: OSError('/srv/data/x')", "other"),
+    (None, None),
+])
+def test_end_reason_is_private_and_public_has_a_category(machine, prof, reason, category):
+    r = build(machine, prof, lease={"session": "s", "mode": "with", "end_reason": reason})
+    assert r["public"]["lease"]["end_category"] == category
+    assert "end_reason" not in r["public"]["lease"]
+    assert r["private"]["end_reason"] == reason
+    assert category is None or category in record.END_CATEGORIES

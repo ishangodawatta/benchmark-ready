@@ -235,8 +235,10 @@ def test_lease_unit_prepares_runs_the_command_and_restores(m, prof, tmp_path, ca
     for kind in ("prepare", "restore"):
         r = json.load(open(os.path.join(rec["dir"], f"record-{kind}.json")))
         assert r["schema_version"] == 1 and len(r["comparability_key"]) == 64
-    assert json.load(open(os.path.join(rec["dir"], "record-restore.json"))
-                     )["public"]["lease"]["end_reason"] == "command exited with 0"
+    restore = json.load(open(os.path.join(rec["dir"], "record-restore.json")))
+    assert restore["public"]["lease"]["end_category"] == "command-ok"
+    assert "end_reason" not in restore["public"]["lease"]
+    assert restore["private"]["end_reason"] == "command exited with 0"
 
 
 def test_exec_stop_post_after_a_normal_end_keeps_the_restore_record(m, prof, tmp_path,
