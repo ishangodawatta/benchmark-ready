@@ -156,3 +156,42 @@ def test_exit_code_for_a_powerd_mismatch_is_abort(machine, tmp_path):
     rc = cli.main(["--profile", str(tmp_path / "profile.toml"), "gate", "--token", "tok1",
                    "--session", "s1"], host=machine)
     assert rc == gate.EXIT["abort"] == 2
+
+
+def _powerd_reports(machine, active_state, load_state="loaded"):
+    real = machine.run
+
+    def run_(argv, timeout=60, stdin=None, env=None):
+        if argv[0] == "systemctl" and argv[-1] == UNIT and "--user" not in argv:
+            machine.calls.append(list(argv))
+            vals = {"ActiveState": active_state, "LoadState": load_state,
+                    "UnitFileState": "enabled"}
+            props = [argv[i + 1] for i, x in enumerate(argv) if x == "-p"]
+            if "--value" in argv:
+                return Result(0, "\n".join(vals[p] for p in props) + "\n")
+            return Result(0, "".join(f"{p}={vals[p]}\n" for p in props))
+        return real(argv, timeout, stdin, env)
+    machine.run = run_
+
+
+@pytest.mark.parametrize("want", ["active", "inactive"])
+@pytest.mark.parametrize("state", ["failed", "activating", "deactivating", "reloading",
+                                   "maintenance", "refreshing"])
+def test_gate_waits_on_any_state_but_active_or_inactive(machine, tmp_path, want, state):
+    """Only exactly active or inactive is a known state; anything else (a failed or
+    changing unit) waits rather than counting as not active."""
+    prof = make_profile(str(tmp_path), gate={"nvidia_powerd": want})
+    q = setup(machine, prof)
+    _powerd_reports(machine, state)
+    advance(machine)
+    r = run(machine, prof, q)
+    assert r["verdict"] == "wait", r["reasons"]
+    assert any("nvidia-powerd" in x and state in x for x in r["reasons"])
+
+
+def test_gate_not_installed_counts_as_inactive(machine, tmp_path):
+    prof = make_profile(str(tmp_path), gate={"nvidia_powerd": "inactive"})
+    q = setup(machine, prof)
+    _powerd_reports(machine, "inactive", "not-found")
+    advance(machine)
+    assert run(machine, prof, q)["verdict"] == "pass"
