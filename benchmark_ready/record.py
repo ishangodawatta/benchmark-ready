@@ -135,9 +135,9 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
         "baseline": None if not baseline else {
             k: baseline.get(k) for k in ("cpu", "gpu", "fan", "at", "session")},
         "lease": None if not lease else {
-            k: lease.get(k) for k in ("session", "mode", "max_s", "idle_s", "created_at",
-                                      "deadline_at", "running_at", "ended_at",
-                                      "end_reason")},
+            **{k: lease.get(k) for k in ("session", "mode", "max_s", "idle_s", "created_at",
+                                         "deadline_at", "running_at", "ended_at")},
+            "end_category": end_category(lease.get("end_reason"))},
         "harness": {**(identity.git_revision(host, repo) or {"commit": None, "dirty": None}
                        if repo else {"commit": None, "dirty": None}),
                     "profile_sha256": _sha256_file(profile_path)},
@@ -150,10 +150,39 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
         "units": [u.get("unit") for u in units],
         "lease_dir": (lease or {}).get("dir"),
         "command": (lease or {}).get("command"),
+        "end_reason": (lease or {}).get("end_reason"),
     }
     return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),
             "comparability_key": key(public), "comparability_fields": list(KEY_FIELDS),
             "public": public, "private": private}
+
+
+# Why a lease ended, as published: a fixed category, never the free text (which may name
+# paths, units or errors). The text stays in the private part.
+END_CATEGORIES = ("command-ok", "command-failed", "max-duration", "idle", "owner-gone",
+                  "restore-requested", "unit-ended", "prepare-failed", "stopped",
+                  "boot-recovery", "other")
+
+
+def end_category(reason: str | None) -> str | None:
+    if reason is None:
+        return None
+    r = reason.lower()
+    if r.startswith("prepare failed"):
+        return "prepare-failed"
+    if r == "command exited with 0":
+        return "command-ok"
+    if r.startswith(("command exited", "command could not start")):
+        return "command-failed"
+    rules = (("maximum duration", "max-duration"), ("--idle", "idle"),
+             ("owner process gone", "owner-gone"), ("restore requested", "restore-requested"),
+             ("lease unit", "unit-ended"), ("boot recovery", "boot-recovery"))
+    for needle, cat in rules:
+        if needle in r:
+            return cat
+    if r.startswith("stopped ("):
+        return "stopped"
+    return "other"
 
 
 def public_view(rec: dict) -> dict:
