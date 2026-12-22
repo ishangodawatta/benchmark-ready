@@ -290,6 +290,7 @@ def finish_lease(host: Host, prof: dict, rec: dict, reason: str,
     held = st is not None and st["owner"].get("token") == rec["token"]
     if rec.get("ended_at") and rec.get("restored") and not held:
         # Already finished (the lease unit itself, before its ExecStopPost): keep its record.
+        leasefile.release_claim(prof, rec["session"])
         disarm_deadman(host, prof, rec["session"])
         return True
     for u in reversed(leasefile.units(rec)):
@@ -309,6 +310,7 @@ def finish_lease(host: Host, prof: dict, rec: dict, reason: str,
             rec["result"] = result
     rec["restored"] = restored
     leasefile.save(rec)
+    leasefile.release_claim(prof, rec["session"])
     try:
         r = record.build(host, prof, "restore", state=before, lease=rec,
                          baseline=read_json(os.path.join(rec["dir"], "baseline.json")),

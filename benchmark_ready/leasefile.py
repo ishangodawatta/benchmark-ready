@@ -13,6 +13,7 @@ Used by the restore paths, so it imports no session or workload code.
 """
 from __future__ import annotations
 
+import json
 import os
 
 from . import probe
@@ -100,6 +101,64 @@ def ready_state(rec: dict) -> dict:
 
 def save_ready_state(rec: dict, st: dict) -> None:
     write_json_atomic(os.path.join(rec["dir"], "ready.json"), st)
+
+
+# The claim: one file created with O_EXCL by the front end before it starts a lease's unit,
+# removed when the lease ends. Two `with` calls cannot both pass it.
+CLAIM = "claim.json"
+CLAIM_STALE_S = 300  # a claim whose lease never started its unit for this long is stale
+
+
+def claim(host: Host, prof: dict, session: str) -> bool:
+    ensure_private_dir(root(prof))
+    try:
+        fd = os.open(os.path.join(root(prof), CLAIM), os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        json.dump({"session": session, "at": host.now()}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    return True
+
+
+def claim_holder(prof: dict) -> dict | None:
+    path = os.path.join(root(prof), CLAIM)
+    if not os.path.exists(path):
+        return None
+    return read_json(path) or {"session": None, "at": 0}
+
+
+def release_claim(prof: dict, session: str) -> None:
+    h = claim_holder(prof)
+    if h is not None and h.get("session") == session:
+        try:
+            os.unlink(os.path.join(root(prof), CLAIM))
+        except FileNotFoundError:
+            pass
+
+
+def claim_stale(host: Host, prof: dict, h: dict) -> bool:
+    """The holder ended, or its front end died before (or just after) starting its unit."""
+    rec = load(prof, h.get("session") or "")
+    if rec is None:
+        return host.now() - float(h.get("at") or 0) > CLAIM_STALE_S
+    if rec.get("ended_at"):
+        return True
+    if unit_active(host, rec.get("unit")):
+        return False
+    started = float(rec.get("created_epoch") or h.get("at") or 0)
+    return rec.get("phase") != "starting" or host.now() - started > CLAIM_STALE_S
+
+
+def drop_stale_claim(host: Host, prof: dict) -> None:
+    h = claim_holder(prof)
+    if h is not None and claim_stale(host, prof, h):
+        try:
+            os.unlink(os.path.join(root(prof), CLAIM))
+        except FileNotFoundError:
+            pass
 
 
 def summary(host: Host, rec: dict) -> dict:

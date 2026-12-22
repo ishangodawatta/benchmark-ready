@@ -136,11 +136,18 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
           wait_lease_s: float = 0, follow: bool = False, cwd: str | None = None,
           env: dict | None = None, log=_stderr) -> tuple[int, dict]:
     q = Quiet(host, prof, log)
+    now = host.now()
+    session = f"lease-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}-" \
+              f"{secrets.token_hex(2)}"
     waited = 0.0
     while True:
         why, can_wait = _busy(host, prof, q)
         if why is None:
-            break
+            leasefile.drop_stale_claim(host, prof)
+            if leasefile.claim(host, prof, session):
+                break
+            h = leasefile.claim_holder(prof) or {}
+            why, can_wait = f"lease {h.get('session')} is starting", True
         if not can_wait or waited >= wait_lease_s:
             return REFUSED, {"error": f"refused: {why}"}
         log(f"waiting for the machine ({why})")
@@ -151,10 +158,9 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
     if owner_pid is not None:
         owner_start = probe.proc_starttime(host, owner_pid)
         if owner_start is None:
+            leasefile.release_claim(prof, session)
             return USAGE, {"error": f"--owner-pid {owner_pid}: no such process"}
     now = host.now()
-    session = f"lease-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}-" \
-              f"{secrets.token_hex(2)}"
     rec = leasefile.create(prof, {
         "session": session, "token": lease.new_token(), "mode": mode,
         "unit": f"{leasefile.marker(prof, session)}.service",
@@ -177,6 +183,7 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
                    end_reason=str(e), result={"exit": REFUSED, "reason": str(e)},
                    restored=True)
         leasefile.save(rec)
+        leasefile.release_claim(prof, session)
         return REFUSED, {"session": session, "error": str(e)}
     log(f"lease {session} started as {rec['unit']}")
     return _await(host, prof, rec, follow, log)
