@@ -854,8 +854,19 @@ def test_thermal_warmer_is_the_drivers_rule(prof):
 
 def test_host_stop_group_stops_the_commands_children(tmp_path):
     """Real processes (sh and sleep only): a background child of the command dies too."""
+    import signal
     import time as _t
     from benchmark_ready.hostio import Host
+    # Earlier tests run the lease unit's finally, which ignores SIGTERM in this process;
+    # an ignored signal would be inherited by the command.
+    old = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        _stop_group_check(tmp_path, Host, _t)
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
+def _stop_group_check(tmp_path, Host, _t):
     h = Host(str(tmp_path / "root"))
     log = str(tmp_path / "cmd.log")
     p = h.spawn(["sh", "-c", "sleep 60 & echo $!; wait"], {"PATH": os.environ["PATH"]},
