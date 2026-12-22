@@ -378,8 +378,8 @@ the daemon's state; the public summary carries `gpu_power` too. The profile key
 | `active` | Abort (exit 2) unless the unit is active |
 | `inactive` | Abort (exit 2) if the unit is active; not installed counts as inactive |
 
-Whilst the state cannot be read, or the unit is starting or stopping, a checking gate
-waits. Choose the value that matches the runs you want to compare with, and keep it.
+Only exactly `active` or `inactive` counts; whilst the state cannot be read or is anything
+else (failed, starting, stopping), a checking gate waits. Choose the value that matches the runs you want to compare with, and keep it.
 
 ## Root toggles
 

@@ -71,9 +71,11 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
         now = powerd["active_state"]
         if now is None:
             add(WAIT, "cannot read the state of nvidia-powerd")
-        elif now in ("activating", "deactivating", "reloading"):
-            add(WAIT, f"nvidia-powerd is {now}")
-        elif (now == "active") != (want == "active"):
+        elif now not in ("active", "inactive"):
+            # Failed, changing or anything else: not a known state (not installed reads as
+            # inactive).
+            add(WAIT, f"nvidia-powerd is {now} ({powerd['load_state']}), want {want}")
+        elif now != want:
             add(ABORT, f"nvidia-powerd is {now} ({powerd['load_state']}), want {want}")
 
     # Timers due within the iteration.
