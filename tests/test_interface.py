@@ -131,3 +131,64 @@ def test_every_default_key_loads(tmp_path):
 
 def test_example_profile_loads():
     profile.load(os.path.join(TOP, "hosts", "example.toml"))
+
+
+RESTORE_SCRIPT = r'''
+import json, os, sys
+copy, tests, tmp = sys.argv[1:4]
+sys.path[:0] = [copy, tests]
+from fakes import make_profile, standard_machine
+from benchmark_ready import cli, lease
+from benchmark_ready.quiet import Quiet
+m = standard_machine(os.path.join(tmp, "root"))
+prof = make_profile(tmp)
+pp = os.path.join(tmp, "profile.toml")
+out = {}
+q = Quiet(m, prof)
+q.on(lease.owner_for_unit("bench-s.service", "tok", "s"))
+out["off"] = cli.main(["--profile", pp, "quiet", "off", "--token", "tok"], host=m)
+q.on(lease.owner_for_unit("bench-s.service", "tok", "s"))  # unit gone: owner dead
+sdir = os.path.join(tmp, "sess")
+os.makedirs(sdir)
+out["deadman"] = cli.main(["--profile", pp, "deadman", "--session-dir", sdir, "--token",
+                           "tok", "--unit", "bench-s.service"], host=m)
+out["deadman_restored"] = Quiet(m, prof).state() is None
+q.on(lease.owner_for_unit("bench-s.service", "tok2", "s"))
+out["manual"] = cli.main(["--profile", pp, "deadman-manual", "--token", "tok2", "--session",
+                          "s", "--deadline", "0"], host=m)
+q.on(lease.owner_for_unit("bench-s.service", "tok3", "s"))
+out["recover"] = cli.main(["--profile", pp, "recover"], host=m)
+out["restored"] = Quiet(m, prof).state() is None
+out["loaded"] = sorted(k for k in sys.modules
+                       if k.split(".")[-1] in ("workloads", "driver", "aggregate", "plan"))
+import benchmark_ready.workloads as w
+out["wip_imported"] = "benchmark_ready.workloads.wip" in sys.modules
+out["kinds"] = w.kinds()
+print(json.dumps(out))
+'''
+
+
+def test_restore_paths_survive_a_broken_workload_module(tmp_path):
+    """A stray, half-written module in workloads/ must never stop quiet off, the dead-man
+    or boot recovery: they do not import workloads, and workloads are listed, not
+    scanned."""
+    import json
+    import shutil
+    import sys
+    copy = tmp_path / "repo"
+    shutil.copytree(os.path.join(TOP, "benchmark_ready"), copy / "benchmark_ready",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / "benchmark_ready" / "workloads" / "wip.py").write_text(
+        "raise RuntimeError('half-written')\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    r = subprocess.run([sys.executable, "-I", "-c", RESTORE_SCRIPT, str(copy),
+                        os.path.join(TOP, "tests"), str(work)],
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-2000:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["off"] == 0 and out["deadman"] == 0 and out["deadman_restored"]
+    assert out["manual"] == 0 and out["recover"] == 0 and out["restored"]
+    assert out["loaded"] == [], "restore paths import no workload, driver or plan code"
+    assert not out["wip_imported"]
+    assert {"command", "dry-cpu", "dry-sleep", "llama-server"} == set(out["kinds"])
