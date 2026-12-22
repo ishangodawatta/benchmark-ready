@@ -53,6 +53,8 @@ class FakeMachine(Host):
         # A lease's command: called on every poll whilst it runs; returns its exit code,
         # or None while it is still running.
         self.spawn_hook = None
+        self.group_stops: list[list[str]] = []
+        self.on_group_stop = None
         self.write("/proc/sys/kernel/random/boot_id", BOOT + "\n")
         self.set_cpu(total=1000, idle=990)
         for top in ("/system.slice", "/user.slice", "/init.scope"):
@@ -152,6 +154,13 @@ class FakeMachine(Host):
 
     def popen(self, argv):
         raise OSError("fake machine: no long-running processes")
+
+    def stop_group(self, p, timeout: float = 30) -> None:
+        """Stop a spawned command and its whole process group."""
+        self.group_stops.append(p.argv)
+        if self.on_group_stop:
+            self.on_group_stop(p)
+        p.terminate()
 
     def spawn(self, argv, env, cwd, log_path):
         self.spawned.append((list(argv), dict(env), cwd))

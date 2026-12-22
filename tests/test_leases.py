@@ -467,6 +467,24 @@ def test_expiry_stops_exec_units_and_token_calls_exit_5(m, prof, tmp_path, capsy
     assert Quiet(m, prof).state() is None and stopped_items_back(m)
 
 
+def test_the_command_group_is_stopped_before_the_restore(m, prof, tmp_path, capsys):
+    """A command still running when the lease ends (here --max) is stopped with its whole
+    process group, and only then is the machine restored."""
+    rc, out = start_with(m, tmp_path, capsys, cmd=("bench-script",))
+    seen = {}
+
+    def command(argv, env):
+        m.t = lease_rec(prof, out)["deadline"] + 1
+        return None  # still running
+    m.spawn_hook = command
+    m.on_group_stop = lambda p: seen.setdefault("on", Quiet(m, prof).state() is not None)
+    unit_main(m, prof, tmp_path, out)
+    assert m.group_stops == [["bench-script"]]
+    assert seen["on"] is True, "stopped whilst bench mode was still on"
+    assert Quiet(m, prof).state() is None
+    assert lease_rec(prof, out)["end_reason"] == "maximum duration passed"
+
+
 def test_unknown_token_is_lease_lost(m, prof, tmp_path, capsys):
     for argv in (["ready", "--duration", "5"], ["window", "open"], ["record"], ["restore"],
                  ["exec", "--", "x"]):
