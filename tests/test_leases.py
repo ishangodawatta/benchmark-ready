@@ -309,6 +309,42 @@ def test_two_leases_are_refused(m, prof, tmp_path, capsys):
     assert unit_main(m, prof, tmp_path, out) == 3, "refused whilst the first runs"
 
 
+def claimed_but_not_launched(m, prof, session="lease-x-0000"):
+    """Another front end has claimed the machine and not yet started its unit."""
+    rec = leasefile.create(prof, {"session": session, "token": "t" * 16, "mode": "with",
+                                  "unit": f"bench-{session}.service", "phase": "starting",
+                                  "created_epoch": m.now(), "deadline": m.now() + 3600})
+    assert leasefile.claim(m, prof, session)
+    return rec
+
+
+def test_lease_start_is_exclusive(m, prof, tmp_path, capsys):
+    claimed_but_not_launched(m, prof)
+    rc, out = start_with(m, tmp_path, capsys)
+    assert rc == 3 and "lease-x-0000" in out["error"]
+    t0 = m.t
+    rc, out = start_with(m, tmp_path, capsys, "--wait-lease", "2m")
+    assert rc == 3 and m.t - t0 >= 120
+    assert not m.started_units
+
+
+def test_a_stale_claim_is_taken_over(m, prof, tmp_path, capsys):
+    rec = claimed_but_not_launched(m, prof)
+    m.t += leasefile.CLAIM_STALE_S + 1  # its front end died before starting the unit
+    rc, out = start_with(m, tmp_path, capsys)
+    assert rc == 0 and leasefile.claim_holder(prof)["session"] == out["session"]
+    assert leasefile.load(prof, rec["session"])["phase"] == "starting"
+
+
+def test_the_claim_is_released_when_the_lease_ends(m, prof, tmp_path, capsys):
+    rc, out = start_with(m, tmp_path, capsys)
+    m.spawn_hook = lambda argv, env: 0
+    unit_main(m, prof, tmp_path, out)
+    assert leasefile.claim_holder(prof) is None
+    m.units[out["unit"]]["active"] = False
+    assert start_with(m, tmp_path, capsys)[0] == 0
+
+
 def test_with_is_refused_whilst_manual_bench_mode_is_on(m, prof, tmp_path, capsys):
     m.add_proc(5555, "bash", 1, "/user.slice/session-2.scope")
     assert bench(m, tmp_path, capsys, "quiet", "on", "--max", "1h", "--owner-pid",
