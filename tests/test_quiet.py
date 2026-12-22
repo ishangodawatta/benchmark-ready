@@ -550,7 +550,7 @@ def test_swappiness_lowered_for_bench_mode_and_restored(machine, tmp_path):
 
 
 def test_swappiness_restored_by_boot_recovery(machine, tmp_path):
-    from benchhost import driver
+    from benchhost import supervise
     prof = _helper_prof(tmp_path)
     machine.write("/proc/sys/vm/swappiness", "60\n")
     q = Quiet(machine, prof)
@@ -558,7 +558,7 @@ def test_swappiness_restored_by_boot_recovery(machine, tmp_path):
     q.on(lease.owner_for_unit("bench-s.service", "tokr", "s"))
     q.set_swappiness("tokr", 5)
     machine.units["bench-s.service"]["active"] = False  # the driver died
-    assert driver.recover(machine, prof) == 0
+    assert supervise.recover(machine, prof) == 0
     assert machine.read("/proc/sys/vm/swappiness").strip() == "60"
 
 

@@ -1,30 +1,26 @@
-"""driver: the plan, ordering, journal, retries, contamination rule and manifest.
+"""driver: one session from its plan: ordering, journal, resume, retries, the thermal and
+gate checks before each slot, the measurement, the contamination rule and the manifest.
 
-`launch` starts the driver as a transient systemd --user service whose ExecStopPost runs
-`quiet off` with the session's token, so restore happens after any exit of the driver:
-normal end, exception, SIGINT, SIGHUP, SIGTERM or SIGKILL. The driver also arms a dead-man
-timer (a separate transient unit) that restores if the driver stops renewing its
-per-iteration deadline or disappears, and a boot-time user unit covers reboots.
+It runs inside the transient unit that `supervise.launch` starts, so restore after any
+exit is systemd's job (ExecStopPost) and the dead-man's, not this process's alone.
+Workloads (`workloads`) start and measure the subject; `contamination` judges the window.
 """
 from __future__ import annotations
 
 import os
-import re
-import resource
-import shlex
-import shutil
 import signal
 import sys
 import time
 
 from . import cgroups, energy, gate, identity, lease, probe, thermal
 from . import plan as plan_mod
+from .contamination import Window, gpu_window, judge
+from .errors import SessionAbort
 from .hostio import Host
 from .journal import CLEAN, Journal, Schedule, initial_order
 from .quiet import Quiet, QuietError
 from .sampler import Sampler
 from .store import (
-    ensure_private_dir,
     exclusive_dir,
     read_json,
     read_jsonl,
@@ -32,350 +28,15 @@ from .store import (
     write_json_atomic,
     write_json_new,
 )
+from .supervise import arm_deadman, disarm_deadman, heartbeat, unit_names
+from .swap import SwapResets
 from .workloads import WorkloadError, make
 
-BENCH_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "bench.py")
-
-
-class SessionAbort(RuntimeError):
-    pass
+__all__ = ["Driver", "SessionAbort", "Stopped"]
 
 
 class Stopped(BaseException):
     """Raised from a signal handler so cleanup runs."""
-
-
-def _py(profile_path: str | None) -> list[str]:
-    argv = [sys.executable, "-I", BENCH_PY]
-    return argv + (["--profile", os.path.abspath(profile_path)] if profile_path else [])
-
-
-def unit_names(prof: dict, session: str) -> dict:
-    base = f"{prof['units']['prefix']}-{session}"
-    return {"base": base, "driver": f"{base}.service", "deadman": f"{base}-deadman"}
-
-
-# Launch ---------------------------------------------------------------------------------------
-def launch(host: Host, prof: dict, profile_path: str | None, plan_path: str,
-           resume: str | None = None, log=print) -> dict:
-    st = Quiet(host, prof).state()
-    if st is not None:
-        ok, why = lease.authorise(host, st, None, False)
-        raise SystemExit(f"bench mode is already on ({why if not ok else 'stale: run quiet off'})")
-    if resume:
-        sdir = os.path.join(prof["paths"]["results_dir"], resume)
-        if not os.path.isdir(sdir):
-            raise SystemExit(f"no session {resume}")
-        session = resume
-    else:
-        p = plan_mod.load(plan_path)
-        name = re.sub(r"[^A-Za-z0-9_.-]", "-", p["session"]["name"])[:40]
-        session = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{name}"
-        ensure_private_dir(prof["paths"]["results_dir"])
-        sdir = os.path.join(prof["paths"]["results_dir"], session)
-        os.mkdir(sdir, 0o700)
-        shutil.copyfile(plan_path, os.path.join(sdir, "plan.toml"))
-        os.chmod(os.path.join(sdir, "plan.toml"), 0o600)
-    token = lease.new_token()
-    names = unit_names(prof, session)
-    py = _py(profile_path)
-    stop_post = shlex.join(py + ["quiet", "off", "--token", token, "--reason", "stop-post"])
-    budget = int(plan_mod.load(os.path.join(sdir, "plan.toml"))["session"].get("max_s", 86400))
-    argv = ["systemd-run", "--user", f"--unit={names['driver']}", "--collect", "--quiet",
-            "-p", f"ExecStopPost={stop_post}", "-p", f"RuntimeMaxSec={budget}",
-            # The restore in ExecStopPost waits for container health, so allow for it plus
-            # stopping the driver and starting the containers.
-            "-p", f"TimeoutStopSec={int(prof['containers']['health_wait_s']) + 600}",
-            "-p", "KillMode=mixed",
-            *py, "drive", "--session-dir", sdir, "--token", token, "--unit",
-            names["driver"]]
-    r = host.run(argv, timeout=60)
-    if not r.ok:
-        raise SystemExit(f"systemd-run failed: {r.err.strip()}")
-    log(f"session {session} started as {names['driver']}; results in {sdir}")
-    return {"session": session, "dir": sdir, "unit": names["driver"]}
-
-
-def follow(host: Host, unit: str, log=print) -> int:
-    """Show the driver's log; Ctrl-C or a closed terminal stops the run (and restores)."""
-    def stop(*_):
-        log(f"stopping {unit}; restore runs in its ExecStopPost")
-        host.run(["systemctl", "--user", "stop", unit], timeout=300)
-        raise SystemExit(130)
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGHUP, stop)
-    signal.signal(signal.SIGTERM, stop)
-    p = host.popen(["journalctl", "--user", "-f", "-o", "cat", "-u", unit])
-    while True:
-        line = p.stdout.readline()
-        if line:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-        st = probe.unit_state(host, unit)["ActiveState"]
-        if not line and st not in ("active", "activating", "deactivating"):
-            p.terminate()
-            return 0
-
-
-# Dead-man ----------------------------------------------------------------------------------
-def heartbeat(sdir: str, deadline_s: float, what: str) -> None:
-    write_json_atomic(os.path.join(sdir, "heartbeat.json"),
-                      {"deadline": time.time() + deadline_s, "what": what, "pid": os.getpid(),
-                       "at": utcnow()})
-
-
-def arm_deadman(host: Host, prof: dict, profile_path, sdir: str, token: str,
-                session: str) -> None:
-    n = unit_names(prof, session)
-    if probe.unit_state(host, f"{n['deadman']}.timer")["ActiveState"] == "active":
-        return
-    argv = ["systemd-run", "--user", f"--unit={n['deadman']}", "--quiet",
-            "--on-active=60", "--on-unit-active=60", "--timer-property=AccuracySec=5s",
-            *_py(profile_path), "deadman", "--session-dir", sdir, "--token", token,
-            "--unit", n["driver"]]
-    r = host.run(argv, timeout=60)
-    if not r.ok:
-        raise SessionAbort(f"cannot arm the dead-man timer: {r.err.strip()}")
-
-
-def arm_manual_deadman(host: Host, prof: dict, profile_path, token: str, session: str,
-                       deadline: float) -> None:
-    """Manual bench mode: every minute, restore if the owner process has gone or the
-    maximum duration has passed."""
-    n = unit_names(prof, session)
-    argv = ["systemd-run", "--user", f"--unit={n['deadman']}", "--quiet",
-            "--on-active=60", "--on-unit-active=60", "--timer-property=AccuracySec=5s",
-            *_py(profile_path), "deadman-manual", "--token", token, "--session", session,
-            "--deadline", str(int(deadline))]
-    r = host.run(argv, timeout=60)
-    if not r.ok:
-        raise SessionAbort(f"cannot arm the dead-man timer: {r.err.strip()}")
-
-
-def manual_deadman(host: Host, prof: dict, token: str, session: str, deadline: float,
-                   log=print) -> int:
-    q = Quiet(host, prof, log)
-    st = q.state()
-    if st is None or st["owner"].get("token") != token:
-        log("dead-man: manual bench mode is over; disarming")
-        disarm_deadman(host, prof, session)
-        return 0
-    if lease.owner_alive(host, st["owner"], st.get("boot_id")) and host.now() < deadline:
-        return 0
-    why = "maximum duration passed" if host.now() >= deadline else "owner process gone"
-    log(f"dead-man: {why}; restoring manual bench mode")
-    if q.off(token=token, reason=f"dead-man: {why}"):
-        disarm_deadman(host, prof, session)
-        return 0
-    return 1
-
-
-def disarm_deadman(host: Host, prof: dict, session: str) -> None:
-    host.run(["systemctl", "--user", "stop", f"{unit_names(prof, session)['deadman']}.timer"])
-
-
-DEADMAN_CPU = "deadman-cpu.json"
-
-
-def account_deadman_cpu(sdir: str) -> None:
-    """Add this process's CPU time (and its waited-for children's, such as systemctl) to
-    the session's dead-man total. Each run exits within seconds and its cgroup goes with
-    it, so a run that ends inside a measured window cannot be read from its cgroup at the
-    end; the driver subtracts the growth of this total from the foreign CPU instead. A run
-    still alive at either end of the window is its own cgroup, as before, and records
-    itself only when it exits; the error is at most part of one run, towards leniency."""
-    ru = [resource.getrusage(w) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
-    cpu = sum(r.ru_utime + r.ru_stime for r in ru)
-    path = os.path.join(sdir, DEADMAN_CPU)
-    rec = read_json(path, {"cpu_s": 0.0, "runs": 0})
-    write_json_atomic(path, {"cpu_s": round(float(rec.get("cpu_s", 0.0)) + cpu, 6),
-                             "runs": int(rec.get("runs", 0)) + 1})
-
-
-def deadman_cpu_s(sdir: str) -> float:
-    return float(read_json(os.path.join(sdir, DEADMAN_CPU), {"cpu_s": 0.0}).get("cpu_s", 0.0))
-
-
-def deadman(host: Host, prof: dict, sdir: str, token: str, unit: str, log=print) -> int:
-    try:
-        return _deadman(host, prof, sdir, token, unit, log)
-    finally:
-        try:
-            account_deadman_cpu(sdir)
-        except OSError as e:
-            log(f"dead-man: cannot record its CPU time: {e}")
-
-
-def _deadman(host: Host, prof: dict, sdir: str, token: str, unit: str, log=print) -> int:
-    q = Quiet(host, prof, log)
-    st = q.state()
-    session = os.path.basename(sdir.rstrip("/"))
-    active = probe.unit_state(host, unit)["ActiveState"] in ("active", "activating",
-                                                              "deactivating")
-    if st is None or st["owner"].get("token") != token:
-        if not active:
-            log("dead-man: session over and restored; disarming")
-            disarm_deadman(host, prof, session)
-        return 0
-    hb = read_json(os.path.join(sdir, "heartbeat.json"), {})
-    if active and hb.get("deadline") and time.time() > hb["deadline"]:
-        log(f"dead-man: deadline passed during {hb.get('what')}; stopping {unit}")
-        host.run(["systemctl", "--user", "stop", unit], timeout=300)
-        active = False
-    if not active:
-        tries_path = os.path.join(sdir, "deadman-tries.json")
-        tries = read_json(tries_path, {"n": 0})["n"] + 1
-        write_json_atomic(tries_path, {"n": tries})
-        log(f"dead-man: driver gone and bench mode still on; restoring (attempt {tries})")
-        if q.off(token=token, reason="dead-man"):
-            disarm_deadman(host, prof, session)
-        elif tries >= 60:
-            log("dead-man: giving up after 60 attempts; see `quiet status`")
-            disarm_deadman(host, prof, session)
-            return 1
-    return 0
-
-
-def recover(host: Host, prof: dict, log=print) -> int:
-    """Boot-time recovery: restore a bench mode whose owner is gone."""
-    q = Quiet(host, prof, log)
-    rc = 0
-    rp = prof["recover"]
-    if q.state() is None:
-        log("recover: bench mode is off")
-    else:
-        deadline = host.monotonic() + rp["docker_wait_s"]
-        while not host.run(["docker", "info"], timeout=20).ok:
-            if host.monotonic() >= deadline:
-                log("recover: docker still unavailable; restoring what can be")
-                break
-            host.sleep(3)
-        try:
-            rc = 0 if q.off(reason="boot recovery") else 1
-        except lease.LeaseError as e:
-            log(f"recover: {e}; left alone")
-            return 0
-    # Brightness and volume need a graphical session: wait for the owner to log in.
-    deadline = host.monotonic() + rp["display_wait_s"]
-    while not q.apply_pending_display():
-        if host.monotonic() >= deadline:
-            log("recover: no graphical session yet; display stays pending "
-                "(applied by the next quiet off or quiet on)")
-            break
-        host.sleep(rp["poll_s"])
-    return rc
-
-
-# Contamination -----------------------------------------------------------------------------
-def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[str],
-                  timers_before: list | None, timers_after: list | None,
-                  ollama_after: list | None, foreign_gpu: list[str],
-                  window: dict | None = None) -> list[str]:
-    """Pure: why a measured iteration is not clean (empty list = clean).
-
-    `window` describes the measured window: `activity` (cgroups.cpu_activity with new
-    processes counted), `swap_pages`, `disk_bytes` and `throttle` (NVML reasons seen)."""
-    c = prof["contamination"]
-    ollama_unit = prof["live"]["ollama_unit"]
-    reasons = []
-    w = window if window is not None else {}
-    secs = max(float(w.get("seconds") or 0), 1.0)
-    act = w.get("activity") or {"foreign": []}
-    for x in act["foreign"]:
-        if x["pct"] > c["foreign_proc_cpu_pct_max"]:
-            reasons.append(f"foreign process {x['comm']}({x['pid']}) used {x['cpu_s']} "
-                           f"CPU-s ({x['pct']}% of a core)")
-    fc = w.get("foreign_cpu_s")
-    if fc is None:
-        reasons.append("foreign CPU unreadable")
-    else:
-        rate = round(fc / secs, 3)
-        if rate > c["foreign_cpu_rate_max"]:
-            top = ", ".join(f"{x['comm']}({x['pid']})" for x in act["foreign"][:5])
-            reasons.append(f"foreign CPU {fc} CPU-s in {secs:.0f} s ({rate} CPU-s/s, limit "
-                           f"{c['foreign_cpu_rate_max']})"
-                           + (f"; busiest processes: {top}" if top else
-                              "; no running process to name (it exited)"))
-    sw = w.get("swap_pages")
-    if sw is None:
-        reasons.append("swap activity unreadable")
-    elif sw > c["max_swap_pages"]:
-        reasons.append(f"swap: {sw} pages in or out during the run")
-    db = w.get("disk_bytes")
-    if db is None:
-        reasons.append("disk I/O unreadable")
-    else:
-        db = max(0, db - (w.get("own_disk_bytes") or 0))
-        if db > c["disk_mib_max"] * 2 ** 20:
-            reasons.append(f"disk I/O: {db / 2 ** 20:.0f} MiB beyond the session's own during "
-                           f"the run (limit {c['disk_mib_max']})")
-    for name in w.get("throttle") or []:
-        reasons.append(f"GPU throttled ({name}) during the run")
-    for k, a in live_after.items():
-        b = live_before.get(k)
-        if a is None or b is None:
-            reasons.append(f"live service {k}: CPU unreadable")
-            continue
-        limit = c["ollama_cpu_s_max"] if k == ollama_unit else c["live_cpu_s_max"]
-        if a < b:  # the cgroup counter went back: the service restarted mid-run
-            reasons.append(f"live service {k} restarted during the run")
-        elif a - b > limit:
-            reasons.append(f"live service {k} used {a - b:.2f} CPU-s (limit {limit})")
-    if ollama_after:
-        reasons.append(f"Ollama loaded a model during the run: {ollama_after}")
-    reasons += [f"quiet state drifted: {d}" for d in drift]
-    if timers_before is None or timers_after is None:
-        reasons.append("timers unreadable")
-    else:
-        last = {(t["unit"], t["user"]): t["last"] for t in timers_before}
-        own_prefix = f"{prof['units']['prefix']}-"
-        for t in timers_after:
-            if (t["unit"] or "").startswith(own_prefix):
-                continue  # the session's own dead-man timer
-            if t["last"] and t["last"] != last.get((t["unit"], t["user"])):
-                reasons.append(f"timer fired: {t['unit']}")
-    reasons += [f"foreign GPU process: {g}" for g in foreign_gpu]
-    return reasons
-
-
-def slot_swap_trigger(slot: dict, prev: dict | None, first: bool) -> str:
-    """Pure: the label recorded with the swap check before `slot`. Swap is checked before
-    every slot (a reset pulls pages back into RAM, so any later launch can push them out
-    again); the label says why the slot was most at risk, for the audit.
-
-    `first`: no slot has been checked yet in this driver run. `prev` describes the last slot
-    this run launched (None: none yet): `swap_pages` moved in its measured window (None:
-    unknown, as when the workload failed mid-window) and `first_launch` (it started its
-    configuration for the first time in this run; a large model's first load pushes other
-    processes' pages out, and they trickle back in during later windows)."""
-    if first:
-        return "first-slot"
-    if slot.get("try", 0) > 0:
-        return "retry"
-    if prev is not None and (prev.get("swap_pages") is None or prev["swap_pages"] > 0):
-        return "swap-moved"
-    if prev is not None and prev.get("first_launch"):
-        return "after-first-launch"
-    return "every-slot"
-
-
-def swap_reset_refused(rec: dict) -> bool:
-    """Pure: whether a failed swap reset was refused before swap was touched, so the session
-    may carry on: the driver's own refusal (Ollama holds a model or cannot be asked) or the
-    root helper's memory check (`die`, exit 2, "swap-reset refused"). Anything else (sudo
-    refusing, swapoff or swapon failing, a usage error) is not a clean refusal."""
-    if rec.get("ok"):
-        return False
-    if rec.get("refused"):
-        return True
-    return rec.get("rc") == 2 and "swap-reset refused" in (rec.get("output") or "")
-
-
-def swap_left_off(rec: dict) -> bool:
-    """Pure: whether swap that was on before a reset is not on (or unknown) after it."""
-    before, after = rec.get("before_swap_total_mib"), rec.get("after_swap_total_mib")
-    return (before is None or before > 0) and not after
 
 
 # The driver --------------------------------------------------------------------------------
@@ -396,9 +57,8 @@ class Driver:
         self.last_end: float | None = None
         self.baseline: dict | None = None
         self.baseline_round: int | None = None
-        self.swap_rec: dict | None = None
-        self.slot_swap_rec: dict | None = None  # the check just before the current slot
-        self.slot_checked = False  # a slot's swap check has run in this driver run
+        self.swap = SwapResets(self.q, self.journal, self.plan["session"],
+                               lambda secs, what: heartbeat(self.sdir, secs, what), self.log)
         self.prev_slot: dict | None = None  # the last launched slot; see slot_swap_trigger
         self.launched: set[str] = set()  # configurations started in this driver run
         self.gpu_lock = lease.GpuLock(prof["paths"]["gpu_lock"])
@@ -435,7 +95,7 @@ class Driver:
             self._enter()
             self._swappiness()
             sched = self._schedule()
-            self._swap_reset()
+            self.swap.at_start()
             if self.plan["session"]["require_cpu_energy"] and \
                     energy.read_cpu(self.q) is None:
                 raise SessionAbort("CPU energy required (require_cpu_energy) but the root "
@@ -451,10 +111,10 @@ class Driver:
                 slot = pending[0]
                 if slot["round"] != round_:
                     round_ = slot["round"]
-                    self._round_swap_reset(round_)
+                    self.swap.before_round(round_)
                 # Before any re-baseline and the slot's cool-down and gate, so the reset's
                 # I/O and CPU stay outside every measured or idle reference window.
-                self._slot_swap_reset(slot)
+                self.swap.before_slot(slot, self.prev_slot)
                 self._maybe_rebaseline(slot)
                 status = self._slot(slot)
                 rec = self.journal.append("end", slot=slot["slot"], **status)
@@ -507,24 +167,6 @@ class Driver:
                 self.host.sleep(self.prof["gate"]["poll_s"])
                 waited += self.prof["gate"]["poll_s"]
 
-    def _swap_reset(self) -> None:
-        """With session.swap_reset, empty swap after the machine is quiet (most memory
-        free) and before the baseline. Fails closed: no helper, no sudo, or a failed or
-        refused reset ends the session."""
-        self.swap_rec = None
-        if not self.plan["session"]["swap_reset"]:
-            return
-        heartbeat(self.sdir, 900, "swap reset")
-        try:
-            rec = self.q.swap_reset()
-        except QuietError as e:
-            raise SessionAbort(f"swap reset unavailable: {e}") from e
-        self.swap_rec = rec
-        if not rec["ok"]:
-            raise SessionAbort(f"swap reset failed: {rec['output']}")
-        if swap_left_off(rec):
-            raise SessionAbort(f"swap reset left swap off: {rec['output']}")
-
     def _swappiness(self) -> None:
         """With session.swappiness, lower vm.swappiness for the session (swap regrows at the
         default 60 and contaminates later rounds). Restored with bench mode. Fails closed."""
@@ -535,73 +177,6 @@ class Driver:
             self.q.set_swappiness(self.token, int(v))
         except QuietError as e:
             raise SessionAbort(f"swappiness unavailable: {e}") from e
-
-    def _round_swap_reset(self, round_: int) -> None:
-        """With session.swap_reset_round_mib, empty swap again before a new round once more
-        than that is in use. Same checks and failure as the reset at the start (Ollama must
-        be empty, helper and sudo needed); any failure ends the session."""
-        limit = self.plan["session"]["swap_reset_round_mib"]
-        if limit is None:
-            return
-        used = probe.meminfo(self.host)["swap_used_mib"]
-        if used is not None and used <= limit:
-            self.journal.append("swap-check", round=round_, swap_used_mib=round(used, 1),
-                                limit_mib=limit)
-            return
-        self.log(f"round {round_}: swap in use {used} MiB (limit {limit}); resetting")
-        heartbeat(self.sdir, 900, "swap reset")
-        try:
-            rec = self.q.swap_reset()
-        except QuietError as e:
-            raise SessionAbort(f"swap reset before round {round_} unavailable: {e}") from e
-        self.journal.append("swap-reset", round=round_, limit_mib=limit, **rec)
-        if not rec["ok"]:
-            raise SessionAbort(f"swap reset before round {round_} failed: {rec['output']}")
-        if swap_left_off(rec):
-            raise SessionAbort(f"swap reset before round {round_} left swap off: "
-                               f"{rec['output']}")
-
-    def _slot_swap_reset(self, slot: dict) -> None:
-        """With session.swap_reset_slot_mib, check swap before every slot and empty it once
-        more than that is in use. Each check is journalled (`swap-check` or `swap-reset`,
-        with the slot, trigger label and floor) and kept for the slot's result. A reset
-        refused before swap was touched (swap_reset_refused) is recorded and the session
-        carries on, the contamination rule judging the slot; any other failure, or swap
-        left off, ends the session through the normal restore path."""
-        self.slot_swap_rec = None
-        floor = self.plan["session"]["swap_reset_slot_mib"]
-        if floor is None:
-            return
-        trigger = slot_swap_trigger(slot, self.prev_slot, not self.slot_checked)
-        self.slot_checked = True
-        used = probe.meminfo(self.host)["swap_used_mib"]
-        ctx = {"slot": slot["slot"], "round": slot["round"], "trigger": trigger,
-               "floor_mib": floor}
-        if used is not None and used <= floor:
-            rec = {**ctx, "swap_used_mib": round(used, 1)}
-            self.journal.append("swap-check", **rec)
-            self.slot_swap_rec = {"action": "check", **rec}
-            return
-        self.log(f"slot {slot['slot']} ({trigger}): swap in use {used} MiB (floor {floor}); "
-                 "resetting")
-        heartbeat(self.sdir, 900, "swap reset")
-        try:
-            rec = self.q.swap_reset()
-        except QuietError as e:
-            rec = {"ok": False, "rc": None, "output": str(e),
-                   "refused": str(e).startswith("swap reset refused"),
-                   "before_swap_used_mib": used, "after_swap_used_mib": None, "at": utcnow()}
-        rec = {**ctx, **rec, "refused": swap_reset_refused(rec)}
-        self.journal.append("swap-reset", **rec)
-        self.slot_swap_rec = {"action": "reset", **rec}
-        if rec["ok"] and not swap_left_off(rec):
-            return
-        if rec["refused"]:
-            self.log(f"swap reset before slot {slot['slot']} refused; carrying on (the "
-                     "contamination rule judges the slot)")
-            return
-        what = "left swap off" if rec["ok"] else "failed"
-        raise SessionAbort(f"swap reset before slot {slot['slot']} {what}: {rec['output']}")
 
     def _manifest(self) -> None:
         st = self.q.state() or {}
@@ -623,7 +198,7 @@ class Driver:
             "live_services": sorted(cgroups.live_cgroups(self.host, self.prof)),
             "live_identity": identity.live_identity(self.host, self.prof),
             "memory": probe.meminfo(self.host),
-            "swap_reset": self.swap_rec,
+            "swap_reset": self.swap.start_rec,
             # Environment each configuration's workload runs with (paths such as
             # LD_LIBRARY_PATH; private, never published).
             "workload_env": {cid: dict(c["params"]["env"]) for cid, c in self.cfgs.items()
@@ -815,7 +390,7 @@ class Driver:
         result: dict = {"slot": slot, "config": cfg["id"], "workload": cfg["workload"],
                         "params": cfg["params"], "toggles": cfg["toggles"],
                         "frozen": self.frozen[cfg["id"]], "cool": cool, "gate": g,
-                        "swap_check": self.slot_swap_rec,
+                        "swap_check": self.swap.slot_rec,
                         "baseline": None if self.baseline is None else {
                             k: self.baseline.get(k)
                             for k in ("session", "at", "at_epoch", "cpu", "gpu", "fan")}}
@@ -832,108 +407,34 @@ class Driver:
             live = cgroups.live_cgroups(self.host, self.prof)
             result["snapshot_before"] = probe.snapshot(self.host, self.prof)
             tb, lb = probe.timers(self.host), cgroups.cgroup_cpu(self.host, live)
-            p0, sw0, d0 = (probe.proc_table(self.host), probe.swap_pages(self.host),
-                           probe.disk_bytes(self.host))
-            own = cgroups.own_marker(self.prof, self.session)
-            # Totals from cgroup usage: per-process ticks and /proc/stat disagree on
-            # NO_HZ_FULL kernels, and exited processes are only in their cgroup.
-            own_cg0 = cgroups.own_cgroups(own, p0)
-            dcg = probe.unit_cgroup(self.host, self.unit, user=True)
-            if dcg:
-                own_cg0.add(dcg)
-            tot0 = probe.cgroup_total_s(self.host)
-            dm0 = deadman_cpu_s(self.sdir)
-            own0 = {cg: probe.cgroup_usage_s(self.host, cg) for cg in own_cg0}
-            live0 = cgroups.cgroup_cpu(self.host, live)
-            io0 = {pid: probe.proc_io(self.host, pid) for pid, p in p0.items()
-                   if cgroups.is_own_cgroup(own, p["cgroup"])}
-            sampler = Sampler(self.host, self.prof, os.path.join(idir, "samples.jsonl"),
-                              pid_fn=w.pid).start()
+            win = Window(self.host, self.prof, self.session, self.unit, self.sdir, live).open()
+            samples_path = os.path.join(idir, "samples.jsonl")
+            sampler = Sampler(self.host, self.prof, samples_path, pid_fn=w.pid).start()
             e0 = energy.reading(self.host, self.q)
             t0 = self.host.monotonic()
             m = w.measure()
             result["measure_s"] = self.host.monotonic() - t0
             e1 = energy.reading(self.host, self.q)
-            p1, sw1, d1 = (probe.proc_table(self.host), probe.swap_pages(self.host),
-                           probe.disk_bytes(self.host))
-            tot1 = probe.cgroup_total_s(self.host)
-            dm_d = round(max(0.0, deadman_cpu_s(self.sdir) - dm0), 3)
-            live1 = cgroups.cgroup_cpu(self.host, live)
-            own_cg = own_cg0 | cgroups.own_cgroups(own, p1)
-            own_d = sum(max(0.0, (probe.cgroup_usage_s(self.host, cg) or 0.0)
-                            - (own0.get(cg) or 0.0)) for cg in own_cg)
-            live_d = sum(max(0.0, live1[k] - live0[k]) for k in live
-                         if live0.get(k) is not None and live1.get(k) is not None)
-            foreign_cpu = None if tot0 is None or tot1 is None else \
-                round(max(0.0, (tot1 - tot0) - own_d - live_d - dm_d), 3)
-            # Own I/O per process (/proc/PID/io): the io controller is not delegated to user
-            # units, so the units' io.stat does not exist. Own processes that exit within
-            # the window are missed, which errs towards contamination.
-            own_r = own_w = 0
-            for pid, p in p1.items():
-                if not cgroups.is_own_cgroup(own, p["cgroup"]):
-                    continue
-                now, then = probe.proc_io(self.host, pid), io0.get(pid) or (0, 0)
-                if now:
-                    own_r += max(0, now[0] - then[0])
-                    own_w += max(0, now[1] - then[1])
+            win.close()
             sampler.stop()
             la, ta = cgroups.cgroup_cpu(self.host, live), probe.timers(self.host)
             result["snapshot_after"] = probe.snapshot(self.host, self.prof)
             result.update(m)
             result["energy"] = energy.window(e0, e1)
-            smp = read_jsonl(os.path.join(idir, "samples.jsonl"))
+            smp = read_jsonl(samples_path)
             result["energy"]["gpu_j_sampled"] = energy.sampled_gpu_j(smp, e0["t"], e1["t"])
             result["energy"]["gpu_sampled_phase_j"] = energy.sampled_gpu_phases(
                 smp, m.get("requests") or [])
             if s["require_cpu_energy"] and result["energy"]["cpu_package_j"] is None:
                 raise WorkloadError("CPU energy required but unavailable for this iteration")
-            live_paths = {v for v in live.values() if v}
-            hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
-            act = cgroups.cpu_activity(p0, p1, hz, max(result["measure_s"], 1e-3), own,
-                                    live_paths, count_new=True)
-            window = {"seconds": result["measure_s"], "activity": act,
-                      "foreign_cpu_s": foreign_cpu,
-                      "swap_pages": None if sw0 is None or sw1 is None else sw1 - sw0,
-                      "disk_bytes": None if d0 is None or d1 is None else d1 - d0,
-                      "own_disk_bytes": own_r + own_w}
+            window = win.judged(result["measure_s"])
             self.prev_slot["swap_pages"] = window["swap_pages"]
-            foreign, seen_bits, cap_samples, gpu_samples = [], 0, 0, 0
-            for line in read_jsonl(os.path.join(idir, "samples.jsonl")):
-                for a in line.get("gpu_apps") or []:
-                    cg = p1.get(a["pid"], {}).get("cgroup", "")
-                    if not cgroups.is_own_cgroup(own, cg) and \
-                            not cgroups.in_cgroups(cg, live_paths):
-                        foreign.append(f"{a['name']}({a['pid']})")
-                bits = probe.clock_event_bits(
-                    (line.get("gpu") or {}).get("clocks_event_reasons_active"))
-                if bits is not None:
-                    gpu_samples += 1
-                    seen_bits |= bits
-                    cap_samples += probe.has_sw_power_cap(bits)
-            window["throttle"] = probe.throttle_judged(seen_bits)
-            result["window"] = {"foreign_cpu_s": foreign_cpu,
-                                "own_cpu_s_cgroup": round(own_d, 3),
-                                "deadman_cpu_s": dm_d,
-                                "own_cgroups": sorted(own_cg),
-                                "process_foreign_cpu_s": act["foreign_cpu_s"],
-                                "foreign": act["foreign"][:20],
-                                "kernel_cpu_s": round(act["kernel_ticks"] / hz, 3),
-                                "own_cpu_s": round(act["own_ticks"] / hz, 3),
-                                "swap_pages": window["swap_pages"],
-                                # from just before the launch: a load's swap-out, outside
-                                # the window and not judged, but on record
-                                "swap_pages_since_launch": None if sw_launch is None or
-                                sw1 is None else sw1 - sw_launch,
-                                "disk_bytes": window["disk_bytes"],
-                                "own_read_bytes": own_r, "own_write_bytes": own_w,
-                                "gpu_clock_event_bits": hex(seen_bits),
-                                "sw_power_cap_fraction": round(cap_samples / gpu_samples, 3)
-                                if gpu_samples else None}
-            reasons = contamination(self.prof, lb, la, self.q.check(), tb, ta,
-                                    probe.ollama_loaded(self.host,
-                                                        self.prof["live"]["ollama_url"]),
-                                    sorted(set(foreign)), window)
+            gpu = gpu_window(smp, win.p1, win.own, win.live_paths)
+            window["throttle"] = probe.throttle_judged(gpu["bits"])
+            result["window"] = win.record(window, gpu, sw_launch)
+            reasons = judge(self.prof, lb, la, self.q.check(), tb, ta,
+                            probe.ollama_loaded(self.host, self.prof["live"]["ollama_url"]),
+                            sorted(set(gpu["foreign"])), window)
             result["live_cpu_s"] = {k: (None if la.get(k) is None or lb.get(k) is None
                                         else round(la[k] - lb[k], 3)) for k in la}
             result["samples"] = sampler.count

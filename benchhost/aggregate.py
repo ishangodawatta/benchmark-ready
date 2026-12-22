@@ -17,7 +17,7 @@ import os
 import statistics
 import time
 
-from .driver import swap_left_off
+from .swap import swap_left_off
 from .journal import CLEAN
 from .store import ensure_private_dir, read_json, read_jsonl
 

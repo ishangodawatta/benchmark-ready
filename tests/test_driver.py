@@ -2,7 +2,7 @@ import json
 import os
 
 import pytest
-from benchhost import driver, lease, workloads
+from benchhost import contamination, driver, lease, supervise, swap, workloads
 from benchhost.journal import Journal
 from benchhost.quiet import Quiet
 from benchhost.store import read_jsonl, write_json_atomic
@@ -389,7 +389,7 @@ QUIET_WINDOW = {"seconds": 10.0, "foreign_cpu_s": 0.0, "activity": {"foreign": [
 
 
 def test_window_unreadable_is_contamination(prof):
-    r = driver.contamination(prof, {}, {}, [], [], [], [], [], None)
+    r = contamination.judge(prof, {}, {}, [], [], [], [], [], None)
     assert set(r) == {"foreign CPU unreadable", "swap activity unreadable",
                       "disk I/O unreadable"}
 
@@ -400,7 +400,7 @@ def test_window_rules(prof):
                                   {"comm": "b", "pid": 2, "cpu_s": 0.1, "pct": 9.0}]},
          "swap_pages": 3, "disk_bytes": 70 * 2 ** 20,
          "own_disk_bytes": 5 * 2 ** 20, "throttle": ["hw-thermal-slowdown"]}
-    r = driver.contamination(prof, {}, {}, [], [], [], [], [], w)
+    r = contamination.judge(prof, {}, {}, [], [], [], [], [], w)
     assert any("b(2)" in x and "9.0%" in x for x in r)
     assert not any(x.startswith("foreign process a(1)") for x in r)
     assert any("0.25 CPU-s/s" in x and "a(1)" in x for x in r), r
@@ -413,9 +413,9 @@ def test_window_rules(prof):
 def test_foreign_cpu_is_a_rate_not_a_total(prof):
     """A long window with a trickle of foreign CPU stays clean."""
     w = dict(QUIET_WINDOW, seconds=3600.0, foreign_cpu_s=30.0)
-    assert driver.contamination(prof, {}, {}, [], [], [], [], [], w) == []
+    assert contamination.judge(prof, {}, {}, [], [], [], [], [], w) == []
     w["seconds"] = 60.0
-    r = driver.contamination(prof, {}, {}, [], [], [], [], [], w)
+    r = contamination.judge(prof, {}, {}, [], [], [], [], [], w)
     assert any("foreign CPU" in x for x in r)
 
 
@@ -431,7 +431,7 @@ def test_own_cgroups_from_processes():
 
 def test_own_model_page_in_is_not_foreign_io(prof):
     w = dict(QUIET_WINDOW, disk_bytes=2 * 2 ** 30, own_disk_bytes=2 * 2 ** 30 - 2 ** 20)
-    assert driver.contamination(prof, {}, {}, [], [], [], [], [], w) == []
+    assert contamination.judge(prof, {}, {}, [], [], [], [], [], w) == []
 
 
 def test_cpu_activity_splits_own_live_kernel_foreign():
@@ -480,15 +480,15 @@ def test_contamination_rule():
     from fakes import make_profile
     prof = make_profile(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
     before = {"assistant.service": 1.0, "ollama.service": 5.0}
-    assert driver.contamination(prof, before, {"assistant.service": 1.5,
+    assert contamination.judge(prof, before, {"assistant.service": 1.5,
                                                "ollama.service": 5.1}, [], [], [], [], [],
                                 QUIET_WINDOW) == []
-    r = driver.contamination(prof, before, {"assistant.service": 3.0, "ollama.service": 6.0},
+    r = contamination.judge(prof, before, {"assistant.service": 3.0, "ollama.service": 6.0},
                              ["x"], [{"unit": "t", "user": False, "last": 1}],
                              [{"unit": "t", "user": False, "last": 2}], ["m"], ["g(1)"],
                              QUIET_WINDOW)
     assert len(r) == 6
-    assert driver.contamination(prof, before, {"assistant.service": None,
+    assert contamination.judge(prof, before, {"assistant.service": None,
                                                "ollama.service": 5.0}, [], [], [], [], [])
 
 
@@ -499,10 +499,10 @@ def test_deadman_restores_when_driver_gone(machine, prof, tmp_path):
     sdir = str(tmp_path / "sess")
     os.makedirs(sdir)
     write_json_atomic(os.path.join(sdir, "heartbeat.json"), {"deadline": 1e12})
-    assert driver.deadman(machine, prof, sdir, "tokd", "bench-s.service") == 0
+    assert supervise.deadman(machine, prof, sdir, "tokd", "bench-s.service") == 0
     assert q.state() is not None, "driver alive and within deadline: nothing happens"
     machine.units["bench-s.service"]["active"] = False  # SIGKILL
-    driver.deadman(machine, prof, sdir, "tokd", "bench-s.service")
+    supervise.deadman(machine, prof, sdir, "tokd", "bench-s.service")
     assert q.state() is None
     assert ["systemctl", "--user", "stop", "bench-sess-deadman.timer"] in machine.calls
 
@@ -514,7 +514,7 @@ def test_deadman_stops_driver_past_deadline(machine, prof, tmp_path):
     sdir = str(tmp_path / "sess")
     os.makedirs(sdir)
     write_json_atomic(os.path.join(sdir, "heartbeat.json"), {"deadline": 1.0})
-    driver.deadman(machine, prof, sdir, "tokd", "bench-s.service")
+    supervise.deadman(machine, prof, sdir, "tokd", "bench-s.service")
     assert ["systemctl", "--user", "stop", "bench-s.service"] in machine.calls
     assert q.state() is None
 
@@ -523,10 +523,10 @@ def test_recover_at_boot(machine, prof):
     q = Quiet(machine, prof)
     machine.unit("bench-s.service", active=True)
     q.on(lease.owner_for_unit("bench-s.service", "tokr", "s"))
-    assert driver.recover(machine, prof) == 0
+    assert supervise.recover(machine, prof) == 0
     assert q.state() is not None, "owner alive: recover leaves it"
     machine.write("/proc/sys/kernel/random/boot_id", "new-boot\n")
-    assert driver.recover(machine, prof) == 0
+    assert supervise.recover(machine, prof) == 0
     assert q.state() is None
 
 
@@ -543,7 +543,7 @@ def test_recover_waits_long_for_docker_and_a_login(machine, prof):
         if t - start > 1200:
             machine.session = "9"
     machine.on_sleep = login_later
-    assert driver.recover(machine, prof) == 0
+    assert supervise.recover(machine, prof) == 0
     assert q.state() is None
     assert machine.containers["d" * 64]["running"]
     assert q.display_pending() is None
@@ -556,7 +556,7 @@ def test_recover_gives_up_on_display_but_keeps_it_pending(machine, prof):
     q.on(lease.owner_for_unit("bench-s.service", "tokr", "s"))
     machine.write("/proc/sys/kernel/random/boot_id", "new-boot\n")
     machine.session = None
-    assert driver.recover(machine, prof) == 0
+    assert supervise.recover(machine, prof) == 0
     assert q.state() is None and q.display_pending() is not None
 
 
@@ -579,7 +579,7 @@ def test_launch_refused_whilst_held_leaves_nothing(machine, prof, tmp_path):
     plan = tmp_path / "p.toml"
     plan.write_text(PLAN)
     with pytest.raises(SystemExit, match="already on"):
-        driver.launch(machine, prof, None, str(plan))
+        supervise.launch(machine, prof, None, str(plan))
     assert not os.path.exists(prof["paths"]["results_dir"]) or \
         os.listdir(prof["paths"]["results_dir"]) == []
     assert not any(c[0] == "systemd-run" for c in machine.calls)
@@ -588,7 +588,7 @@ def test_launch_refused_whilst_held_leaves_nothing(machine, prof, tmp_path):
 def test_launch_builds_unit_with_stop_post_restore(machine, prof, tmp_path):
     plan = tmp_path / "p.toml"
     plan.write_text(PLAN)
-    info = driver.launch(machine, prof, None, str(plan))
+    info = supervise.launch(machine, prof, None, str(plan))
     run = next(c for c in machine.calls if c[0] == "systemd-run")
     assert f"--unit={info['unit']}" in run and "--collect" in run
     post = next(run[i + 1] for i, x in enumerate(run) if x == "-p"
@@ -603,7 +603,7 @@ def test_stop_timeout_covers_the_restore(machine, tmp_path):
     prof = make_profile(str(tmp_path), containers={"health_wait_s": 300})
     plan = tmp_path / "p.toml"
     plan.write_text(PLAN)
-    driver.launch(machine, prof, None, str(plan))
+    supervise.launch(machine, prof, None, str(plan))
     run = next(c for c in machine.calls if c[0] == "systemd-run")
     t = next(int(x.split("=")[1]) for x in run if x.startswith("TimeoutStopSec="))
     assert t >= 300 + 300
@@ -639,11 +639,11 @@ def test_test_session_without_thermal(machine, prof, tmp_path):
 def test_own_deadman_firing_is_not_contamination(prof):
     t0 = [{"unit": "bench-x-deadman.timer", "user": True, "last": 1}]
     t1 = [{"unit": "bench-x-deadman.timer", "user": True, "last": 2}]
-    assert driver.contamination(prof, {}, {}, [], t0, t1, [], [], QUIET_WINDOW) == []
+    assert contamination.judge(prof, {}, {}, [], t0, t1, [], [], QUIET_WINDOW) == []
 
 
 def test_live_service_restart_is_contamination(prof):
-    r = driver.contamination(prof, {"assistant.service": 17.0}, {"assistant.service": 0.2},
+    r = contamination.judge(prof, {"assistant.service": 17.0}, {"assistant.service": 0.2},
                              [], [], [], [], [], QUIET_WINDOW)
     assert r == ["live service assistant.service restarted during the run"]
 
@@ -1438,7 +1438,7 @@ def test_slot_swap_reset_without_the_helper_fails_before_quiet(machine, prof, tm
     ({"try": 0}, None, False, "every-slot"),  # earlier slots of the run never launched
 ])
 def test_slot_swap_trigger(slot, prev, first, want):
-    assert driver.slot_swap_trigger(slot, prev, first) == want
+    assert swap.slot_swap_trigger(slot, prev, first) == want
 
 
 @pytest.mark.parametrize("rec,want", [
@@ -1451,7 +1451,7 @@ def test_slot_swap_trigger(slot, prev, first, want):
     ({"ok": True, "rc": 0, "output": "swap-reset: ok"}, False),
 ])
 def test_swap_reset_clean_refusal(rec, want):
-    assert driver.swap_reset_refused(rec) is want
+    assert swap.swap_reset_refused(rec) is want
 
 
 def test_gate_or_cool_timeout_keeps_the_previous_launch_facts(machine, tmp_path,
@@ -1501,10 +1501,10 @@ def test_manifest_unit_counts_match_quiet(machine, tmp_path):
 def test_deadman_accounts_its_own_cpu(machine, prof, tmp_path):
     sdir = str(tmp_path / "s")
     os.makedirs(sdir)
-    driver.deadman(machine, prof, sdir, "tokd", "bench-s.service")
-    first = json.load(open(os.path.join(sdir, driver.DEADMAN_CPU)))
-    driver.deadman(machine, prof, sdir, "tokd", "bench-s.service")
-    second = json.load(open(os.path.join(sdir, driver.DEADMAN_CPU)))
+    supervise.deadman(machine, prof, sdir, "tokd", "bench-s.service")
+    first = json.load(open(os.path.join(sdir, supervise.DEADMAN_CPU)))
+    supervise.deadman(machine, prof, sdir, "tokd", "bench-s.service")
+    second = json.load(open(os.path.join(sdir, supervise.DEADMAN_CPU)))
     assert first["runs"] == 1 and second["runs"] == 2
     assert 0 < first["cpu_s"] <= second["cpu_s"]
 
@@ -1516,7 +1516,7 @@ def test_deadman_cpu_in_the_window_is_not_foreign(machine, prof, tmp_path, monke
     sdir = make_session(prof, tmp_path)
     dm = "/user.slice/user-1000.slice/user@1000.service/app.slice/" \
          "bench-20260101T000000Z-dry-deadman.service"
-    path = os.path.join(sdir, driver.DEADMAN_CPU)
+    path = os.path.join(sdir, supervise.DEADMAN_CPU)
 
     def deadman_ran(m):
         m.add_cgroup_cpu(dm, 0.9)

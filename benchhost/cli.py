@@ -8,7 +8,8 @@ import re
 import sys
 import time
 
-from . import aggregate, driver, gate, identity, lease, probe, profile, thermal
+from . import aggregate, driver, gate, identity, lease, probe, profile, supervise, thermal
+from .errors import SessionAbort
 from .hostio import Host
 from .quiet import Quiet, QuietError
 
@@ -137,15 +138,15 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
             out(r)
             return 0 if r["result"] == "cool" else 1
         elif args.cmd in ("run", "resume"):
-            info = driver.launch(host, prof, args.profile,
+            info = supervise.launch(host, prof, args.profile,
                                  args.plan if args.cmd == "run" else None,
                                  resume=args.session if args.cmd == "resume" else None,
                                  log=_log)
             out(info)
             if args.follow:
-                return driver.follow(host, info["unit"], log=_log)
+                return supervise.follow(host, info["unit"], log=_log)
         elif args.cmd == "stop":
-            unit = driver.unit_names(prof, args.session)["driver"]
+            unit = supervise.unit_names(prof, args.session)["driver"]
             r = host.run(["systemctl", "--user", "stop", unit], timeout=600)
             return 0 if r.ok else 1
         elif args.cmd == "aggregate":
@@ -162,15 +163,15 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
             out(rec)
             return 0 if rec["ok"] else 1
         elif args.cmd == "recover":
-            return driver.recover(host, prof, log=_log)
+            return supervise.recover(host, prof, log=_log)
         elif args.cmd == "drive":
             return driver.Driver(host, prof, args.profile, args.session_dir, args.token,
                                  args.unit).run()
         elif args.cmd == "deadman":
-            return driver.deadman(host, prof, args.session_dir, args.token, args.unit,
+            return supervise.deadman(host, prof, args.session_dir, args.token, args.unit,
                                   log=_log)
         elif args.cmd == "deadman-manual":
-            return driver.manual_deadman(host, prof, args.token, args.session, args.deadline,
+            return supervise.manual_deadman(host, prof, args.token, args.session, args.deadline,
                                          log=_log)
     except (QuietError, lease.LeaseError, aggregate.LeakError) as e:
         _log(str(e))
@@ -197,11 +198,11 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
         deadline = host.now() + max_s
         q.on(owner)
         try:
-            driver.arm_manual_deadman(host, prof, args.profile, token, session, deadline)
+            supervise.arm_manual_deadman(host, prof, args.profile, token, session, deadline)
         except BaseException as e:
             _log("cannot arm the dead-man timer; restoring")
             q.off(token=token, reason="dead-man not armed")
-            if isinstance(e, driver.SessionAbort):
+            if isinstance(e, SessionAbort):
                 raise QuietError(str(e)) from e
             raise
         out({"token": token, "session": session, "owner_pid": owner["pid"],
@@ -211,7 +212,7 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
         st = q.state()
         ok = q.off(token=args.token, force=args.force, waive=args.waive, reason=args.reason)
         if ok and st and str(st["owner"].get("session", "")).startswith("manual-"):
-            driver.disarm_deadman(host, prof, st["owner"]["session"])
+            supervise.disarm_deadman(host, prof, st["owner"]["session"])
         return 0 if ok else 1
     elif args.action == "reconcile":
         out({"deviations": q.reconcile(args.token)})

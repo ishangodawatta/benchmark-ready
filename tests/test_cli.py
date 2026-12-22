@@ -3,7 +3,7 @@ import json
 import os
 
 import pytest
-from benchhost import cli, driver
+from benchhost import cli, supervise
 from benchhost.quiet import Quiet
 
 
@@ -68,10 +68,10 @@ def test_manual_on_restores_if_deadman_cannot_be_armed(machine, prof, tmp_path, 
 def test_manual_deadman_restores_when_owner_gone(machine, prof, tmp_path, capsys):
     rc, out = manual_on(machine, tmp_path, capsys, "--max", "2h")
     deadline = machine.now() + 7200
-    assert driver.manual_deadman(machine, prof, out["token"], out["session"], deadline) == 0
+    assert supervise.manual_deadman(machine, prof, out["token"], out["session"], deadline) == 0
     assert Quiet(machine, prof).state() is not None, "owner alive, before deadline: nothing"
     machine.drop_proc(5555)
-    assert driver.manual_deadman(machine, prof, out["token"], out["session"], deadline) == 0
+    assert supervise.manual_deadman(machine, prof, out["token"], out["session"], deadline) == 0
     assert Quiet(machine, prof).state() is None
     assert ["systemctl", "--user", "stop",
             f"bench-{out['session']}-deadman.timer"] in machine.calls
@@ -81,7 +81,7 @@ def test_manual_deadman_restores_after_max(machine, prof, tmp_path, capsys):
     rc, out = manual_on(machine, tmp_path, capsys, "--max", "1h")
     deadline = machine.now() + 3600
     machine.t += 3601
-    assert driver.manual_deadman(machine, prof, out["token"], out["session"], deadline) == 0
+    assert supervise.manual_deadman(machine, prof, out["token"], out["session"], deadline) == 0
     assert Quiet(machine, prof).state() is None
 
 
