@@ -837,6 +837,16 @@ def test_status_after_a_lease_shows_the_last_one(m, prof, tmp_path, capsys):
     assert st["lease"] is None and st["last_lease"]["end_reason"] == "command exited with 0"
 
 
+def test_status_marks_a_lease_whose_unit_never_started_as_stale(m, prof, tmp_path, capsys):
+    claimed_but_not_launched(m, prof)
+    rc, st = bench(m, tmp_path, capsys, "status")
+    assert rc == 0 and st["lease"] is None
+    assert st["last_lease"]["session"] == "lease-x-0000" and st["last_lease"]["stale"]
+    rc, out = start_with(m, tmp_path, capsys, "--wait-lease", "10m")  # stale claim: taken
+    rc, st = bench(m, tmp_path, capsys, "status")
+    assert st["lease"]["session"] == out["session"] and st["lease"]["stale"] is False
+
+
 def test_recover_ends_a_lease_whose_unit_is_gone(m, prof, tmp_path, capsys):
     rc, out = start_with(m, tmp_path, capsys)
     Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]))
