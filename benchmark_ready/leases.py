@@ -167,9 +167,11 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
         "phase": "starting", "phase_at": utcnow(),
         "progress": "starting the lease unit"})
     leasefile.beat(host, rec)
+    caller_env = dict(os.environ if env is None else env)
+    supervise.write_env_file(prof, rec, caller_env)
     try:
         supervise.launch_lease(host, prof, profile_path, rec,
-                               supervise.env_names(os.environ if env is None else env))
+                               supervise.env_names(caller_env))
     except SessionAbort as e:
         rec.update(phase="ended", ended_at=utcnow(), ended_epoch=host.now(),
                    end_reason=str(e), result={"exit": REFUSED, "reason": str(e)},
@@ -426,9 +428,7 @@ def run(host: Host, prof: dict, profile_path: str | None, session: str, token: s
 
 
 def _run_command(host: Host, rec: dict, child: dict, log) -> tuple[int | None, str]:
-    env = dict(os.environ)
-    env.update(BENCH_TOKEN=rec["token"], BENCH_SESSION=rec["session"],
-               BENCH_LEASE_DIR=rec["dir"])
+    env = {**os.environ, **supervise.read_env_file(rec)}
     try:
         p = host.spawn(rec["command"], env, rec.get("cwd"),
                        os.path.join(rec["dir"], "command.log"))
@@ -817,15 +817,34 @@ def exec_unit(host: Host, prof: dict, token: str, command: list[str], name: str 
     unit = f"{leasefile.marker(prof, rec['session'])}-exec-{label or 'cmd'}.service"
     if leasefile.unit_active(host, unit):
         return REFUSED, {"error": f"{unit} is already running"}
-    extra = {"BENCH_TOKEN": token, "BENCH_SESSION": rec["session"],
-             "BENCH_LEASE_DIR": rec["dir"]}
-    names = sorted(set(supervise.env_names(os.environ if env is None else env)) | set(extra))
-    r = supervise.launch_child(host, prof, rec, unit, "exec", list(command), cwd=cwd,
-                               names=names, env=extra)
+    # The unit runs `lease-exec`, which reads the lease's env file (token included) and
+    # then becomes the command: no value is ever on a command line or a unit property.
+    argv = supervise.lease_python(rec.get("profile_path")) + [
+        "lease-exec", "--session", rec["session"], "--", *command]
+    r = supervise.launch_child(host, prof, rec, unit, "exec", argv, cwd=cwd,
+                               names=supervise.env_names(os.environ if env is None else env))
     if not r.ok:
         return NOT_CLEAN, {"error": f"systemd-run failed: {r.err.strip()}", "unit": unit}
     log(f"started {unit}")
     return OK, {"unit": unit, "session": rec["session"]}
+
+
+def _execvpe(argv: list[str], env: dict) -> None:
+    os.execvpe(argv[0], argv, env)
+
+
+def exec_with_env(host: Host, prof: dict, session: str, argv: list[str]) -> int:
+    """An exec unit's start (hidden subcommand `lease-exec`): add the lease's env file to
+    the environment and become the command."""
+    rec = leasefile.load(prof, session)
+    if rec is None or not argv:
+        return USAGE
+    try:
+        _execvpe(list(argv), {**os.environ, **supervise.read_env_file(rec)})
+    except OSError as e:
+        _stderr(f"lease-exec: {argv[0]}: {e}")
+        return 127
+    return OK
 
 
 def make_record(host: Host, prof: dict, token: str, public: bool = False,

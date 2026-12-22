@@ -135,6 +135,9 @@ def build() -> argparse.ArgumentParser:
     lb.add_argument("--token", required=True)
     lb.add_argument("--reason", default="re-baseline")
     lb.add_argument("--cooled", action="store_true")
+    le = sub.add_parser("lease-exec", help=argparse.SUPPRESS)
+    le.add_argument("--session", required=True)
+    le.add_argument("command", nargs=argparse.REMAINDER)
     ls = sub.add_parser("lease-sample", help=argparse.SUPPRESS)
     ls.add_argument("--session", required=True)
     ls.add_argument("--window", required=True)
@@ -166,7 +169,7 @@ def _lease_opts(p: argparse.ArgumentParser) -> None:
 
 
 LEASE_CMDS = ("with", "prepare", "restore", "ready", "window", "exec", "record", "status",
-              "lease-run", "lease-baseline", "lease-sample")
+              "lease-run", "lease-baseline", "lease-sample", "lease-exec")
 
 
 def main(argv: list[str] | None = None, host: Host | None = None) -> int:
@@ -386,6 +389,8 @@ def _lease_cmd(host, prof, args, out) -> int:
         elif args.cmd == "lease-baseline":
             return leases.baseline_job(host, prof, args.session, args.token, args.reason,
                                        args.cooled, log=_log)
+        elif args.cmd == "lease-exec":
+            return leases.exec_with_env(host, prof, args.session, _command(args.command))
         elif args.cmd == "lease-sample":
             return leases.sample_window(host, prof, args.session, args.window)
         else:

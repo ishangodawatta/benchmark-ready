@@ -216,19 +216,29 @@ def lease_end_reason(host: Host, rec: dict, deadline: float | None = None,
 
 
 # Leases --------------------------------------------------------------------------------------
-# Variables a unit sets itself; everything else in the caller's environment is passed on.
-UNIT_ENV = {"INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET", "LISTEN_PID", "LISTEN_FDS",
-            "LISTEN_FDNAMES", "MANAGERPID", "SYSTEMD_EXEC_PID", "MAINPID", "WATCHDOG_PID",
-            "WATCHDOG_USEC", "MONITOR_SERVICE_RESULT", "SERVICE_RESULT", "EXIT_CODE",
-            "EXIT_STATUS", "_", "PWD", "OLDPWD", "SHLVL", "LC_ALL"}
-ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# The only variables passed to a lease's units by name (`--setenv=NAME`): none is secret.
+# Anything else a project needs is listed in the profile's `lease.pass_env` and goes, with
+# the token, to the lease's 0600 env file, which `lease-run` and `lease-exec` read at start.
+ENV_ALLOW = ("PATH", "HOME", "LANG", "TZ", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+ENV_FILE = "env.json"
 
 
 def env_names(env: dict[str, str]) -> list[str]:
-    """Names of the caller's variables a lease's units inherit. They are passed to
-    systemd-run as `--setenv=NAME` (the value is taken from its own environment), so no
-    value appears on a command line."""
-    return sorted(n for n in env if ENV_NAME.fullmatch(n) and n not in UNIT_ENV)
+    """The allowlisted names present in the caller's environment."""
+    return [n for n in ENV_ALLOW if n in env]
+
+
+def write_env_file(prof: dict, rec: dict, env: dict[str, str]) -> None:
+    """The token and the profile's `lease.pass_env` variables, mode 0600."""
+    data = {n: env[n] for n in prof["lease"]["pass_env"] if n in env}
+    data.update(BENCH_TOKEN=rec["token"], BENCH_SESSION=rec["session"],
+                BENCH_LEASE_DIR=rec["dir"])
+    write_json_atomic(os.path.join(rec["dir"], ENV_FILE), data)
+
+
+def read_env_file(rec: dict) -> dict[str, str]:
+    return {str(k): str(v) for k, v in
+            (read_json(os.path.join(rec["dir"], ENV_FILE), {}) or {}).items()}
 
 
 def launch_lease(host: Host, prof: dict, profile_path: str | None, rec: dict,

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import tomllib
 
 DEFAULTS: dict = {
@@ -139,6 +140,12 @@ DEFAULTS: dict = {
         # Narrow root helper (installed by the owner). Empty: root toggles unavailable.
         "helper": "",
     },
+    "lease": {
+        # Names of further environment variables a lease's command and exec units get from
+        # the caller of `bench with` or `prepare` (API keys, for example). Their values go
+        # to a 0600 file in the lease folder, never into a unit's properties.
+        "pass_env": [],
+    },
 }
 
 
@@ -194,6 +201,10 @@ def load(path: str | None) -> dict:
     live_units = set(prof["live"]["user_units"])
     if live_units & set(prof["units"]["mask_runtime"]):
         raise ProfileError("a live unit is in units.mask_runtime")
+    bad = [n for n in prof["lease"]["pass_env"]
+           if not isinstance(n, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)]
+    if bad:
+        raise ProfileError(f"lease.pass_env: not variable names: {bad}")
     if prof["thermal"]["baseline_min_s"] < 600:
         raise ProfileError("thermal.baseline_min_s must be at least 600")
     return prof

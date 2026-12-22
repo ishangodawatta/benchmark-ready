@@ -92,3 +92,8 @@ retry_cap = 2
 
 [root]
 helper = ""                                  # e.g. /usr/local/sbin/bench-root-helper
+
+[lease]
+# Further variables a lease's command gets from the caller (kept in a 0600 file in the
+# lease folder, never in a unit's properties).
+pass_env = []
