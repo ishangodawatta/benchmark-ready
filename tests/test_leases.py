@@ -67,7 +67,8 @@ def test_with_starts_the_lease_as_a_supervised_unit(m, prof, tmp_path, capsys, m
     stop_post = next(p for p in props if p.startswith("ExecStopPost="))
     assert f"quiet off --token {out['token']}" in stop_post
     assert argv[-5:] == ["lease-run", "--session", out["session"], "--token", out["token"]]
-    assert "--setenv=SOME_API_KEY" in argv
+    assert "--setenv=SOME_API_KEY" not in argv, "only the allowlist is passed by name"
+    assert "--setenv=PATH" in argv and "--setenv=HOME" in argv
     assert not any("value-never-on-a-command-line" in a for a in argv)
     assert out["phase"] == "starting", "returns within a bounded wait whilst preparing"
     assert Quiet(m, prof).state() is None, "the front end changes nothing itself"
@@ -94,6 +95,56 @@ class _nothing:
 
     def __exit__(self, *exc):
         return False
+
+
+def test_no_secret_on_any_systemd_run_argument(machine, tmp_path, capsys,
+                                                       monkeypatch):
+    """The token and the caller's other variables go to a 0600 file in the lease folder,
+    read by the lease unit and exec units at start; no value is ever a unit property."""
+    prof = make_profile(str(tmp_path), lease={"pass_env": ["SOME_API_KEY"]})
+    m = machine
+    ticking(m)
+    monkeypatch.setattr(supervise, "own_cpu_s", lambda: 0.0)
+    secret = "sk-not-a-real-key-0123456789"
+    monkeypatch.setenv("SOME_API_KEY", secret)
+    monkeypatch.setenv("OTHER_TOKEN", "other-value-0123456789")
+    rc, out = start_with(m, tmp_path, capsys)
+    tok = out["token"]
+    seen = {}
+
+    def command(argv, env):
+        seen["env"] = env
+        bench(m, tmp_path, capsys, "exec", "--token", tok, "--", "srv")
+        rc, o = bench(m, tmp_path, capsys, "window", "open", "--token", tok)
+        bench(m, tmp_path, capsys, "window", "close", "--token", tok, "--window", o["window"])
+        m.t += prof["thermal"]["baseline_max_age_s"] + 1
+        bench(m, tmp_path, capsys, "ready", "--token", tok, "--duration", "60", "--wait", "5s")
+        return 0
+    m.spawn_hook = command
+    unit_main(m, prof, tmp_path, out)
+    runs = [c for c in m.calls if c[0] == "systemd-run"]
+    assert len(runs) >= 5
+    for argv in runs:
+        for a in argv:
+            assert secret not in a and "other-value" not in a, argv
+            assert "SOME_API_KEY" not in a and "OTHER_TOKEN" not in a, argv
+    assert seen["env"]["SOME_API_KEY"] == secret and seen["env"]["BENCH_TOKEN"] == tok
+    envf = os.path.join(lease_rec(prof, out)["dir"], "env.json")
+    assert os.stat(envf).st_mode & 0o777 == 0o600
+    data = json.load(open(envf))
+    assert data["SOME_API_KEY"] == secret and data["BENCH_TOKEN"] == tok
+    assert "OTHER_TOKEN" not in data
+
+
+def test_lease_exec_reads_the_env_file(m, prof, tmp_path, capsys, monkeypatch):
+    rc, out = start_with(m, tmp_path, capsys)
+    seen = {}
+
+    def fake_exec(argv, env):
+        seen.update(argv=argv, env=env)
+    monkeypatch.setattr(leases, "_execvpe", fake_exec)
+    assert leases.exec_with_env(m, prof, out["session"], ["srv", "-p", "1"]) == 0
+    assert seen["argv"] == ["srv", "-p", "1"] and seen["env"]["BENCH_TOKEN"] == out["token"]
 
 
 def test_parse_toggles():
@@ -314,8 +365,9 @@ def test_expiry_stops_exec_units_and_token_calls_exit_5(m, prof, tmp_path, capsy
     assert rc == 0 and ex["unit"] == f"bench-{out['session']}-exec-server.service"
     argv = next(a for n, a in m.started_units if n == ex["unit"])
     assert f"BindsTo={out['unit']}" in argv and f"After={out['unit']}" in argv
-    assert argv[argv.index("--") + 1:] == ["llama-server", "-m", "model.gguf"]
-    assert "--setenv=BENCH_TOKEN" in argv and not any(tok in a for a in argv)
+    assert argv[-4:] == ["--", "llama-server", "-m", "model.gguf"]
+    assert not any("BENCH_TOKEN" in a or tok in a for a in argv)
+    assert "lease-exec" in argv, "exec reads the lease's env file at start"
     assert ["systemctl", "--user", "stop", ex["unit"]] in m.calls, "exec unit stopped"
     assert ["systemctl", "--user", "stop", out["unit"]] in m.calls, "lease unit stopped"
     for name, (rc, body) in seen["after"].items():

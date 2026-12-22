@@ -37,6 +37,7 @@ COMMANDS = {
     "lease-run": {"--session", "--token"},
     "lease-baseline": {"--session", "--token", "--reason", "--cooled"},
     "lease-sample": {"--session", "--window"},
+    "lease-exec": {"--session", "command"},
     # Hidden: armed systemd units call these with the arguments they were started with.
     "drive": {"--session-dir", "--token", "--unit"},
     "deadman": {"--session-dir", "--token", "--unit"},
