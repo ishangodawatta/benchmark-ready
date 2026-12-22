@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+# Results belong outside the repository (paths.results_dir); these catch stray copies.
+results/
+bench-results/
+# Real host profiles are machine-specific and stay out of git; only the example is tracked.
+hosts/*
+!hosts/example.toml
+*.local.toml

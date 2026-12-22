@@ -1,14 +1,71 @@
-# Benchmark host tools
+# benchmark-ready
 
 Puts a machine into a quiet, known state for local-model benchmarks, measures under gates,
 and restores the machine exactly, whatever happens to the run. Standard-library Python
 (3.11+), no dependencies. Everything machine-specific lives in a host profile outside the
-repository; [examples/host-profile.example.toml](examples/host-profile.example.toml) shows
-every key with invented names.
+repository; [hosts/example.toml](hosts/example.toml) shows every key with invented names,
+and [benchhost/profile.py](benchhost/profile.py) holds the defaults.
+
+## Who it is for
+
+Any project that benchmarks on the machine: assistant and agent evaluations,
+`llama-server` sweeps, voice and media benches, and work not yet planned. Nothing in the
+code or the defaults belongs to one project. A project's own services, containers and
+locks appear only as entries in the machine's host profile (for example as `[live]`
+services that must stay idle, or `[containers]` projects to stop).
+
+## The stable entry point
+
+Other projects and scripts call:
 
 ```
-python3 -I eval/host/bench.py --profile PROFILE <command>
+~/src/benchmark-ready/bin/bench <command>
 ```
+
+It reads the host profile from `$BENCH_PROFILE`, else
+`~/.config/benchmark-ready/<short hostname>.toml`, and runs `bench.py` with `python3 -I`.
+Its commands, options and exit codes (below) are the interface: call it rather than
+importing `benchhost` or running `bench.py` with a profile of your own. A project may keep
+a thin wrapper that calls it (for example to pin `BENCH_PROFILE`).
+
+## Rules for every user
+
+Whoever benchmarks on the machine, person, agent or script, follows these every time:
+
+1. **Check bench mode and the GPU lock before using the GPU.** `bin/bench quiet status`
+   must say `"bench_mode": "off"` unless you hold the lease yourself. The GPU lock is the
+   file in the profile's `paths.gpu_lock`; a session holds it with `flock` for its whole
+   run. `flock -n LOCK true` fails whilst someone holds it. A benchmark outside
+   `bin/bench run` holds the same lock for its whole run (`flock LOCK command`).
+2. **Wait for any Docker build to finish** (`docker build`, `docker compose build`, buildx
+   or a build inside a container). Builds load CPU, memory and disk for long stretches and
+   would make the gate wait or iterations re-queue.
+3. **Run `bin/bench gate`** (exit 0 pass, 75 wait, 2 abort) before measuring, or let
+   `bin/bench run` do it before every slot. Measure only on a pass.
+4. **Never stop another session's benchmark.** Another session's processes, units and
+   lease are never killed or released; wait for them instead. Never use `quiet off --force`
+   on another session's lease (a provably dead owner needs no `--force`).
+
+## Setup
+
+1. Copy [hosts/example.toml](hosts/example.toml) to
+   `~/.config/benchmark-ready/<short hostname>.toml` (`hostname -s`) and describe the
+   machine. Real profiles never go into the repository; `.gitignore` keeps `hosts/` to the
+   example.
+2. Check it: `bin/bench probe` (read-only).
+3. Optional: install the root helper (below) and the boot recovery unit
+   ([systemd/](systemd/)).
+
+```
+bin/bench <command>                                    # profile from the default path
+BENCH_PROFILE=/path/to/profile.toml bin/bench <command>
+python3 -I bench.py --profile PROFILE <command>        # what bin/bench runs
+```
+
+Defaults when the profile does not set them: state in `~/.local/state/benchmark-ready`,
+results in `~/bench-results` and transient systemd units named `bench-*`.
+
+## Commands
 
 | Command | What it does |
 |---|---|
@@ -74,7 +131,7 @@ python3 -I eval/host/bench.py --profile PROFILE <command>
   and end of each measured window only, never at 1 Hz. Counter wraparound is handled with
   `max_energy_range_uj`. Each iteration records package and subzone joules and mean watts
   (with `cpu_warning` if a package's subzones add up to more than the package). Where the
-  driver lacks the NVML field (550 on this laptop), `gpu_j_sampled` estimates GPU energy
+  driver lacks the NVML field (for example the 550 series), `gpu_j_sampled` estimates GPU energy
   from the 1 Hz power samples, integrated over exactly the window between the two readings
   (both on the monotonic clock; each power sample is timed when `nvidia-smi` delivered
   it, not when the record was written; power is interpolated at the edges and the last
@@ -236,16 +293,55 @@ is never left off. The tests source the helper with fake
 `cpu-energy` is rate-limited because fine-grained RAPL readings are a side-channel (power
 analysis can leak what other processes compute, such as key material; this is why the
 kernel makes `energy_uj` root-only by default). The helper takes an exclusive `flock` on
-`/run/lipa-bench-root.energy.lock` (created 0600 by root), which also records the time of
+`/run/bench-root-helper.energy.lock` (created 0600 by root), which also records the time of
 the previous read; a read less than a second after it waits until a second has passed. It
 prints energy rounded down to whole millijoules. The harness reads it twice per measured
 window, so neither limit affects the figures. The tests override the lock path, `date` and
 `sleep`.
 
+### Installing the root helper
+
+sudo must only ever run a root-owned copy, never a file in a user-writable directory.
+Review [root/bench-root-helper](root/bench-root-helper) first, then from this repository:
+
+```
+sudo install -o root -g root -m 0755 root/bench-root-helper /usr/local/sbin/bench-root-helper
+sed "s/^USER /$USER /" root/sudoers.example > /tmp/bench-root-helper.sudoers
+sudo install -o root -g root -m 0440 /tmp/bench-root-helper.sudoers /etc/sudoers.d/bench-root-helper
+rm /tmp/bench-root-helper.sudoers
+sudo visudo -cf /etc/sudoers.d/bench-root-helper
+sudo -n /usr/local/sbin/bench-root-helper status
+```
+
+Then set `helper = "/usr/local/sbin/bench-root-helper"` under `[root]` in the host profile.
+After changing the helper in the repository, install it again with the first command.
+Undo: `sudo rm /etc/sudoers.d/bench-root-helper /usr/local/sbin/bench-root-helper` and
+clear `[root] helper`.
+
+### Moving from the lipa-bench-root names
+
+These tools began inside another repository, which installed the helper as
+`/usr/local/sbin/lipa-bench-root` with the rule `/etc/sudoers.d/lipa-bench-root`. A profile
+that names that helper keeps working unchanged. To move to the names above:
+
+1. Check that nothing holds bench mode: `bin/bench quiet status` must report it off. A
+   session records root toggles and restores them through the profile's helper, so do not
+   switch helpers whilst one is active.
+2. Install the helper and rule under the new names (the commands in the previous section)
+   and check that `sudo -n /usr/local/sbin/bench-root-helper status` works.
+3. In the host profile, change `[root] helper` to `/usr/local/sbin/bench-root-helper`.
+4. Remove the old names:
+   ```
+   sudo rm /etc/sudoers.d/lipa-bench-root /usr/local/sbin/lipa-bench-root
+   sudo rm -f /run/lipa-bench-root.energy.lock
+   ```
+   The old `cpu-energy` lock file would otherwise vanish at the next reboot; the new helper
+   uses `/run/bench-root-helper.energy.lock`.
+
 ## Tests
 
 ```
-uv run --no-project --with pytest python -m pytest eval/host/tests
+uv run --no-project --with pytest python -I -m pytest tests
 ```
 
 The tests run against a fake machine (`tests/fakes.py`: docker, systemctl, nvidia-smi,

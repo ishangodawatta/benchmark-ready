@@ -31,7 +31,7 @@ MEMINFO=/proc/meminfo
 FLOOR_KB=$((4 * 1024 * 1024))
 POWERCAP=/sys/class/powercap
 # Root-owned lock and last-read record for cpu-energy (RAPL rate limit, see README).
-ENERGY_LOCK=/run/lipa-bench-root.energy.lock
+ENERGY_LOCK=/run/bench-root-helper.energy.lock
 SWAPPINESS=/proc/sys/vm/swappiness
 
 die() { echo "bench-root-helper: $*" >&2; exit 2; }

@@ -1,10 +1,12 @@
-# Example host profile. Every name below is invented: copy this file outside the
-# repository and describe your own machine. Unknown keys are an error.
+# Example host profile. Every name below is invented: copy this file to
+# ~/.config/benchmark-ready/<short hostname>.toml (outside the repository; bin/bench reads
+# it from there) and describe your own machine. Unknown keys are an error. Defaults and the
+# full schema: benchhost/profile.py.
 
 [paths]
-state_dir = "~/.local/state/bench-host"
-results_dir = "~/bench-results/example"      # durable, outside any repository; mode 700
-gpu_lock = "~/.local/state/bench-host/gpu-bench.lock"
+state_dir = "~/.local/state/benchmark-ready"
+results_dir = "~/bench-results"              # durable, outside any repository; mode 700
+gpu_lock = "~/.local/state/benchmark-ready/gpu-bench.lock"
 foreign_state = []                           # files that mean another tool holds bench mode
 
 [units]

@@ -29,7 +29,8 @@ def test_examples_load():
     import os
 
     from benchhost import plan
-    ex = os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples")
-    profile.load(os.path.join(ex, "host-profile.example.toml"))
+    top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ex = os.path.join(top, "examples")
+    profile.load(os.path.join(top, "hosts", "example.toml"))
     for name in ("plan-dry.example.toml", "plan-llama.example.toml"):
         plan.load(os.path.join(ex, name))

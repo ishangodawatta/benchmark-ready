@@ -11,10 +11,10 @@ import tomllib
 
 DEFAULTS: dict = {
     "paths": {
-        "state_dir": "~/.local/state/bench-host",
-        "results_dir": "~/bench-results/host",
+        "state_dir": "~/.local/state/benchmark-ready",
+        "results_dir": "~/bench-results",
         # Shared with any other GPU benchmark tooling on the machine: held for a whole session.
-        "gpu_lock": "~/.local/state/bench-host/gpu-bench.lock",
+        "gpu_lock": "~/.local/state/benchmark-ready/gpu-bench.lock",
         # Files whose presence means another tool has the machine in bench mode.
         "foreign_state": [],
     },

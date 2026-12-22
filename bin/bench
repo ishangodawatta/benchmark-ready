@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Entry point: runs bench.py with this machine's host profile.
+# Profile: $BENCH_PROFILE, else ~/.config/benchmark-ready/<short hostname>.toml.
+# Commands and options: README.md, or bin/bench --help.
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+profile="${BENCH_PROFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/benchmark-ready/$(hostname -s).toml}"
+if [ ! -f "$profile" ]; then
+  echo "bench: no host profile at $profile (set BENCH_PROFILE, or copy hosts/example.toml there)" >&2
+  exit 2
+fi
+exec /usr/bin/python3 -I "$here/bench.py" --profile "$profile" "$@"
