@@ -13,12 +13,12 @@ appear only as entries in a host profile. Other projects depend on `bin/bench` a
 commands, options, exit codes and output (README.md, "Interface"): change them only
 compatibly, and keep `tests/test_interface.py` passing without weakening it. The Python
 modules are not an interface; move code between them freely, but keep `bench.py` at the
-top and the hidden `drive`, `deadman`, `deadman-manual`, `lease-run`, `lease-baseline`
-and `lease-sample` subcommands, which armed systemd units call by path. `bench with` and
-the lease token commands are the main interface; plans, sessions and workloads are
-deprecated but must keep working. The rules every
-user follows before touching the GPU are in README.md ("Rules for every user"); follow
-them when running anything here on a real machine.
+top and the hidden `drive`, `deadman`, `deadman-manual`, `lease-run`, `lease-baseline`,
+`lease-sample` and `lease-exec` subcommands, which armed systemd units call by path.
+`bench with` and the lease token commands are the main interface; plans, sessions and
+workloads are deprecated but must keep working. The rules every user follows before
+touching the GPU are in README.md ("Rules for every user"); follow them when running
+anything here on a real machine.
 
 ## Invariants
 
@@ -43,6 +43,10 @@ them when running anything here on a real machine.
   short-lived. Everything under the unit marker `<prefix>-<session>` is the benchmark's
   own (`cgroups.is_own_cgroup`); give any new unit a lease starts a name under it and
   record it with `leasefile.add_unit`, so restore stops it first.
+- No secret and no token on a command line or in a unit's properties: units take the
+  lease's session and read the token and `lease.pass_env` values from the lease folder.
+  Policy (such as the two-hour unattended limit) is code, not profile keys: the profile
+  describes the machine only.
 - The window commands reuse `contamination.Window`, `sampler.Sampler`, `energy` and
   `judge` unchanged and in the driver's order; change them only together with the driver.
 - Every change to the machine is recorded before it is made and restored per item. A value

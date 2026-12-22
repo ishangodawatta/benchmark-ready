@@ -37,20 +37,22 @@ importing the `benchmark_ready` package, whose modules are not an interface. A p
 keep a thin wrapper that calls it (for example to pin `BENCH_PROFILE`). `bench.py` stays at
 the top of the repository: a running session's ExecStopPost, its dead-man timer and a
 manual bench mode's timer call it by path, through the hidden subcommands `drive`,
-`deadman`, `deadman-manual`, `lease-run`, `lease-baseline` and `lease-sample`, whose
-arguments are part of the contract too.
+`deadman`, `deadman-manual`, `lease-run`, `lease-baseline`, `lease-sample` and
+`lease-exec`, whose arguments are part of the contract too.
 
 ### Leases: the main commands
 
 ```
-bench with --max DUR [--idle DUR] [--wait-lease DUR] [--toggle K=V]... [--follow] -- CMD...
+bench with --max DUR [--owner-approved TEXT] [--idle DUR] [--wait-lease DUR]
+           [--toggle K=V]... [--follow] -- CMD...
 bench ready  --token T --duration S [--wait DUR] [--swap-reset-above MIB]
 bench window open  --token T [--duration S]      # -> {"window": ID}
 bench window close --token T --window ID         # verdict
 bench exec   --token T [--name N] -- CMD...
 bench record --token T [--public] [--out PATH]
 bench status | probe | identity | recover | swap-reset
-bench prepare --max DUR (--owner-pid PID | --idle DUR) [--wait-lease DUR] [--toggle K=V]...
+bench prepare --max DUR (--owner-pid PID | --idle DUR) [--owner-approved TEXT]
+              [--wait-lease DUR] [--toggle K=V]...
 bench restore --token T                          # prepare and restore: manual use only
 ```
 
@@ -60,11 +62,12 @@ bench restore --token T                          # prepare and restore: manual u
   machine is prepared (dead-man timer armed, GPU lock taken, bench mode on, toggles
   applied, prepare record written, the lease's own idle baseline measured, cool-down,
   gate), then `CMD` runs in the same unit with `BENCH_TOKEN`, `BENCH_SESSION` and
-  `BENCH_LEASE_DIR` exported and the caller's other environment variables passed on (by
-  name, never on a command line). The lease holds the GPU lock for its whole life, so
+  `BENCH_LEASE_DIR` exported (see "Environment" below). The lease holds the GPU lock for
+  its whole life, so
   `CMD` must not take it again. When `CMD` ends, crashes or reaches `--max`, the machine is
-  restored. Its output is in the lease folder's `command.log` and the unit's journal. An
-  agent launches `with` and polls `bench status`.
+  restored; `CMD` and everything it started (its process group) are stopped first. Its
+  output is in the lease folder's `command.log` and the unit's journal. An agent launches
+  `with` and polls `bench status`.
 - **`ready`**, between iterations: optional swap reset through the root helper (when more
   than `--swap-reset-above` MiB is in use), the baseline's life-cycle, cool-down and the
   gate for an iteration of `--duration` seconds. It returns within 3 minutes (or
@@ -84,12 +87,32 @@ bench restore --token T                          # prepare and restore: manual u
   parent-pid default, which would be an agent's short-lived shell. **`restore`** ends a
   lease now.
 - **`status`** prints bench mode and the current lease (phase, progress, time left, idle
-  time, end reason), or the last lease; never the token.
+  time, end reason), or the last lease; never the token. A lease that has not ended but
+  whose unit is not running (its front end died, or the unit never started) is not taken
+  as current and is shown with `"stale": true`.
 
-`--max` (1 s to 24 h) is always a hard cap. `--idle` applies to `with` too. `--wait-lease`
+`--max` (1 s to 24 h) is always a hard cap. Above 2 hours it needs the owner's approval
+(rule 5 below): without `--owner-approved "<who and when>"` the lease is refused with
+exit 3. The text is kept in the lease state and the private record. Only one lease starts
+at a time: the front end claims `leases/claim.json` with `O_EXCL` before it starts the
+unit, and the claim is released when the lease ends (one whose lease ended, or whose unit
+never started within 5 minutes, is stale and taken over). `--idle` applies to `with` too. `--wait-lease`
 waits for another lease or session to end instead of refusing. `--toggle` takes
 `gpu_clock_lock=MIN,MAX` (MHz; one value locks both), `cpu_turbo=on|off` or
 `swappiness=N` (0 to 100); toggles need the root helper and are restored per item.
+
+**Environment.** A lease's units get only `PATH`, `HOME`, `LANG`, `TZ`,
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the caller, passed by name. The token
+and the variables named in the profile's `lease.pass_env` (API keys a project's benchmark
+needs, for example) are written to `env.json` (mode 0600) in the lease folder and read at
+start by the command's unit (`lease-run`) and by exec units (`lease-exec`). No value is ever
+on a command line or in a unit's properties.
+
+**The token.** Units name only the lease's session and read the token from the mode-700
+lease folder; the token is printed once, to the caller of `with` or `prepare`. Agents and
+scripts running under the same user account are trusted: any of them can read the lease
+folder. The token only prevents mistakes, such as one benchmark's commands acting on
+another's lease; it is not a security boundary.
 
 **Output contract.** Every lease command prints one JSON object on stdout; logs go to
 stderr. Exit codes:
@@ -189,6 +212,12 @@ Whoever benchmarks on the machine, person, agent or script, follows these every 
 4. **Never stop another session's benchmark.** Another session's processes, units and
    lease are never killed or released; wait for them instead. Never use `quiet off --force`
    on another session's lease (a provably dead owner needs no `--force`).
+5. **Two hours unattended at most.** An agent may start a benchmark (`with` or `prepare`)
+   without asking the owner as long as `--max` is 2 hours or less. Anything longer needs
+   the owner's approval first; pass it as `--owner-approved "<who and when>"`, which is
+   recorded. Without it a longer lease is refused (exit 3). The limit is the owner's
+   policy, fixed in code (`MAX_UNATTENDED_S` in
+   [benchmark_ready/leases.py](benchmark_ready/leases.py)), not a profile setting.
 
 ## Setup
 
@@ -331,7 +360,7 @@ The design behind `with` (and `prepare`), for anyone changing it.
 
 - **Its own unit.** The front end writes the lease file and starts
   `<prefix>-<session>.service` (session `lease-<UTC time>-<4 hex>`) with
-  `RuntimeMaxSec=<--max>` and `ExecStopPost=bench.py quiet off --token T`, so the machine
+  `RuntimeMaxSec=<--max>` and `ExecStopPost=bench.py quiet off --session S`, so the machine
   is restored after any end of the unit, SIGKILL included. The unit runs the hidden
   `lease-run`, which arms the every-minute dead-man timer before anything can wait, so a
   killed preparation is still restored. The caller's shell is not the owner: an agent's
@@ -355,15 +384,19 @@ The design behind `with` (and `prepare`), for anyone changing it.
   energy reading and `judge` unchanged, in the same order (timers, live-service CPU,
   counters, sampler, energy; then energy, counters, sampler stop, live-service CPU,
   timers). The opening counters are kept in the window's `open.json`; the sampler runs in
-  its own unit under the lease. The `window` commands run in the caller's cgroup, so
-  their own CPU inside the window is recorded like the dead-man's (`deadman-cpu.json`) and
-  taken off the foreign CPU; the systemd manager's work to start and stop the sampler is
-  not, and counts as foreign (milliseconds).
+  its own unit under the lease. Run from outside the lease (an agent's shell), the
+  `window` commands are in the caller's cgroup, so their own CPU inside the window is
+  recorded like the dead-man's (`deadman-cpu.json`, updated under a lock) and taken off
+  the foreign CPU; run from the lease's command they are already own and nothing is
+  recorded (`/proc/self/cgroup` tells which). The systemd manager's work to start and stop
+  the sampler counts as foreign (milliseconds).
 - **Files.** `<paths.state_dir>/leases/<session>/` (mode 700; with the default state
   directory, `~/.local/state/benchmark-ready/leases/<session>/`): `lease.json`,
-  `heartbeat.json`, `units.jsonl`, `ready.json`, `baseline.json`, `command.log`,
+  `env.json`, `heartbeat.json`, `units.jsonl`, `ready.json`, `baseline.json`,
+  `baseline-state.json`, `command.log`, `deadman-cpu.json`,
   `record-prepare.json`, `record-restore.json` and `windows/<id>/` (`open.json`,
-  `samples.jsonl`, `result.json`).
+  `samples.jsonl`, `result.json`); beside them, `leases/claim.json` while a lease holds
+  the machine.
 
 ### The machine-state record
 
@@ -380,11 +413,13 @@ key:
   charge limit.
 - `public.kernel`: release, sha256 of the command line, transparent huge pages, swappiness.
 - `public.bench_mode`: toggles with their originals, counts of stopped containers and
-  masked or stopped units; `public.baseline`; `public.lease` (mode, limits, times, end
-  reason); `public.harness`: this repository's commit and dirty state, the profile's
+  masked or stopped units; `public.baseline`; `public.lease` (mode, limits, times, and
+  `end_category`, one of a fixed set such as `command-ok`, `max-duration`, `idle` or
+  `prepare-failed`); `public.harness`: this repository's commit and dirty state, the profile's
   sha256.
 - `private`: the kernel command line, the profile's path, container and unit names, the
-  lease folder and the command.
+  lease folder, the command, the end reason in full and the owner's approval
+  (`--owner-approved`).
 
 `comparability_key` is the sha256 of the canonical JSON of `[[field, value], ...]` over the
 fixed list `comparability_fields` (`KEY_FIELDS` in
