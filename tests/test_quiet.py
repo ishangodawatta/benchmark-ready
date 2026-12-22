@@ -512,6 +512,17 @@ def test_swap_reset_refused_whilst_ollama_may_hold_a_model(machine, tmp_path, lo
     assert machine.helper_calls == [], "the helper is never called"
 
 
+def test_swap_reset_without_ollama_configured_needs_no_ollama_check(machine, tmp_path):
+    """A machine with no live Ollama (live.ollama_url empty) can still empty swap."""
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    prof = make_profile(str(tmp_path), root={"helper": str(helper)},
+                        live={"ollama_url": "", "ollama_unit": ""})
+    machine.ollama = None  # nothing answers
+    r = Quiet(machine, prof).swap_reset()
+    assert r["ok"] is True and machine.helper_calls == [["swap-reset"]]
+
+
 # swappiness ---------------------------------------------------------------------------------
 def _helper_prof(tmp_path):
     helper = tmp_path / "helper"
