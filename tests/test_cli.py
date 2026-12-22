@@ -1,6 +1,5 @@
 """Manual bench mode: `quiet on` must carry a maximum duration and arm a dead-man."""
 import json
-import os
 
 import pytest
 from benchmark_ready import cli, supervise

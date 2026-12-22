@@ -536,12 +536,6 @@ def test_swap_reset_with_only_an_ollama_unit_still_asks_ollama(machine, tmp_path
 
 
 # swappiness ---------------------------------------------------------------------------------
-def _helper_prof(tmp_path):
-    helper = tmp_path / "helper"
-    helper.write_text("#!/bin/sh\n")
-    return make_profile(str(tmp_path), root={"helper": str(helper)})
-
-
 def test_swappiness_lowered_for_bench_mode_and_restored(machine, tmp_path):
     prof = _helper_prof(tmp_path)
     machine.write("/proc/sys/vm/swappiness", "60\n")
