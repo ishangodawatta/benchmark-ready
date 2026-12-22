@@ -8,6 +8,11 @@ timer (a separate transient unit) that restores if the driver stops renewing its
 per-iteration deadline or disappears; manual bench mode (`quiet on --max`) arms one that
 restores after the maximum duration or once the owner process has gone. `recover` covers a
 reboot (run by a boot-time user unit).
+
+A lease (`bench with`, `bench prepare`) runs as its own transient unit, launched here with
+the same ExecStopPost and a RuntimeMaxSec of its maximum duration; it arms the same
+manual dead-man timer, which knows about leases (`manual_deadman`). `finish_lease` is the
+one way a lease ends: stop its units, restore, write the restore record, mark it ended.
 """
 from __future__ import annotations
 
@@ -20,15 +25,15 @@ import signal
 import sys
 import time
 
-from . import lease, probe
+from . import lease, leasefile, probe, record
 from .errors import SessionAbort
 from .hostio import Host
 from .quiet import Quiet
 from .store import ensure_private_dir, read_json, utcnow, write_json_atomic
 
 
-BENCH_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "bench.py")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BENCH_PY = os.path.join(REPO, "bench.py")
 
 
 def _py(profile_path: str | None) -> list[str]:
@@ -143,6 +148,15 @@ def arm_manual_deadman(host: Host, prof: dict, profile_path, token: str, session
 
 def manual_deadman(host: Host, prof: dict, token: str, session: str, deadline: float,
                    log=print) -> int:
+    rec = leasefile.load(prof, session)
+    if rec is not None and rec.get("token") == token:
+        try:
+            return _lease_deadman(host, prof, rec, deadline, log)
+        finally:
+            try:
+                account_deadman_cpu(rec["dir"])
+            except OSError as e:
+                log(f"dead-man: cannot record its CPU time: {e}")
     q = Quiet(host, prof, log)
     st = q.state()
     if st is None or st["owner"].get("token") != token:
@@ -159,6 +173,144 @@ def manual_deadman(host: Host, prof: dict, token: str, session: str, deadline: f
     return 1
 
 
+def _lease_deadman(host: Host, prof: dict, rec: dict, deadline: float, log) -> int:
+    """The lease's second line of defence, every minute: end it once the maximum duration
+    has passed, its unit has gone, no token call came within `--idle`, or the owner
+    process of a manual lease has gone. Ending stops the lease unit (its ExecStopPost
+    restores) and then restores here if anything is left."""
+    token, session = rec["token"], rec["session"]
+    st = Quiet(host, prof, log).state()
+    held = st is not None and st["owner"].get("token") == token
+    if rec.get("ended_at") and not held:
+        log("dead-man: lease over and restored; disarming")
+        disarm_deadman(host, prof, session)
+        return 0
+    why = lease_end_reason(host, rec, deadline)
+    if why is None:
+        return 0
+    log(f"dead-man: {why}; ending lease {session}")
+    if leasefile.unit_active(host, rec["unit"]):
+        host.run(["systemctl", "--user", "stop", rec["unit"]],
+                 timeout=int(prof["containers"]["health_wait_s"]) + 900)
+    rec = leasefile.load(prof, session) or rec
+    if rec.get("ended_at") and rec.get("restored") and Quiet(host, prof).state() is None:
+        disarm_deadman(host, prof, session)
+        return 0
+    return 0 if finish_lease(host, prof, rec, f"dead-man: {why}", log=log) else 1
+
+
+def lease_end_reason(host: Host, rec: dict, deadline: float | None = None,
+                     check_unit: bool = True) -> str | None:
+    """Why a lease must end now, or None. The lease unit itself passes check_unit=False."""
+    deadline = float(rec["deadline"]) if deadline is None else deadline
+    if host.now() >= deadline:
+        return "maximum duration passed"
+    if check_unit and not leasefile.unit_active(host, rec["unit"]):
+        return "lease unit gone"
+    if rec.get("idle_s") and leasefile.idle_for(host, rec) > float(rec["idle_s"]):
+        return f"no token call for {rec['idle_s']} s (--idle)"
+    if rec.get("owner_pid") and probe.proc_starttime(host, int(rec["owner_pid"])) != \
+            rec.get("owner_starttime"):
+        return "owner process gone"
+    return None
+
+
+# Leases --------------------------------------------------------------------------------------
+# Variables a unit sets itself; everything else in the caller's environment is passed on.
+UNIT_ENV = {"INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET", "LISTEN_PID", "LISTEN_FDS",
+            "LISTEN_FDNAMES", "MANAGERPID", "SYSTEMD_EXEC_PID", "MAINPID", "WATCHDOG_PID",
+            "WATCHDOG_USEC", "MONITOR_SERVICE_RESULT", "SERVICE_RESULT", "EXIT_CODE",
+            "EXIT_STATUS", "_", "PWD", "OLDPWD", "SHLVL", "LC_ALL"}
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def env_names(env: dict[str, str]) -> list[str]:
+    """Names of the caller's variables a lease's units inherit. They are passed to
+    systemd-run as `--setenv=NAME` (the value is taken from its own environment), so no
+    value appears on a command line."""
+    return sorted(n for n in env if ENV_NAME.fullmatch(n) and n not in UNIT_ENV)
+
+
+def launch_lease(host: Host, prof: dict, profile_path: str | None, rec: dict,
+                 names: list[str]) -> None:
+    """Start the lease's own unit: `lease-run` prepares, then runs the command (`with`) or
+    keeps the lease (`prepare`). ExecStopPost restores after any end, SIGKILL included,
+    and RuntimeMaxSec is the hard cap."""
+    py = _py(profile_path)
+    stop_post = shlex.join(py + ["quiet", "off", "--token", rec["token"], "--reason",
+                                 "stop-post"])
+    argv = ["systemd-run", "--user", f"--unit={rec['unit']}", "--collect", "--quiet",
+            "-p", f"ExecStopPost={stop_post}", "-p", f"RuntimeMaxSec={int(rec['max_s'])}",
+            "-p", f"TimeoutStopSec={int(prof['containers']['health_wait_s']) + 600}",
+            *([f"--working-directory={rec['cwd']}"] if rec.get("cwd") else []),
+            *[f"--setenv={n}" for n in names],
+            *py, "lease-run", "--session", rec["session"], "--token", rec["token"]]
+    r = host.run(argv, timeout=60)
+    if not r.ok:
+        raise SessionAbort(f"systemd-run failed: {r.err.strip()}")
+
+
+def launch_child(host: Host, prof: dict, rec: dict, unit: str, kind: str, argv: list[str],
+                 cwd: str | None = None, names: list[str] = (), env: dict | None = None):
+    """Start a unit under the lease (exec, window sampler, baseline): bound to the lease
+    unit, so it stops when the lease ends, and named under the lease's marker, so its
+    processes are the benchmark's own. Recorded before it starts."""
+    leasefile.add_unit(rec, unit, kind)
+    cmd = ["systemd-run", "--user", f"--unit={unit}", "--collect", "--quiet",
+           "-p", f"BindsTo={rec['unit']}", "-p", f"After={rec['unit']}",
+           *([f"--working-directory={cwd}"] if cwd else []),
+           *[f"--setenv={n}" for n in names], "--", *argv]
+    return host.run(cmd, timeout=60, env=env)
+
+
+def lease_python(profile_path: str | None) -> list[str]:
+    return _py(profile_path)
+
+
+def finish_lease(host: Host, prof: dict, rec: dict, reason: str,
+                 result: dict | None = None, log=print) -> bool:
+    """End a lease: stop the units started under it, restore the machine (needs only the
+    lease's token), write the restore record and mark the lease ended. Safe to repeat;
+    the first end reason is kept. True when the machine is restored."""
+    rec = leasefile.load(prof, rec["session"]) or rec
+    q = Quiet(host, prof, log)
+    st = q.state()
+    held = st is not None and st["owner"].get("token") == rec["token"]
+    if rec.get("ended_at") and rec.get("restored") and not held:
+        # Already finished (the lease unit itself, before its ExecStopPost): keep its record.
+        disarm_deadman(host, prof, rec["session"])
+        return True
+    for u in reversed(leasefile.units(rec)):
+        host.run(["systemctl", "--user", "stop", u["unit"]], timeout=120)
+    before = st if held else None
+    try:
+        # Only this lease's bench mode: another session's state is never touched here.
+        restored = True if st is not None and before is None else \
+            q.off(token=rec["token"], reason=reason)
+    except Exception as e:  # noqa: BLE001 - recorded; ExecStopPost and the dead-man retry
+        log(f"lease {rec['session']}: restore error {e!r}")
+        restored = False
+    if not rec.get("ended_at"):
+        rec.update(ended_at=utcnow(), ended_epoch=host.now(), end_reason=reason,
+                   phase="ended")
+        if result is not None:
+            rec["result"] = result
+    rec["restored"] = restored
+    leasefile.save(rec)
+    try:
+        r = record.build(host, prof, "restore", state=before, lease=rec,
+                         baseline=read_json(os.path.join(rec["dir"], "baseline.json")),
+                         profile_path=rec.get("profile_path"), repo=REPO)
+        record.write(os.path.join(rec["dir"], "record-restore.json"), r)
+    except Exception as e:  # noqa: BLE001 - a record never stops a restore
+        log(f"lease {rec['session']}: cannot write the restore record: {e!r}")
+    if restored:
+        disarm_deadman(host, prof, rec["session"])
+    log(f"lease {rec['session']} ended ({reason}); restore "
+        f"{'complete' if restored else 'INCOMPLETE'}")
+    return restored
+
+
 def disarm_deadman(host: Host, prof: dict, session: str) -> None:
     host.run(["systemctl", "--user", "stop", f"{unit_names(prof, session)['deadman']}.timer"])
 
@@ -166,15 +318,20 @@ def disarm_deadman(host: Host, prof: dict, session: str) -> None:
 DEADMAN_CPU = "deadman-cpu.json"
 
 
-def account_deadman_cpu(sdir: str) -> None:
+def own_cpu_s() -> float:
+    """CPU time of this process and its waited-for children (systemctl, sudo, nvidia-smi)."""
+    ru = [resource.getrusage(w) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
+    return sum(r.ru_utime + r.ru_stime for r in ru)
+
+
+def account_deadman_cpu(sdir: str, cpu_s: float | None = None) -> None:
     """Add this process's CPU time (and its waited-for children's, such as systemctl) to
     the session's dead-man total. Each run exits within seconds and its cgroup goes with
     it, so a run that ends inside a measured window cannot be read from its cgroup at the
     end; the driver subtracts the growth of this total from the foreign CPU instead. A run
     still alive at either end of the window is its own cgroup, as before, and records
     itself only when it exits; the error is at most part of one run, towards leniency."""
-    ru = [resource.getrusage(w) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
-    cpu = sum(r.ru_utime + r.ru_stime for r in ru)
+    cpu = own_cpu_s() if cpu_s is None else max(0.0, cpu_s)
     path = os.path.join(sdir, DEADMAN_CPU)
     rec = read_json(path, {"cpu_s": 0.0, "runs": 0})
     write_json_atomic(path, {"cpu_s": round(float(rec.get("cpu_s", 0.0)) + cpu, 6),
@@ -244,6 +401,10 @@ def recover(host: Host, prof: dict, log=print) -> int:
         except lease.LeaseError as e:
             log(f"recover: {e}; left alone")
             return 0
+    for rec in leasefile.all_leases(prof):
+        if not rec.get("ended_at") and not leasefile.unit_active(host, rec.get("unit")):
+            if not finish_lease(host, prof, rec, "boot recovery", log=log):
+                rc = 1
     # Brightness and volume need a graphical session: wait for the owner to log in.
     deadline = host.monotonic() + rp["display_wait_s"]
     while not q.apply_pending_display():
