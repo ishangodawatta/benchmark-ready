@@ -898,3 +898,22 @@ def _stop_group_check(tmp_path, Host, _t):
         _t.sleep(0.05)
     else:
         raise AssertionError("the background child survived")
+
+
+def test_deadman_cpu_updates_are_locked(tmp_path):
+    """The dead-man and window commands of one lease add to the same total at once."""
+    import multiprocessing as mp
+    d = str(tmp_path)
+    ctx = mp.get_context("fork")
+    procs = [ctx.Process(target=_add_many, args=(d, 150)) for _ in range(4)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+    rec = json.load(open(os.path.join(d, supervise.DEADMAN_CPU)))
+    assert rec["runs"] == 600 and abs(rec["cpu_s"] - 0.6) < 1e-6
+
+
+def _add_many(d, n):
+    for _ in range(n):
+        supervise.account_deadman_cpu(d, 0.001)
