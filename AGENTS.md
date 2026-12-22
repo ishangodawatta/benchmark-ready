@@ -13,8 +13,10 @@ appear only as entries in a host profile. Other projects depend on `bin/bench` a
 commands, options, exit codes and output (README.md, "Interface"): change them only
 compatibly, and keep `tests/test_interface.py` passing without weakening it. The Python
 modules are not an interface; move code between them freely, but keep `bench.py` at the
-top and the hidden `drive`, `deadman` and `deadman-manual` subcommands, which armed
-systemd units call by path. The rules every
+top and the hidden `drive`, `deadman`, `deadman-manual`, `lease-run`, `lease-baseline`
+and `lease-sample` subcommands, which armed systemd units call by path. `bench with` and
+the lease token commands are the main interface; plans, sessions and workloads are
+deprecated but must keep working. The rules every
 user follows before touching the GPU are in README.md ("Rules for every user"); follow
 them when running anything here on a real machine.
 
@@ -32,9 +34,17 @@ them when running anything here on a real machine.
 - A new workload is a module in `benchmark_ready/workloads/` registered with `@register`
   and imported in its `__init__.py` (README.md, "Adding a workload"); plan, driver and
   aggregate code never names a kind.
-- The restore paths (`quiet`, `deadman`, `deadman-manual`, `recover`) must not import
-  `driver`, `aggregate`, `plan` or `workloads`; `cli` and `supervise` import those only
-  inside the commands that need them (checked by `tests/test_interface.py`).
+- The restore paths (`quiet`, `deadman`, `deadman-manual`, `recover`, and `quiet off`
+  as a lease's ExecStopPost, which goes through `supervise.finish_lease`, `leasefile` and
+  `record`) must not import `driver`, `aggregate`, `plan` or `workloads`; `cli` and
+  `supervise` import those only inside the commands that need them (checked by
+  `tests/test_interface.py`). `cli` imports `leases` only inside the lease commands.
+- A lease is owned by its own unit, never by the calling process: agents' shells are
+  short-lived. Everything under the unit marker `<prefix>-<session>` is the benchmark's
+  own (`cgroups.is_own_cgroup`); give any new unit a lease starts a name under it and
+  record it with `leasefile.add_unit`, so restore stops it first.
+- The window commands reuse `contamination.Window`, `sampler.Sampler`, `energy` and
+  `judge` unchanged and in the driver's order; change them only together with the driver.
 - Every change to the machine is recorded before it is made and restored per item. A value
   that cannot be read is null, never zero. Another session's processes are never killed.
 - The root helper (`root/bench-root-helper`) is installed as a root-owned copy and allowed
@@ -49,8 +59,10 @@ them when running anything here on a real machine.
 ## Testing
 
 - The tests run against a fake machine (`tests/fakes.py`) and must never touch the real
-  one. Do not run `quiet on`, `run`, `swap-reset` or `gate --wait` on a real machine to
-  test a change; `probe`, `identity` and `quiet status` only read.
+  one. Do not run `quiet on`, `with`, `prepare`, `ready`, `run`, `swap-reset` or `gate
+  --wait` on a real machine to test a change; `probe`, `identity`, `status` and `quiet
+  status` only read. Lease tests call the unit's main program (`leases.run`) directly and
+  play the command through `FakeMachine.spawn_hook`.
 - Run tests with `python3 -I`, as `bin/bench` does, so nothing from the working directory
   or the user site leaks in.
 

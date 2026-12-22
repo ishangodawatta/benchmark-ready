@@ -1,10 +1,12 @@
 # benchmark-ready
 
-Puts a machine into a quiet, known state for local-model benchmarks, measures under gates,
-and restores the machine exactly, whatever happens to the run. Standard-library Python
-(3.11+), no dependencies. Everything machine-specific lives in a host profile outside the
-repository; [hosts/example.toml](hosts/example.toml) shows every key with invented names,
-and [benchmark_ready/profile.py](benchmark_ready/profile.py) holds the defaults.
+Prepares the machine before a benchmark, supervises it during the run and restores it
+exactly afterwards, whatever happens to the run. It is the one machine-wide tool for
+benchmarking on the machine; each project runs its own benchmark and asks this tool for a
+quiet, known and recorded machine. Standard-library Python (3.11+), no dependencies.
+Everything machine-specific lives in a host profile outside the repository;
+[hosts/example.toml](hosts/example.toml) shows every key with invented names, and
+[benchmark_ready/profile.py](benchmark_ready/profile.py) holds the defaults.
 
 ## Who it is for
 
@@ -35,13 +37,109 @@ importing the `benchmark_ready` package, whose modules are not an interface. A p
 keep a thin wrapper that calls it (for example to pin `BENCH_PROFILE`). `bench.py` stays at
 the top of the repository: a running session's ExecStopPost, its dead-man timer and a
 manual bench mode's timer call it by path, through the hidden subcommands `drive`,
-`deadman` and `deadman-manual`, whose arguments are part of the contract too.
+`deadman`, `deadman-manual`, `lease-run`, `lease-baseline` and `lease-sample`, whose
+arguments are part of the contract too.
 
-### Commands and exit codes
+### Leases: the main commands
+
+```
+bench with --max DUR [--idle DUR] [--wait-lease DUR] [--toggle K=V]... [--follow] -- CMD...
+bench ready  --token T --duration S [--wait DUR] [--swap-reset-above MIB]
+bench window open  --token T [--duration S]      # -> {"window": ID}
+bench window close --token T --window ID         # verdict
+bench exec   --token T [--name N] -- CMD...
+bench record --token T [--public] [--out PATH]
+bench status | probe | identity | recover | swap-reset
+bench prepare --max DUR (--owner-pid PID | --idle DUR) [--wait-lease DUR] [--toggle K=V]...
+bench restore --token T                          # prepare and restore: manual use only
+```
+
+- **`with`** is the everyday entry point for scripts and agents. It starts the lease as its
+  own transient systemd unit and returns within about a minute (`--follow` waits for the
+  end) with the lease's `token`, `session`, `unit` and `phase`. Inside the unit the
+  machine is prepared (dead-man timer armed, GPU lock taken, bench mode on, toggles
+  applied, prepare record written, the lease's own idle baseline measured, cool-down,
+  gate), then `CMD` runs in the same unit with `BENCH_TOKEN`, `BENCH_SESSION` and
+  `BENCH_LEASE_DIR` exported and the caller's other environment variables passed on (by
+  name, never on a command line). The lease holds the GPU lock for its whole life, so
+  `CMD` must not take it again. When `CMD` ends, crashes or reaches `--max`, the machine is
+  restored. Its output is in the lease folder's `command.log` and the unit's journal. An
+  agent launches `with` and polls `bench status`.
+- **`ready`**, between iterations: optional swap reset through the root helper (when more
+  than `--swap-reset-above` MiB is in use), the baseline's life-cycle, cool-down and the
+  gate for an iteration of `--duration` seconds. It returns within 3 minutes (or
+  `--wait`); 75 means call it again.
+- **`window open`** re-runs the instant checks (lease, drift of the quiet state, timers due
+  within `--duration`, other benchmark processes) and refuses with 75 if any fails;
+  otherwise it reads the opening counters and starts the 1 Hz sampler. **`window close`**
+  reads the closing counters and judges the window with the session's contamination rule;
+  exit 0 clean, 1 contaminated (with the reasons).
+- **`exec`** runs an extra process of the benchmark's own (a model server, for example) as
+  a transient unit bound to the lease: it is counted as own, and stops when the lease
+  ends.
+- **`record`** prints the machine-state record (below); `--public` only its public part.
+- **`prepare`** holds a lease without a command, for manual work. It needs an owner:
+  `--owner-pid PID` (the lease ends once that process has gone) or `--idle DUR` (the lease
+  ends when no token call comes within that long; every token call renews it). There is no
+  parent-pid default, which would be an agent's short-lived shell. **`restore`** ends a
+  lease now.
+- **`status`** prints bench mode and the current lease (phase, progress, time left, idle
+  time, end reason), or the last lease; never the token.
+
+`--max` (1 s to 24 h) is always a hard cap. `--idle` applies to `with` too. `--wait-lease`
+waits for another lease or session to end instead of refusing. `--toggle` takes
+`gpu_clock_lock=MIN,MAX` (MHz; one value locks both), `cpu_turbo=on|off` or
+`swappiness=N` (0 to 100); toggles need the root helper and are restored per item.
+
+**Output contract.** Every lease command prints one JSON object on stdout; logs go to
+stderr. Exit codes:
+
+| Exit | Meaning |
+|---|---|
+| 0 | ok (`with`, `prepare`: the lease started; check `phase`) |
+| 1 | not clean (window), incomplete restore, or `with --follow` whose command failed |
+| 2 | usage or profile error |
+| 3 | refused: another lease or session, the GPU lock held elsewhere, no root helper |
+| 4 | needs a person: gate abort (not on mains, wrong power profile...), sensors missing, no valid baseline, warmer baseline for too long, failed swap reset |
+| 5 | lease lost: no lease with this token, or it ended, expired, went idle or lost its unit |
+| 75 | not yet: still preparing, cooling, re-baselining or gating; call again |
+
+Once a lease is lost, every `--token` call exits 5.
+
+### How a project uses it
+
+```
+#!/bin/sh
+# my-bench.sh, run as: bench with --max 3h -- ./my-bench.sh
+set -eu
+bench() { ~/src/benchmark-ready/bin/bench "$@"; }
+bench exec --token "$BENCH_TOKEN" --name server -- ./my-server --port 8080
+i=0
+while [ "$i" -lt 5 ]; do
+  rc=0; bench ready --token "$BENCH_TOKEN" --duration 120 >/dev/null || rc=$?
+  case $rc in
+    0) ;;
+    75) continue ;;                 # not yet: cooling down or waiting for the gate
+    *) exit "$rc" ;;                # 4 needs a person, 5 lease lost
+  esac
+  out=$(bench window open --token "$BENCH_TOKEN") || continue   # 75: a check failed
+  w=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["window"])')
+  ./measure-once > "result-$i.json"
+  if bench window close --token "$BENCH_TOKEN" --window "$w" > "window-$i.json"; then
+    i=$((i + 1))                    # clean: keep it
+  fi                                # contaminated: measure again
+done
+```
+
+The script keeps its own results; the window verdicts (`window-$i.json`) and the records
+in the lease folder say whether each measurement may be counted.
+
+### Other commands and exit codes
 
 Every command exits 2 when the profile cannot be read or has an unknown key (argparse also
 exits 2 on a usage error) and 3 when it is refused: bench mode held by another live
-session, the root helper missing, or a public summary that would leak a path.
+session, the root helper missing, or a public summary that would leak a path. These
+commands keep their earlier exit codes.
 
 | Command | What it does | Exit |
 |---|---|---|
@@ -54,10 +152,10 @@ session, the root helper missing, or a public summary that would leak a path.
 | `baseline [--seconds N]` | Idle baseline (at least 600 s; see thermal below) | 0 valid; 1 invalid; 2 bench mode off |
 | `cooldown` | Wait until cool against the baseline; fails closed on missing sensors | 0 cool; 1 not; 2 no usable baseline |
 | `gate [--token T] [--session S] [--duration S] [--vram-ref MIB] [--wait S]` | Quiet-state check | 0 pass; 75 wait; 2 abort |
-| `run PLAN [--follow]`, `resume SESSION [--follow]` | Start or resume a session under systemd (below); prints the session, folder and unit | 0 started; 1 not started (bench mode on, no such session, bad plan); with `--follow`, 130 when stopped by Ctrl-C or a closed terminal |
-| `stop SESSION` | Stop a running session; restore follows | 0; 1 |
-| `aggregate SESSION` | Private and sanitised public summaries; prints their folder | 0; 3 leak found |
-| `sessions` | List sessions in the results folder | 0 |
+| `run PLAN [--follow]`, `resume SESSION [--follow]` | Deprecated (use `with`). Start or resume a session under systemd (below); prints the session, folder and unit | 0 started; 1 not started (bench mode on, no such session, bad plan); with `--follow`, 130 when stopped by Ctrl-C or a closed terminal |
+| `stop SESSION` | Deprecated. Stop a running session; restore follows | 0; 1 |
+| `aggregate SESSION` | Deprecated. Private and sanitised public summaries; prints their folder | 0; 3 leak found |
+| `sessions` | Deprecated. List sessions in the results folder | 0 |
 | `recover` | Boot-time recovery (see [systemd/](systemd/)) | 0; 1 restore incomplete |
 | `swap-reset` | Empty swap through the root helper (`sudo -n`) | 0 done; 1 failed or refused; 3 no helper |
 
@@ -79,13 +177,15 @@ Whoever benchmarks on the machine, person, agent or script, follows these every 
 1. **Check bench mode and the GPU lock before using the GPU.** `bin/bench quiet status`
    must say `"bench_mode": "off"` unless you hold the lease yourself. The GPU lock is the
    file in the profile's `paths.gpu_lock`; a session holds it with `flock` for its whole
-   run. `flock -n LOCK true` fails whilst someone holds it. A benchmark outside
-   `bin/bench run` holds the same lock for its whole run (`flock LOCK command`).
+   run. `flock -n LOCK true` fails whilst someone holds it. A lease (`bench with`) holds it
+   for you; a benchmark outside a lease holds the same lock for its whole run (`flock LOCK
+   command`).
 2. **Wait for any Docker build to finish** (`docker build`, `docker compose build`, buildx
    or a build inside a container). Builds load CPU, memory and disk for long stretches and
    would make the gate wait or iterations re-queue.
-3. **Run `bin/bench gate`** (exit 0 pass, 75 wait, 2 abort) before measuring, or let
-   `bin/bench run` do it before every slot. Measure only on a pass.
+3. **Run `bin/bench ready`** (under a lease; 0 ready, 75 not yet) or `bin/bench gate`
+   (exit 0 pass, 75 wait, 2 abort) before measuring. Measure only on a pass, inside a
+   `window open` / `window close` pair when the figures are to count.
 4. **Never stop another session's benchmark.** Another session's processes, units and
    lease are never killed or released; wait for them instead. Never use `quiet off --force`
    on another session's lease (a provably dead owner needs no `--force`).
@@ -116,6 +216,7 @@ Modules of the `benchmark_ready` package, by what they own:
 | Module | Owns |
 |---|---|
 | `cli` | The commands above |
+| `leases`, `leasefile`, `record` | Leases: `with`, `prepare` and the token commands; a lease's files; the machine-state record |
 | `profile`, `plan` | Host profile schema and defaults; plan schema, checks and slot order |
 | `quiet` | Bench mode: the state file, lease, user units, toggle records, reconcile, restore, status |
 | `containers`, `display`, `roothelper` | The items bench mode changes: Docker containers; panel and sound; the root helper (toggles, swap reset, CPU energy) |
@@ -124,7 +225,7 @@ Modules of the `benchmark_ready` package, by what they own:
 | `identity`, `modelfiles` | What code ran (software, live services, GPU power); model and binary file identity |
 | `cgroups` | Whose processes are whose: the session's own units, live services, kernel threads, foreign |
 | `gate`, `thermal` | Is the machine quiet and in the expected state; is it cool |
-| `supervise` | Launch under systemd, the dead-man timers, boot recovery |
+| `supervise` | Launch under systemd (sessions, leases and their units), the dead-man timers, ending a lease, boot recovery |
 | `driver` | One session: order, journal and resume, retries, the slot loop, the manifest |
 | `swap`, `contamination`, `sampler`, `energy` | Swap resets in a session; the measured window and the contamination rule; 1 Hz samples; CPU and GPU energy |
 | `workloads/` | What is measured, one module per kind (see "Adding a workload") |
@@ -224,7 +325,79 @@ Modules of the `benchmark_ready` package, by what they own:
   and the contamination rule. **aggregate**: per-launch medians, then mean, SD, min-max and
   every value across launches; exclusions counted by reason.
 
+## A lease
+
+The design behind `with` (and `prepare`), for anyone changing it.
+
+- **Its own unit.** The front end writes the lease file and starts
+  `<prefix>-<session>.service` (session `lease-<UTC time>-<4 hex>`) with
+  `RuntimeMaxSec=<--max>` and `ExecStopPost=bench.py quiet off --token T`, so the machine
+  is restored after any end of the unit, SIGKILL included. The unit runs the hidden
+  `lease-run`, which arms the every-minute dead-man timer before anything can wait, so a
+  killed preparation is still restored. The caller's shell is not the owner: an agent's
+  tool call can end and its shell exit without effect.
+- **Own processes.** Everything in a unit named under the marker `<prefix>-<session>`
+  (`.service`, or `-*.service` / `-*.scope`) is the benchmark's own: the command, `exec`
+  units, the window sampler and the baseline unit. Anything else, an agent's own shell
+  included, is foreign to the gate and the contamination rule. `exec` units are bound to
+  the lease unit (`BindsTo=`) and are also stopped explicitly before the restore.
+- **The second line.** The dead-man timer ends a lease once `--max` has passed, its unit
+  has gone, no token call came within `--idle`, or the owner process of a manual lease
+  has gone. Boot recovery ends any lease whose unit did not survive the reboot.
+- **Baselines.** A lease uses only baselines it measured itself (in its folder), replaces
+  one past `thermal.baseline_max_age_s`, and never adopts one warmer than its first by more
+  than `thermal.margin_c`: that is measured again after `thermal.warmer_retry_s`, for up
+  to `thermal.warmer_max_s`, after which `ready` exits 4. A re-baseline takes over ten
+  minutes, so `ready` runs it as a unit under the lease (`lease-baseline`) and returns 75
+  meanwhile. A cool-down that has lasted `thermal.timeout_s` over several `ready` calls
+  re-baselines, as in a session.
+- **Windows.** `window open` and `window close` use the session's `Window`, sampler,
+  energy reading and `judge` unchanged, in the same order (timers, live-service CPU,
+  counters, sampler, energy; then energy, counters, sampler stop, live-service CPU,
+  timers). The opening counters are kept in the window's `open.json`; the sampler runs in
+  its own unit under the lease. The `window` commands run in the caller's cgroup, so
+  their own CPU inside the window is recorded like the dead-man's (`deadman-cpu.json`) and
+  taken off the foreign CPU; the systemd manager's work to start and stop the sampler is
+  not, and counts as foreign (milliseconds).
+- **Files.** `<paths.state_dir>/leases/<session>/` (mode 700; with the default state
+  directory, `~/.local/state/benchmark-ready/leases/<session>/`): `lease.json`,
+  `heartbeat.json`, `units.jsonl`, `ready.json`, `baseline.json`, `command.log`,
+  `record-prepare.json`, `record-restore.json` and `windows/<id>/` (`open.json`,
+  `samples.jsonl`, `result.json`).
+
+### The machine-state record
+
+Written when a lease is prepared and when it is restored, and printed by `bench record`.
+JSON with `schema_version` (1), `kind`, `public` and `private` parts and a comparability
+key:
+
+- `public.gpu`: name, VBIOS, driver, CUDA, power limits (current, enforced, default,
+  minimum, maximum), nvidia-powerd state, persistence mode, clock lock, clock-event
+  reasons.
+- `public.cpu`: model, microcode, governor, EPP, intel_pstate status, `no_turbo`, minimum
+  and maximum frequencies (hardware and scaling).
+- `public.platform`: product, BIOS, platform profile, power profile, mains power, battery
+  charge limit.
+- `public.kernel`: release, sha256 of the command line, transparent huge pages, swappiness.
+- `public.bench_mode`: toggles with their originals, counts of stopped containers and
+  masked or stopped units; `public.baseline`; `public.lease` (mode, limits, times, end
+  reason); `public.harness`: this repository's commit and dirty state, the profile's
+  sha256.
+- `private`: the kernel command line, the profile's path, container and unit names, the
+  lease folder and the command.
+
+`comparability_key` is the sha256 of the canonical JSON of `[[field, value], ...]` over the
+fixed list `comparability_fields` (`KEY_FIELDS` in
+[benchmark_ready/record.py](benchmark_ready/record.py)): hardware, firmware, driver,
+kernel, power and CPU settings. Values that move on their own (temperatures, the enforced
+power limit under Dynamic Boost, clock-event reasons) and the harness are recorded but not
+in the key. Two runs compare only when their keys match. The public part never names the
+home directory or the user.
+
 ## Adding a workload
+
+Deprecated with plans and sessions: a project now runs its own benchmark under `with`.
+Plans, sessions and workloads keep working.
 
 A workload owns starting its subject, the uncounted warm-up and the measurement; it never
 touches machine state or gates. Two ways to add one:
@@ -250,9 +423,10 @@ touches machine state or gates. Two ways to add one:
 Workloads live in this repository on purpose: results count as publishable only from a
 committed harness (`git status` clean at the start), which out-of-tree code would escape.
 
-## A session
+## A session (deprecated)
 
-`run` starts the driver as `systemd-run --user --unit=<prefix>-<session>.service` with
+Plans and sessions (`run`, `resume`, `stop`, `aggregate`, `sessions`) keep working but are
+deprecated: a project now runs its own benchmark under `with`. `run` starts the driver as `systemd-run --user --unit=<prefix>-<session>.service` with
 `ExecStopPost=… quiet off --token …`, so the machine is restored after any exit of the
 driver, SIGKILL included. The driver also arms `<prefix>-<session>-deadman.timer`, which
 every minute restores if the driver is gone and stops it if it misses its per-iteration
