@@ -16,6 +16,7 @@ one way a lease ends: stop its units, restore, write the restore record, mark it
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import resource
@@ -347,9 +348,15 @@ def account_deadman_cpu(sdir: str, cpu_s: float | None = None) -> None:
     itself only when it exits; the error is at most part of one run, towards leniency."""
     cpu = own_cpu_s() if cpu_s is None else max(0.0, cpu_s)
     path = os.path.join(sdir, DEADMAN_CPU)
-    rec = read_json(path, {"cpu_s": 0.0, "runs": 0})
-    write_json_atomic(path, {"cpu_s": round(float(rec.get("cpu_s", 0.0)) + cpu, 6),
-                             "runs": int(rec.get("runs", 0)) + 1})
+    # The dead-man and the window commands may add at the same moment: lock the update.
+    fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rec = read_json(path, {"cpu_s": 0.0, "runs": 0})
+        write_json_atomic(path, {"cpu_s": round(float(rec.get("cpu_s", 0.0)) + cpu, 6),
+                                 "runs": int(rec.get("runs", 0)) + 1})
+    finally:
+        os.close(fd)
 
 
 def deadman_cpu_s(sdir: str) -> float:
