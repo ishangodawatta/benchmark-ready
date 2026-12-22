@@ -13,8 +13,9 @@ import random
 import secrets
 import tomllib
 
-WORKLOADS = {"dry-sleep", "dry-cpu", "command", "llama-server"}
-TOGGLES = {"gpu_clock_lock", "cpu_turbo"}
+from . import workloads
+from .roothelper import TOGGLES
+
 
 
 class PlanError(ValueError):
@@ -82,15 +83,17 @@ def validate(plan: dict) -> dict:
     if None in ids or len(set(ids)) != len(ids):
         raise PlanError("every config needs a unique id")
     for c in cfgs:
-        if c.get("workload") not in WORKLOADS:
-            raise PlanError(f"{c['id']}: workload must be one of {sorted(WORKLOADS)}")
+        if c.get("workload") not in workloads.REGISTRY:
+            raise PlanError(f"{c['id']}: workload must be one of {workloads.kinds()}")
         c.setdefault("params", {})
         c.setdefault("toggles", {})
-        bad = set(c["toggles"]) - TOGGLES
+        bad = set(c["toggles"]) - set(TOGGLES)
         if bad:
             raise PlanError(f"{c['id']}: unknown toggles {sorted(bad)}")
-        if c["workload"] == "llama-server" and not c["params"].get("model"):
-            raise PlanError(f"{c['id']}: a model workload must name its model file")
+        try:
+            workloads.workload_class(c["workload"]).check_params(c["params"])
+        except workloads.WorkloadError as e:
+            raise PlanError(f"{c['id']}: {e}") from e
     if s["design"] == "abba" and len(cfgs) != 2:
         raise PlanError("design abba needs exactly two configurations")
     if s["design"] not in ("rcb", "abba"):

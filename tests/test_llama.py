@@ -293,7 +293,8 @@ def test_resolved_cuda_libraries_and_binary_hash_recorded(machine, prof, tmp_pat
 
 
 def test_request_seed_is_recorded_with_the_sampling(machine, prof, tmp_path, monkeypatch):
-    monkeypatch.setattr(workloads, "REQUEST_SEED", 7)
+    from benchhost.workloads import llama
+    monkeypatch.setattr(llama, "REQUEST_SEED", 7)
     calls = fake_server(machine)
     w, d = make(machine, prof, cfg(), tmp_path)
     w.start(d)

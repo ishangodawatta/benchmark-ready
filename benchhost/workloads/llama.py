@@ -1,13 +1,5 @@
-"""Workload adapters. Each one owns starting its subject, the uncounted warm-up and the
-measurement; none touches machine state or gates.
-
-Interface: prepare() once per configuration (frozen settings, kept in the session), then
-per iteration start() -> warmup(n) -> measure() -> stop(). measure() returns
-{"metrics": {name: [values]}, ...}; the aggregator summarises each launch first.
-
-Processes started here live in the driver's cgroup or in transient units named after the
-session, so gate and contamination checks recognise them as the benchmark's own.
-"""
+"""`llama-server`: llama.cpp's server with frozen offload flags, as a transient unit bound
+to the driver."""
 from __future__ import annotations
 
 import glob
@@ -16,110 +8,10 @@ import json
 import os
 import re
 import shlex
-import time
 
-from . import modelfiles, probe
-from .hostio import Host
-from .store import read_json, write_json_atomic
-
-
-class WorkloadError(RuntimeError):
-    pass
-
-
-class Workload:
-    kind = ""
-
-    def __init__(self, host: Host, prof: dict, cfg: dict, ctx: dict):
-        self.host, self.prof, self.cfg, self.ctx = host, prof, cfg, ctx
-        self.p = cfg.get("params", {})
-        self.log = ctx.get("log", lambda m: None)
-
-    def prepare(self) -> dict:
-        return {}
-
-    def prehash(self) -> None:
-        """Hash whatever the identity needs, before the session's first cool-down (the
-        driver calls it at every start and resume); identity() inside a slot never
-        hashes."""
-
-    def identity(self) -> dict:
-        return {"workload": self.kind}
-
-    def start(self, iter_dir: str) -> dict:
-        return {}
-
-    def warmup(self, n: int) -> None:
-        pass
-
-    def measure(self) -> dict:
-        raise NotImplementedError
-
-    def stop(self) -> None:
-        pass
-
-    def pid(self) -> int | None:
-        return None
-
-
-class DrySleep(Workload):
-    """No model: sleeps. Exercises the whole loop without load."""
-    kind = "dry-sleep"
-
-    def measure(self) -> dict:
-        t = time.monotonic()
-        self.host.sleep(float(self.p.get("seconds", 1)))
-        return {"metrics": {"wall_s": [time.monotonic() - t]}}
-
-
-class DryCpu(Workload):
-    """No model: hashes a small buffer for a fixed amount of work."""
-    kind = "dry-cpu"
-
-    def _work(self) -> float:
-        buf = b"\0" * (1 << 20)
-        t = time.monotonic()
-        h = hashlib.sha256()
-        for _ in range(int(self.p.get("mib", 64))):
-            h.update(buf)
-        return time.monotonic() - t
-
-    def warmup(self, n: int) -> None:
-        for _ in range(n):
-            self._work()
-
-    def measure(self) -> dict:
-        reps = int(self.p.get("reps", 3))
-        walls = [self._work() for _ in range(reps)]
-        mib = int(self.p.get("mib", 64))
-        return {"metrics": {"wall_s": walls, "mib_per_s": [mib / w for w in walls]}}
-
-
-class Command(Workload):
-    """Any external measurement: runs `argv`, whose last stdout line is JSON with a
-    "metrics" object. `warmup_argv` (optional) runs uncounted first."""
-    kind = "command"
-
-    def _run(self, argv: list[str]) -> dict:
-        r = self.host.run(argv, timeout=float(self.p.get("timeout_s", 3600)))
-        if not r.ok:
-            raise WorkloadError(f"command failed ({r.rc}): {r.err.strip()[-300:]}")
-        try:
-            return json.loads(r.out.strip().splitlines()[-1])
-        except (ValueError, IndexError) as e:
-            raise WorkloadError("command printed no JSON result") from e
-
-    def identity(self) -> dict:
-        return {"workload": self.kind, "command": os.path.basename(self.p["argv"][0]),
-                "identity": self.p.get("identity", {})}
-
-    def warmup(self, n: int) -> None:
-        if self.p.get("warmup_argv"):
-            for _ in range(n):
-                self._run(self.p["warmup_argv"])
-
-    def measure(self) -> dict:
-        return self._run(self.p["argv"])
+from .. import modelfiles, probe
+from ..store import read_json, write_json_atomic
+from .base import Workload, WorkloadError, register
 
 
 INVENTED = ("The Hollins family keeps a shared list of chores, school pick-ups and "
@@ -148,6 +40,7 @@ def _flag_value(flags: list[str], names: tuple[str, ...]) -> str | None:
     return val
 
 
+@register
 class LlamaServer(Workload):
     """llama-server with frozen offload flags, launched as a transient unit bound to the
     driver. Figures per launch: reload (process start to the first token of the first
@@ -171,6 +64,11 @@ class LlamaServer(Workload):
         self._pid: int | None = None
         self.iter_dir: str | None = None
         self.prompt_n: int | None = int(self.p["prompt_n"]) if "prompt_n" in self.p else None
+
+    @classmethod
+    def check_params(cls, params: dict) -> None:
+        if not params.get("model"):
+            raise WorkloadError("a model workload must name its model file")
 
     def prepare(self) -> dict:
         flags = [str(x) for x in self.p.get("flags", [])]
@@ -491,9 +389,66 @@ class LlamaServer(Workload):
         except OSError as e:
             self.log(f"server log not saved: {e}")
 
+    # Summaries ----------------------------------------------------------------------------
+    @classmethod
+    def fingerprint(cls, ident: dict | None) -> str:
+        """Binary, libraries, model and flags."""
+        ident = ident or {}
+        return json.dumps([ident.get("binary_sha256"), ident.get("cuda_libs"),
+                           [m.get("sha256") for m in ident.get("model") or []],
+                           ident.get("flags"), ident.get("log_verbosity"),
+                           (ident.get("identity") or None)], sort_keys=True)
 
-REGISTRY = {c.kind: c for c in (DrySleep, DryCpu, Command, LlamaServer)}
+    @classmethod
+    def public_identity(cls, ident: dict) -> dict:
+        sv = ident.get("server_version") or ""
+        return {"workload": ident.get("workload"),
+                "model": [{k: m.get(k) for k in PUB_MODEL} for m in ident.get("model") or []],
+                "flags": ident.get("flags"),
+                "log_verbosity": ident.get("log_verbosity"),
+                "sampling": ident.get("sampling"),
+                # Basenames of the resolved files (their names carry the full versions),
+                # never paths.
+                "cuda_libs": {k: os.path.basename(str(v))
+                              for k, v in (ident.get("cuda_libs") or {}).items()},
+                "cuda_build": ident.get("cuda_build"),
+                "binary_sha256": ident.get("binary_sha256"),
+                "build_options": _public_build(ident.get("build_options")),
+                "server_version": " ".join(line for line in sv.splitlines()
+                                           if line.startswith("version"))}
+
+    @classmethod
+    def publish_blockers(cls, ident: dict | None) -> list[str]:
+        """Why an identity cannot back a published figure: every model file's sha256 with a
+        known method (read from the cache link, which is not checked against the bytes, or
+        hashed), the server binary's sha256 and, for a CUDA build, every CUDA library
+        resolved."""
+        if not ident:
+            return ["no identity recorded"]
+        why = []
+        models = ident.get("model") or []
+        if not models:
+            why.append("no model identity")
+        for m in models:
+            if not m.get("sha256") or m.get("sha256_method") not in SHA256_METHODS:
+                why.append(f"model {m.get('file')} sha256 missing or of unknown method")
+        if not ident.get("binary_sha256"):
+            why.append("server binary sha256 missing")
+        if ident.get("cuda_build") is None:
+            why.append("CUDA build unknown")
+        elif ident["cuda_build"] and not ident.get("cuda_libs"):
+            why.append("CUDA libraries not resolved")
+        return why
 
 
-def make(host: Host, prof: dict, cfg: dict, ctx: dict) -> Workload:
-    return REGISTRY[cfg["workload"]](host, prof, cfg, ctx)
+PUB_MODEL = ("repo", "commit", "relative", "sha256", "sha256_method", "size")
+# Build options that tell two builds apart; values holding a path are never published.
+PUB_BUILD = ("CMAKE_CUDA_COMPILER_VERSION", "CMAKE_CUDA_ARCHITECTURES")
+SHA256_METHODS = ("hf-cache-link", "hashed")
+
+
+def _public_build(opts: dict | None) -> dict | None:
+    if opts is None:
+        return None
+    return {k: v for k, v in opts.items()
+            if (k in PUB_BUILD or k.startswith("GGML_")) and "/" not in str(v)}
