@@ -243,7 +243,9 @@ class FakeMachine(Host):
             u = self.units.get(name) or {"active": False, "load": "not-found", "cgroup": None,
                                           "runtime_mask": False}
             props = [a[i + 1] for i, x in enumerate(a) if x == "-p"]
-            vals = {"ActiveState": "active" if u["active"] else "inactive",
+            state = u["active"] if isinstance(u["active"], str) else \
+                "active" if u["active"] else "inactive"
+            vals = {"ActiveState": state,
                     "LoadState": "masked" if u["runtime_mask"] else u["load"],
                     "UnitFileState": "masked-runtime" if u["runtime_mask"] else "static",
                     "ControlGroup": u.get("cgroup") or "", "MainPID": str(u.get("pid", 0)),

@@ -188,6 +188,17 @@ def test_quiet_off_by_token_still_ends_a_lease(m, prof, tmp_path, capsys):
     assert lease_rec(prof, out)["restored"] and Quiet(m, prof).state() is None
 
 
+def test_a_deactivating_unit_is_still_active(m, prof, tmp_path, capsys):
+    """Whilst its ExecStopPost restores, a lease unit is deactivating: not gone."""
+    rc, out = start_with(m, tmp_path, capsys)
+    m.units[out["unit"]]["active"] = "deactivating"
+    assert leasefile.unit_active(m, out["unit"])
+    rec = lease_rec(prof, out)
+    assert supervise.lease_end_reason(m, rec) is None
+    m.units[out["unit"]]["active"] = "inactive"
+    assert supervise.lease_end_reason(m, rec) == "lease unit gone"
+
+
 def test_parse_toggles():
     assert leases.parse_toggles(["gpu_clock_lock=1500", "cpu-turbo=off", "swappiness=10"]) \
         == {"gpu_clock_lock": [1500, 1500], "cpu_turbo": False, "swappiness": 10}
