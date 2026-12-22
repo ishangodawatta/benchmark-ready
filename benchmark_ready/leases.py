@@ -519,8 +519,9 @@ def status(host: Host, prof: dict) -> dict:
     st = q.state()
     cur = leasefile.load(prof, st["owner"].get("session")) if st else None
     leases = leasefile.all_leases(prof)
-    if cur is None:
-        cur = next((x for x in reversed(leases) if not x.get("ended_at")), None)
+    if cur is None:  # a lease still preparing: not ended, and its unit runs
+        cur = next((x for x in reversed(leases) if not x.get("ended_at")
+                    and leasefile.unit_active(host, x.get("unit"))), None)
     out["lease"] = leasefile.summary(host, cur) if cur else None
     if cur is None and leases:
         out["last_lease"] = leasefile.summary(host, leases[-1])

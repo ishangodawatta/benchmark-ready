@@ -168,6 +168,8 @@ def summary(host: Host, rec: dict) -> dict:
                                    "ended_at", "end_reason", "result", "cmd_rc", "restored",
                                    "idle_s", "owner_pid", "dir")}
     out["unit_active"] = unit_active(host, rec.get("unit"))
+    # Not ended, yet no unit runs it: its front end died, or the unit never started.
+    out["stale"] = not rec.get("ended_at") and not out["unit_active"]
     if not rec.get("ended_at"):
         out["remaining_s"] = round(max(0.0, float(rec["deadline"]) - host.now()), 1)
         out["idle_for_s"] = round(idle_for(host, rec), 1)
