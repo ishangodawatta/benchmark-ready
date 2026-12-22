@@ -14,7 +14,8 @@ TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMMANDS = {
     "probe": set(),
     "identity": set(),
-    "quiet": {"action", "--token", "--owner-pid", "--force", "--waive", "--reason", "--max"},
+    "quiet": {"action", "--token", "--owner-pid", "--force", "--waive", "--reason", "--max",
+              "--session"},
     "gate": {"--token", "--session", "--duration", "--vram-ref", "--wait"},
     "baseline": {"--seconds"},
     "cooldown": set(),
@@ -34,8 +35,8 @@ COMMANDS = {
     "exec": {"--token", "--name", "command"},
     "record": {"--token", "--public", "--out"},
     "status": set(),
-    "lease-run": {"--session", "--token"},
-    "lease-baseline": {"--session", "--token", "--reason", "--cooled"},
+    "lease-run": {"--session"},
+    "lease-baseline": {"--session", "--reason", "--cooled"},
     "lease-sample": {"--session", "--window"},
     "lease-exec": {"--session", "command"},
     # Hidden: armed systemd units call these with the arguments they were started with.

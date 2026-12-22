@@ -43,7 +43,7 @@ def start_with(m, tmp_path, capsys, *extra, cmd=("bench-script", "--iterations",
 
 def unit_main(m, prof, tmp_path, out):
     """What the lease's systemd unit runs."""
-    return leases.run(m, prof, str(tmp_path / "profile.toml"), out["session"], out["token"],
+    return leases.run(m, prof, str(tmp_path / "profile.toml"), out["session"],
                       log=lambda s: None)
 
 
@@ -65,8 +65,8 @@ def test_with_starts_the_lease_as_a_supervised_unit(m, prof, tmp_path, capsys, m
     props = [argv[i + 1] for i, x in enumerate(argv) if x == "-p"]
     assert "RuntimeMaxSec=86400" in props
     stop_post = next(p for p in props if p.startswith("ExecStopPost="))
-    assert f"quiet off --token {out['token']}" in stop_post
-    assert argv[-5:] == ["lease-run", "--session", out["session"], "--token", out["token"]]
+    assert f"quiet off --session {out['session']}" in stop_post
+    assert argv[-3:] == ["lease-run", "--session", out["session"]]
     assert "--setenv=SOME_API_KEY" not in argv, "only the allowlist is passed by name"
     assert "--setenv=PATH" in argv and "--setenv=HOME" in argv
     assert not any("value-never-on-a-command-line" in a for a in argv)
@@ -147,6 +147,47 @@ def test_lease_exec_reads_the_env_file(m, prof, tmp_path, capsys, monkeypatch):
     assert seen["argv"] == ["srv", "-p", "1"] and seen["env"]["BENCH_TOKEN"] == out["token"]
 
 
+def test_token_is_on_no_command_line(m, prof, tmp_path, capsys):
+    """ExecStopPost, lease-run, lease-baseline, lease-exec, the sampler and the dead-man
+    take the session and read the token from the mode-700 lease folder."""
+    rc, out = start_with(m, tmp_path, capsys)
+    tok = out["token"]
+
+    def command(argv, env):
+        bench(m, tmp_path, capsys, "exec", "--token", tok, "--", "srv")
+        rc, o = bench(m, tmp_path, capsys, "window", "open", "--token", tok)
+        bench(m, tmp_path, capsys, "window", "close", "--token", tok, "--window", o["window"])
+        m.t += prof["thermal"]["baseline_max_age_s"] + 1
+        bench(m, tmp_path, capsys, "ready", "--token", tok, "--duration", "60", "--wait", "5s")
+        return 0
+    m.spawn_hook = command
+    unit_main(m, prof, tmp_path, out)
+    runs = [c for c in m.calls if c[0] == "systemd-run"]
+    kinds = {k for c in runs for k in ("lease-run", "lease-exec", "lease-sample",
+                                       "lease-baseline", "deadman-manual") if k in c}
+    assert kinds == {"lease-run", "lease-exec", "lease-sample", "lease-baseline",
+                     "deadman-manual"}
+    assert not any(tok in a for c in runs for a in c)
+
+
+def test_dead_man_and_baseline_job_find_the_token_by_session(m, prof, tmp_path, capsys):
+    rc, out = start_with(m, tmp_path, capsys)
+    Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]))
+    m.units[out["unit"]]["active"] = False
+    rec = lease_rec(prof, out)
+    rc, _ = bench(m, tmp_path, capsys, "deadman-manual", "--session", out["session"],
+                  "--deadline", str(int(rec["deadline"])))
+    assert rc == 0 and Quiet(m, prof).state() is None
+    assert lease_rec(prof, out)["end_reason"] == "dead-man: lease unit gone"
+
+
+def test_quiet_off_by_token_still_ends_a_lease(m, prof, tmp_path, capsys):
+    rc, out = start_with(m, tmp_path, capsys)
+    Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]))
+    assert bench(m, tmp_path, capsys, "quiet", "off", "--token", out["token"])[0] == 0
+    assert lease_rec(prof, out)["restored"] and Quiet(m, prof).state() is None
+
+
 def test_parse_toggles():
     assert leases.parse_toggles(["gpu_clock_lock=1500", "cpu-turbo=off", "swappiness=10"]) \
         == {"gpu_clock_lock": [1500, 1500], "cpu_turbo": False, "swappiness": 10}
@@ -203,7 +244,7 @@ def test_exec_stop_post_after_a_normal_end_keeps_the_restore_record(m, prof, tmp
     monkeypatch.setenv("SERVICE_RESULT", "success")
     with monkeypatch.context() as mp:
         mp.setattr("benchmark_ready.profile.load", lambda p: prof)
-        assert bench(m, tmp_path, capsys, "quiet", "off", "--token", out["token"],
+        assert bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
                      "--reason", "stop-post")[0] == 0
     assert json.load(open(path)) == before
     assert lease_rec(prof, out)["end_reason"] == "command exited with 0"
@@ -297,8 +338,8 @@ def test_a_killed_prepare_is_restored_by_its_exec_stop_post(m, prof, tmp_path, c
     monkeypatch.setenv("SERVICE_RESULT", "signal")
     monkeypatch.setenv("EXIT_CODE", "killed")
     monkeypatch.setenv("EXIT_STATUS", "KILL")
-    rc, _ = bench(m, tmp_path, capsys, "quiet", "off", "--token", out["token"], "--reason",
-                  "stop-post")
+    rc, _ = bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
+                  "--reason", "stop-post")
     assert rc == 0
     assert Quiet(m, prof).state() is None and stopped_items_back(m)
     rec = lease_rec(prof, out)
@@ -331,8 +372,8 @@ def test_exec_stop_post_after_max_records_the_reason(m, prof, tmp_path, capsys, 
     rc, out = start_with(m, tmp_path, capsys)
     Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]))
     monkeypatch.setenv("SERVICE_RESULT", "timeout")
-    assert bench(m, tmp_path, capsys, "quiet", "off", "--token", out["token"], "--reason",
-                 "stop-post")[0] == 0
+    assert bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
+                 "--reason", "stop-post")[0] == 0
     assert lease_rec(prof, out)["end_reason"] == "maximum duration reached (RuntimeMaxSec)"
 
 
@@ -530,8 +571,8 @@ def test_ready_rebaselines_an_aged_baseline_under_the_lease(m, prof, tmp_path, c
                               "60", "--wait", "30s")
         unit = f"bench-{out['session']}-baseline.service"
         seen["argv"] = next(a for n, a in m.started_units if n == unit)
-        seen["job"] = leases.baseline_job(m, prof, out["session"], tok,
-                                          "baseline is old", log=lambda s: None)
+        seen["job"] = leases.baseline_job(m, prof, out["session"], "baseline is old",
+                                          log=lambda s: None)
         m.units[unit]["active"] = False
         seen["second"] = bench(m, tmp_path, capsys, "ready", "--token", tok, "--duration",
                                "60")
@@ -553,12 +594,12 @@ def test_ready_never_adopts_a_warmer_baseline(m, prof, tmp_path, capsys):
               "10s")
         m.cpu_temp += prof["thermal"]["margin_c"] + 2
         m.sync_sensors()
-        seen["job"] = leases.baseline_job(m, prof, out["session"], tok, "baseline is old",
+        seen["job"] = leases.baseline_job(m, prof, out["session"], "baseline is old",
                                           log=lambda s: None)
         m.units[f"bench-{out['session']}-baseline.service"]["active"] = False
         seen["r"] = bench(m, tmp_path, capsys, "ready", "--token", tok, "--duration", "60")
         m.t += prof["thermal"]["warmer_max_s"] + 1
-        seen["job2"] = leases.baseline_job(m, prof, out["session"], tok, "retry",
+        seen["job2"] = leases.baseline_job(m, prof, out["session"], "retry",
                                            cooled=True, log=lambda s: None)
         seen["r2"] = bench(m, tmp_path, capsys, "ready", "--token", tok, "--duration", "60")
     out, seen = run_with(m, prof, tmp_path, capsys, body)
