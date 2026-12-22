@@ -49,6 +49,10 @@ class FakeMachine(Host):
         self.fans = [2000.0, 2100.0]
         self.ldd_out = ""  # what `ldd` prints
         self.envs: list[tuple[list[str], dict | None]] = []  # (argv, extra env) per run
+        self.spawned: list[tuple[list[str], dict, str | None]] = []
+        # A lease's command: called on every poll whilst it runs; returns its exit code,
+        # or None while it is still running.
+        self.spawn_hook = None
         self.write("/proc/sys/kernel/random/boot_id", BOOT + "\n")
         self.set_cpu(total=1000, idle=990)
         for top in ("/system.slice", "/user.slice", "/init.scope"):
@@ -148,6 +152,10 @@ class FakeMachine(Host):
 
     def popen(self, argv):
         raise OSError("fake machine: no long-running processes")
+
+    def spawn(self, argv, env, cwd, log_path):
+        self.spawned.append((list(argv), dict(env), cwd))
+        return FakeProc(self, list(argv), dict(env))
 
     def port_in_use(self, port: int) -> bool:
         return port in self.bound_ports
@@ -378,6 +386,32 @@ class FakeMachine(Host):
         if cmd == "git":
             return Result(0, "")
         return Result(127, "", f"fake: unknown command {shlex.join(argv)}")
+
+
+class FakeProc:
+    """A lease's command on the fake machine: `spawn_hook` plays what it does."""
+
+    def __init__(self, m: FakeMachine, argv: list[str], env: dict):
+        self.m, self.argv, self.env = m, argv, env
+        self.rc: int | None = None
+        self.terminated = False
+
+    def poll(self):
+        if self.rc is None and not self.terminated:
+            hook = self.m.spawn_hook
+            self.rc = hook(self.argv, self.env) if hook else 0
+        return self.rc
+
+    def terminate(self):
+        self.terminated = True
+        if self.rc is None:
+            self.rc = -15
+
+    def kill(self):
+        self.terminate()
+
+    def wait(self, timeout=None):
+        return self.rc
 
 
 def make_profile(tmp: str, **over) -> dict:

@@ -11,6 +11,8 @@ import json
 import os
 import socket
 import subprocess
+import sys
+import threading
 import time
 import urllib.request
 
@@ -51,6 +53,25 @@ class Host:
     def popen(self, argv: list[str]) -> subprocess.Popen:
         return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, env=self.env, bufsize=1)
+
+    def spawn(self, argv: list[str], env: dict[str, str], cwd: str | None,
+              log_path: str) -> subprocess.Popen:
+        """Start a long-running command (a lease's own command) with exactly `env`. Its
+        output is appended to `log_path` and copied to stderr (the unit's journal)."""
+        logf = open(log_path, "a", encoding="utf-8")
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, env=env, cwd=cwd, text=True,
+                             errors="replace", bufsize=1)
+
+        def tee() -> None:
+            with logf:
+                for line in p.stdout:
+                    logf.write(line)
+                    logf.flush()
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+        threading.Thread(target=tee, daemon=True).start()
+        return p
 
     def http_json(self, url: str, timeout: float = 5, body: dict | None = None):
         data = json.dumps(body).encode() if body is not None else None
