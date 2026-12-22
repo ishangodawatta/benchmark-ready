@@ -1,5 +1,5 @@
 import pytest
-from benchhost import thermal
+from benchmark_ready import thermal
 
 
 def series(n, step, cpu, gpu, fan=2000.0, t0=0.0):

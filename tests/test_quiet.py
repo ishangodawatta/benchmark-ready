@@ -1,9 +1,9 @@
 import os
 
 import pytest
-from benchhost import lease
-from benchhost.profile import ProfileError
-from benchhost.quiet import Quiet, QuietError
+from benchmark_ready import lease
+from benchmark_ready.profile import ProfileError
+from benchmark_ready.quiet import Quiet, QuietError
 from fakes import make_profile
 
 B, D, E, F, A = ("b" * 64, "d" * 64, "e" * 64, "f" * 64, "a" * 64)
@@ -348,7 +348,7 @@ def test_failed_toggle_reset_failure_keeps_state(machine, tmp_path):
     q.set_toggles("tok1", {"cpu_turbo": False})
     real_run = machine.run
     machine.run = lambda argv, timeout=60, stdin=None: (
-        __import__("benchhost.hostio").hostio.Result(1, "", "denied")
+        __import__("benchmark_ready.hostio").hostio.Result(1, "", "denied")
         if argv[0] == "sudo" else real_run(argv, timeout, stdin))
     assert q.off(token="tok1") is False
     assert q.state()["restore_results"]["toggle:cpu_turbo"] == "failed"
@@ -490,7 +490,7 @@ def test_swap_reset_calls_the_helper_and_records_swap_use(machine, tmp_path):
 
 
 def test_swap_reset_reports_sudo_refusal(machine, tmp_path):
-    from benchhost.hostio import Result
+    from benchmark_ready.hostio import Result
     prof = _helper_prof(tmp_path)
     machine.sudo_result = Result(1, "", "sudo: a password is required")
     r = Quiet(machine, prof).swap_reset()
@@ -550,7 +550,7 @@ def test_swappiness_lowered_for_bench_mode_and_restored(machine, tmp_path):
 
 
 def test_swappiness_restored_by_boot_recovery(machine, tmp_path):
-    from benchhost import supervise
+    from benchmark_ready import supervise
     prof = _helper_prof(tmp_path)
     machine.write("/proc/sys/vm/swappiness", "60\n")
     q = Quiet(machine, prof)

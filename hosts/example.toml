@@ -1,7 +1,7 @@
 # Example host profile. Every name below is invented: copy this file to
 # ~/.config/benchmark-ready/<short hostname>.toml (outside the repository; bin/bench reads
 # it from there) and describe your own machine. Unknown keys are an error. Defaults and the
-# full schema: benchhost/profile.py.
+# full schema: benchmark_ready/profile.py.
 
 [paths]
 state_dir = "~/.local/state/benchmark-ready"

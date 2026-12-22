@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from benchhost import identity, modelfiles, probe
+from benchmark_ready import identity, modelfiles, probe
 
 
 def test_gpu_csv_missing_fields_are_null():

@@ -1,5 +1,5 @@
-from benchhost import cgroups, gate, lease
-from benchhost.quiet import Quiet
+from benchmark_ready import cgroups, gate, lease
+from benchmark_ready.quiet import Quiet
 
 OWN = "/user.slice/app.slice/bench-s1.service"
 
@@ -124,7 +124,7 @@ def test_swap_activity_waits(machine, prof):
 
 
 def test_not_on_or_other_token_aborts(machine, prof):
-    from benchhost.quiet import Quiet as Q
+    from benchmark_ready.quiet import Quiet as Q
     q = Q(machine, prof)
     advance(machine)
     assert run(machine, prof, q)["verdict"] == "abort"

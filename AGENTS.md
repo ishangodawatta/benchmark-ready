@@ -1,7 +1,7 @@
 # Agent instructions
 
 What the tools do, setup, commands and tests are in [README.md](README.md); the host
-profile schema and defaults are in [benchhost/profile.py](benchhost/profile.py). This file
+profile schema and defaults are in [benchmark_ready/profile.py](benchmark_ready/profile.py). This file
 adds only what an agent changing the code needs to know.
 
 ## Scope
@@ -20,7 +20,7 @@ them when running anything here on a real machine.
   `~/.config/benchmark-ready/` and are never committed; only `hosts/example.toml` is
   tracked, with invented names.
 - Unknown profile keys are an error. When adding a key, add it to `DEFAULTS` in
-  `benchhost/profile.py` and to `hosts/example.toml`; never rename or drop an existing key
+  `benchmark_ready/profile.py` and to `hosts/example.toml`; never rename or drop an existing key
   without a migration, because installed profiles depend on it.
 - Every change to the machine is recorded before it is made and restored per item. A value
   that cannot be read is null, never zero. Another session's processes are never killed.

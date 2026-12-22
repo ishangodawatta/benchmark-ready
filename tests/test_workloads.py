@@ -3,8 +3,8 @@ summaries use it without any other module knowing its name."""
 import os
 
 import pytest
-from benchhost import aggregate, plan, workloads
-from benchhost.store import read_jsonl
+from benchmark_ready import aggregate, plan, workloads
+from benchmark_ready.store import read_jsonl
 
 
 class Counter(workloads.Workload):

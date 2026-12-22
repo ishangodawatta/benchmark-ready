@@ -3,8 +3,8 @@ import json
 import os
 
 import pytest
-from benchhost import cli, supervise
-from benchhost.quiet import Quiet
+from benchmark_ready import cli, supervise
+from benchmark_ready.quiet import Quiet
 
 
 def run(machine, tmp_path, *argv, capsys=None):
@@ -55,7 +55,7 @@ def test_manual_on_restores_if_deadman_cannot_be_armed(machine, prof, tmp_path, 
 
     def no_timer(argv, timeout=60, stdin=None):
         if argv[0] == "systemd-run" and "deadman-manual" in argv:
-            from benchhost.hostio import Result
+            from benchmark_ready.hostio import Result
             return Result(1, "", "no user manager")
         return real(argv, timeout, stdin)
     machine.run = no_timer
@@ -93,7 +93,7 @@ def test_manual_off_disarms_deadman(machine, prof, tmp_path, capsys):
 
 
 def test_cli_swap_reset(machine, tmp_path, capsys):
-    from benchhost.hostio import Result
+    from benchmark_ready.hostio import Result
     from fakes import make_profile
     helper = tmp_path / "helper"
     helper.write_text("#!/bin/sh\n")

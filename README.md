@@ -4,7 +4,7 @@ Puts a machine into a quiet, known state for local-model benchmarks, measures un
 and restores the machine exactly, whatever happens to the run. Standard-library Python
 (3.11+), no dependencies. Everything machine-specific lives in a host profile outside the
 repository; [hosts/example.toml](hosts/example.toml) shows every key with invented names,
-and [benchhost/profile.py](benchhost/profile.py) holds the defaults.
+and [benchmark_ready/profile.py](benchmark_ready/profile.py) holds the defaults.
 
 ## Who it is for
 
@@ -25,7 +25,7 @@ Other projects and scripts call:
 It reads the host profile from `$BENCH_PROFILE`, else
 `~/.config/benchmark-ready/<short hostname>.toml`, and runs `bench.py` with `python3 -I`.
 Its commands, options and exit codes (below) are the interface: call it rather than
-importing `benchhost` or running `bench.py` with a profile of your own. A project may keep
+importing `benchmark_ready` or running `bench.py` with a profile of your own. A project may keep
 a thin wrapper that calls it (for example to pin `BENCH_PROFILE`).
 
 ## Rules for every user
@@ -81,7 +81,7 @@ results in `~/bench-results` and transient systemd units named `bench-*`.
 
 ## Components
 
-- **quiet** (`benchhost/quiet.py`): machine state only. Takes the lease, records each item
+- **quiet** (`benchmark_ready/quiet.py`): machine state only. Takes the lease, records each item
   before changing it (containers by id with compose project, service, dependencies and
   health; runtime-masked user units; panel brightness and volume; root toggles), stops CI
   runners only when idle (re-checked immediately before each stop), and restores per item,
@@ -97,18 +97,18 @@ results in `~/bench-results` and transient systemd units named `bench-*`.
   A runtime mask has no effect on a unit whose file is in the user's config directory
   (that directory outranks `/run`); such a unit is stopped instead, recorded as
   `stopped_only`, and kept stopped by reconcile and the gate.
-- **lease** (`benchhost/lease.py`): an owner record (session token plus the driver's unit or
+- **lease** (`benchmark_ready/lease.py`): an owner record (session token plus the driver's unit or
   a pid with its start time) in the state file. `off` needs the token, a provably dead owner
   (including a different boot) or `--force`. A flock serialises every state change, and the
   driver holds the shared GPU benchmark lock for the whole session.
-- **probe** (`benchhost/probe.py`): every read; a value that cannot be read is null, never
+- **probe** (`benchmark_ready/probe.py`): every read; a value that cannot be read is null, never
   zero and never a crash. Temperatures come from hwmon, processes from `/proc`.
-- **gate** (`benchhost/gate.py`): lease and recorded state still in force, permanently masked
+- **gate** (`benchmark_ready/gate.py`): lease and recorded state still in force, permanently masked
   units still masked, no timer due within the iteration, live services idle (cgroup CPU),
   no busy or forbidden process (exact `comm`; the session's own processes recognised by
   cgroup), no swapping, no foreign GPU process, free VRAM within tolerance of the session
   reference, Ollama with nothing loaded, mains power and the expected power profile.
-- **thermal** (`benchhost/thermal.py`): the only definition of "cool". Rolling median of the
+- **thermal** (`benchmark_ready/thermal.py`): the only definition of "cool". Rolling median of the
   CPU package, GPU within margin and not still falling fast, fans within margin, K
   consecutive passes and a minimum gap. A missing value is never cool; a timeout re-baselines
   and re-queues the iteration. The late-rise allowance of a baseline (the last sixth against
@@ -125,7 +125,7 @@ results in `~/bench-results` and transient systemd units named `bench-*`.
   never adopted, and only the session's own first baseline is the reference for "warmer".
   Each baseline's provenance (session and time) is in the journal, in every iteration's
   `result.json` and in both summaries; a baseline from another session blocks publishing.
-- **energy** (`benchhost/energy.py`): CPU package energy (RAPL, through the root helper's
+- **energy** (`benchmark_ready/energy.py`): CPU package energy (RAPL, through the root helper's
   read-only `cpu-energy` verb, as the counters are root-only) and GPU energy (NVML total
   energy, where `nvidia-smi --query-gpu=total_energy_consumption` exists), read at the start
   and end of each measured window only, never at 1 Hz. Counter wraparound is handled with
@@ -148,10 +148,10 @@ results in `~/bench-results` and transient systemd units named `bench-*`.
   window, so CPU energy is per request only. An unavailable reading is null, unless the
   plan sets `require_cpu_energy = true`: then the session will not start without it and an
   iteration that loses it fails.
-- **sampler** (`benchhost/sampler.py`): 1 Hz series per iteration, including throttle reasons,
+- **sampler** (`benchmark_ready/sampler.py`): 1 Hz series per iteration, including throttle reasons,
   system CPU idle and the CPU seconds of every live-service cgroup. Fans are read through
   the SMM interface, which stalls the CPU, so only every `sensors.fan_sample_s`.
-- **workloads** (`benchhost/workloads.py`): `dry-sleep`, `dry-cpu`, `command` (any external
+- **workloads** (`benchmark_ready/workloads.py`): `dry-sleep`, `dry-cpu`, `command` (any external
   measurement printing JSON) and `llama-server` (flags must contain `--fit off`, `-ngl`, `-c`,
   `-np 1` and any MoE override in full, as `-x V` or `--x=V`; transient unit bound to the driver; refuses a port already in
   use and checks `/props` reports the planned model and context; uncounted warm-up; every
@@ -166,8 +166,8 @@ results in `~/bench-results` and transient systemd units named `bench-*`.
   anything CUDA is linked or the CMake cache says `GGML_CUDA`, false when the cache says
   otherwise, and unknown (which blocks publishing) when neither tells;
   the binary's sha256 and each library's resolved file are recorded.
-- **driver** (`benchhost/driver.py`): plan, order, journal, retries, contamination rule and
-  manifest. **aggregate** (`benchhost/aggregate.py`): per-launch medians, then mean, SD,
+- **driver** (`benchmark_ready/driver.py`): plan, order, journal, retries, contamination rule and
+  manifest. **aggregate** (`benchmark_ready/aggregate.py`): per-launch medians, then mean, SD,
   min-max and every value across launches; exclusions counted by reason.
 
 ## A session

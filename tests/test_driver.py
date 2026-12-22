@@ -2,10 +2,10 @@ import json
 import os
 
 import pytest
-from benchhost import contamination, driver, lease, supervise, swap, workloads
-from benchhost.journal import Journal
-from benchhost.quiet import Quiet
-from benchhost.store import read_jsonl, write_json_atomic
+from benchmark_ready import contamination, driver, lease, supervise, swap, workloads
+from benchmark_ready.journal import Journal
+from benchmark_ready.quiet import Quiet
+from benchmark_ready.store import read_jsonl, write_json_atomic
 
 PLAN = """
 [session]
@@ -420,7 +420,7 @@ def test_foreign_cpu_is_a_rate_not_a_total(prof):
 
 
 def test_own_cgroups_from_processes():
-    from benchhost import cgroups
+    from benchmark_ready import cgroups
     procs = {1: {"cgroup": "/u/app.slice/bench-s1.service"},
              2: {"cgroup": "/u/app.slice/bench-s1-srv-2.service/sub"},
              3: {"cgroup": "/u/app.slice/bench-s10.service"},
@@ -435,7 +435,7 @@ def test_own_model_page_in_is_not_foreign_io(prof):
 
 
 def test_cpu_activity_splits_own_live_kernel_foreign():
-    from benchhost import cgroups
+    from benchmark_ready import cgroups
     own = "/a/bench-s1.service"
     p0 = {10: {"comm": "x", "ticks": 0, "cgroup": own, "ppid": 1},
           11: {"comm": "kworker", "ticks": 0, "cgroup": "/", "ppid": 2},
@@ -452,7 +452,7 @@ def test_cpu_activity_splits_own_live_kernel_foreign():
 
 
 def test_clock_event_bits():
-    from benchhost import probe
+    from benchmark_ready import probe
     assert probe.clock_event_bits("0x0000000000000084") == 0x84
     assert probe.clock_event_bits("[N/A]") is None and probe.clock_event_bits(None) is None
 
@@ -469,7 +469,7 @@ def test_clock_event_bits():
                             "hw-power-brake-slowdown"]),
 ])
 def test_throttle_judged_with_nvml_bits(raw, judged):
-    from benchhost import probe
+    from benchmark_ready import probe
     assert probe.throttle_judged(probe.clock_event_bits(raw)) == judged
     assert probe.has_sw_power_cap(probe.clock_event_bits(raw)) == bool(int(raw, 16) & 0x4)
 
@@ -704,7 +704,7 @@ def test_rebaseline_between_rounds_when_asked(machine, tmp_path):
 
 
 def test_rebaseline_cools_down_against_old_baseline_first(machine, tmp_path, monkeypatch):
-    from benchhost import thermal
+    from benchmark_ready import thermal
     from fakes import make_profile
     prof = make_profile(str(tmp_path), thermal={"rebaseline_each_round": True})
     ticking(machine)
@@ -746,7 +746,7 @@ WARM_THERMAL = {"rebaseline_each_round": True, "warmer_retry_s": 600, "warmer_ma
 def _warm_after(machine, monkeypatch, first_warm, back_after=None):
     """Baselines from call `first_warm` on are warmer than the margin; from call
     `back_after` on the machine is back to its first temperature."""
-    from benchhost import thermal
+    from benchmark_ready import thermal
     real_base = thermal.baseline
     n = {"i": 0}
 
@@ -761,7 +761,7 @@ def _warm_after(machine, monkeypatch, first_warm, back_after=None):
 
 
 def test_warmer_rebaseline_retried_then_session_ends(machine, tmp_path, monkeypatch):
-    from benchhost import thermal
+    from benchmark_ready import thermal
     from fakes import make_profile
     prof = make_profile(str(tmp_path), thermal=WARM_THERMAL)
     ticking(machine)
@@ -782,7 +782,7 @@ def test_warmer_rebaseline_retried_then_session_ends(machine, tmp_path, monkeypa
 
 
 def test_warmer_rebaseline_accepted_once_back_within_margin(machine, tmp_path, monkeypatch):
-    from benchhost import thermal
+    from benchmark_ready import thermal
     from fakes import make_profile
     prof = make_profile(str(tmp_path), thermal=WARM_THERMAL)
     ticking(machine)
@@ -797,7 +797,7 @@ def test_warmer_rebaseline_accepted_once_back_within_margin(machine, tmp_path, m
 
 def test_cooldown_timeout_rebaseline_is_guarded(machine, tmp_path, monkeypatch):
     """The re-baseline after a cool-down timeout goes through the same checks."""
-    from benchhost import thermal
+    from benchmark_ready import thermal
     from fakes import make_profile
     prof = make_profile(str(tmp_path), thermal={"warmer_retry_s": 600, "warmer_max_s": 1200})
     ticking(machine)
@@ -812,7 +812,7 @@ def test_cooldown_timeout_rebaseline_is_guarded(machine, tmp_path, monkeypatch):
 
 
 def test_resume_compares_against_the_sessions_first_baseline(machine, tmp_path):
-    from benchhost import thermal
+    from benchmark_ready import thermal
     from fakes import make_profile
     prof = make_profile(str(tmp_path), thermal={"warmer_retry_s": 600, "warmer_max_s": 1200})
     ticking(machine)
@@ -865,7 +865,7 @@ def test_plan_swap_reset_runs_before_the_baseline_and_is_in_the_manifest(machine
 
 @pytest.mark.parametrize("helper_installed", [False, True])
 def test_plan_swap_reset_fails_closed(machine, tmp_path, helper_installed):
-    from benchhost.hostio import Result
+    from benchmark_ready.hostio import Result
     from fakes import make_profile
     over = {}
     if helper_installed:
@@ -885,7 +885,7 @@ def test_plan_swap_reset_fails_closed(machine, tmp_path, helper_installed):
 
 
 def test_plan_swap_reset_must_be_boolean():
-    from benchhost import plan
+    from benchmark_ready import plan
     with pytest.raises(plan.PlanError, match="swap_reset"):
         plan.validate({"session": {"purpose": "test", "swap_reset": "yes"},
                        "config": [{"id": "a", "workload": "dry-sleep"}]})
@@ -905,7 +905,7 @@ def test_manifest_records_each_configurations_environment(machine, prof, tmp_pat
 def test_session_measures_its_own_baseline_not_a_stored_one(machine, prof, tmp_path,
                                                              monkeypatch):
     """A valid baseline left by an earlier session (or `bench baseline`) is never adopted."""
-    from benchhost import thermal
+    from benchmark_ready import thermal
     ticking(machine)
     os.makedirs(prof["paths"]["state_dir"], exist_ok=True)
     rec = thermal.baseline(machine, prof, thermal.baseline_path(prof), session="earlier")
@@ -1053,7 +1053,7 @@ def test_round_swap_reset_refused_with_ollama_loaded_ends_the_session(machine, t
                                        ("swap_reset_slot_mib", "1"),
                                        ("swap_reset_slot_mib", True)])
 def test_plan_swap_options_validated(key, value):
-    from benchhost import plan
+    from benchmark_ready import plan
     with pytest.raises(plan.PlanError, match=key):
         plan.validate({"session": {"purpose": "test", key: value},
                        "config": [{"id": "a", "workload": "dry-sleep"}]})
@@ -1247,7 +1247,7 @@ def test_slot_swap_reset_before_a_retry(machine, tmp_path, monkeypatch):
 
 
 def _record_events(monkeypatch, events):
-    from benchhost import thermal
+    from benchmark_ready import thermal
     real_cool, real_base, real_reset = thermal.cooldown, thermal.baseline, Quiet.swap_reset
     real_start = workloads.Workload.start
     real_measure = workloads.DrySleep.measure
@@ -1327,8 +1327,8 @@ def test_slot_swap_reset_precedes_a_rebaseline(machine, tmp_path, monkeypatch):
 @pytest.mark.parametrize("how", ["refused", "unavailable"])
 def test_refused_slot_swap_reset_is_recorded_and_the_session_carries_on(machine, tmp_path,
                                                                         monkeypatch, how):
-    from benchhost.hostio import Result
-    from benchhost.quiet import QuietError
+    from benchmark_ready.hostio import Result
+    from benchmark_ready.quiet import QuietError
     prof = _helper_profile(tmp_path)
     machine.write("/proc/sys/vm/swappiness", "60\n")
     ticking(machine)
@@ -1363,8 +1363,8 @@ def test_slot_swap_reset_that_breaks_swap_ends_the_session(machine, tmp_path, mo
                                                            how):
     """Anything but a clean refusal ends the session through the normal restore path:
     swap left off (swapon failed, or no swap after an `ok`), sudo refusing, or an error."""
-    from benchhost.hostio import Result
-    from benchhost.quiet import QuietError
+    from benchmark_ready.hostio import Result
+    from benchmark_ready.quiet import QuietError
     prof = _helper_profile(tmp_path)
     machine.write("/proc/sys/vm/swappiness", "60\n")
     ticking(machine)
@@ -1458,7 +1458,7 @@ def test_gate_or_cool_timeout_keeps_the_previous_launch_facts(machine, tmp_path,
                                                              monkeypatch):
     """A slot that never launches (gate or cool-down timeout) does not hide that the slot
     before it moved swap pages."""
-    from benchhost import gate
+    from benchmark_ready import gate
     prof = _helper_profile(tmp_path)
     ticking(machine)
     _load_then_trickle(machine, monkeypatch)
@@ -1547,7 +1547,7 @@ def test_unaccounted_exited_cpu_is_still_foreign(machine, prof, tmp_path, monkey
 
 
 def test_driver_hashes_before_the_first_baseline(machine, prof, tmp_path, monkeypatch):
-    from benchhost import thermal
+    from benchmark_ready import thermal
     ticking(machine)
     order = []
     monkeypatch.setattr(workloads.DrySleep, "prehash", lambda self: order.append("hash"),

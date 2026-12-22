@@ -3,9 +3,9 @@ import json
 import os
 
 import pytest
-from benchhost import aggregate, driver, energy
-from benchhost.quiet import Quiet
-from benchhost.store import read_jsonl
+from benchmark_ready import aggregate, driver, energy
+from benchmark_ready.quiet import Quiet
+from benchmark_ready.store import read_jsonl
 
 RANGE = 262143328850
 

@@ -1,7 +1,7 @@
 """The 1 Hz sampler: GPU readings carry the monotonic time they were read at."""
 
-from benchhost import energy
-from benchhost.sampler import Sampler
+from benchmark_ready import energy
+from benchmark_ready.sampler import Sampler
 
 
 class SmiStream:

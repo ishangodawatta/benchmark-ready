@@ -2,9 +2,9 @@ import json
 import os
 
 import pytest
-from benchhost import aggregate
-from benchhost.journal import Journal, initial_order
-from benchhost.store import write_json_new
+from benchmark_ready import aggregate
+from benchmark_ready.journal import Journal, initial_order
+from benchmark_ready.store import write_json_new
 
 
 HOME = os.path.expanduser("~")

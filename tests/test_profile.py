@@ -1,5 +1,5 @@
 import pytest
-from benchhost import profile
+from benchmark_ready import profile
 from fakes import make_profile
 
 
@@ -28,7 +28,7 @@ def test_short_baseline_rejected(tmp_path):
 def test_examples_load():
     import os
 
-    from benchhost import plan
+    from benchmark_ready import plan
     top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ex = os.path.join(top, "examples")
     profile.load(os.path.join(top, "hosts", "example.toml"))

@@ -2,8 +2,8 @@ import os
 from collections import Counter
 
 import pytest
-from benchhost import plan
-from benchhost.journal import Journal, Schedule, initial_order
+from benchmark_ready import plan
+from benchmark_ready.journal import Journal, Schedule, initial_order
 
 
 def test_complete_blocks_each_round_has_every_config_once():
@@ -106,7 +106,7 @@ def test_only_test_sessions_may_skip_thermal():
 def test_write_json_new_is_exclusive_and_never_torn(tmp_path, monkeypatch):
     import json as _json
 
-    from benchhost import store
+    from benchmark_ready import store
     p = str(tmp_path / "state.json")
     store.write_json_new(p, {"a": 1})
     with pytest.raises(FileExistsError):

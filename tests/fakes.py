@@ -6,7 +6,7 @@ import json
 import os
 import shlex
 
-from benchhost.hostio import Host, Result
+from benchmark_ready.hostio import Host, Result
 
 BOOT = "boot-aaaa"
 
@@ -381,7 +381,7 @@ class FakeMachine(Host):
 
 
 def make_profile(tmp: str, **over) -> dict:
-    from benchhost import profile
+    from benchmark_ready import profile
     base = {
         "paths": {"state_dir": os.path.join(tmp, "state"),
                   "results_dir": os.path.join(tmp, "results"),
