@@ -305,14 +305,7 @@ class Driver:
     def _warmer(self, old: dict | None, new: dict) -> str | None:
         """Why a baseline is warmer than the session's first baseline by more than the
         margin (the machine or the room did not get back to its idle), else None."""
-        if old is None:
-            return None
-        m = self.prof["thermal"]["margin_c"]
-        for k in ("cpu", "gpu"):
-            if old.get(k) is not None and new.get(k) is not None and new[k] > old[k] + m:
-                return f"{k.upper()} {new[k]} C is warmer than the session's first baseline " \
-                    f"{old[k]} C by more than {m} C"
-        return None
+        return thermal.warmer(self.prof, old, new)
 
     def _schedule(self) -> Schedule:
         recs = self.journal.records()

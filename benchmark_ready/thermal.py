@@ -236,5 +236,18 @@ def cooldown(host: Host, prof: dict, base: dict, last_end: float | None,
     return out
 
 
+def warmer(prof: dict, old: dict | None, new: dict) -> str | None:
+    """Why `new` is warmer than the first baseline `old` by more than the margin (the
+    machine or the room did not get back to its idle), else None."""
+    if old is None:
+        return None
+    m = prof["thermal"]["margin_c"]
+    for k in ("cpu", "gpu"):
+        if old.get(k) is not None and new.get(k) is not None and new[k] > old[k] + m:
+            return f"{k.upper()} {new[k]} C is warmer than the session's first baseline " \
+                f"{old[k]} C by more than {m} C"
+    return None
+
+
 def baseline_path(prof: dict) -> str:
     return os.path.join(prof["paths"]["state_dir"], "baseline.json")
