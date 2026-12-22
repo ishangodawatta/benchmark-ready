@@ -1,15 +1,20 @@
 # Agent instructions
 
-What the tools do, setup, commands and tests are in [README.md](README.md); the host
-profile schema and defaults are in [benchmark_ready/profile.py](benchmark_ready/profile.py). This file
-adds only what an agent changing the code needs to know.
+What the tools do, setup, the interface, the module map and tests are in
+[README.md](README.md); the host profile schema and defaults are in
+[benchmark_ready/profile.py](benchmark_ready/profile.py). This file adds only what an agent
+changing the code needs to know.
 
 ## Scope
 
 These tools serve every project that benchmarks on the machine, not one product. Keep the
 code, defaults, examples and tests free of any one project's names; a project's services
 appear only as entries in a host profile. Other projects depend on `bin/bench` and its
-commands, options, exit codes and output: change them only compatibly. The rules every
+commands, options, exit codes and output (README.md, "Interface"): change them only
+compatibly, and keep `tests/test_interface.py` passing without weakening it. The Python
+modules are not an interface; move code between them freely, but keep `bench.py` at the
+top and the hidden `drive`, `deadman` and `deadman-manual` subcommands, which armed
+systemd units call by path. The rules every
 user follows before touching the GPU are in README.md ("Rules for every user"); follow
 them when running anything here on a real machine.
 
@@ -20,8 +25,12 @@ them when running anything here on a real machine.
   `~/.config/benchmark-ready/` and are never committed; only `hosts/example.toml` is
   tracked, with invented names.
 - Unknown profile keys are an error. When adding a key, add it to `DEFAULTS` in
-  `benchmark_ready/profile.py` and to `hosts/example.toml`; never rename or drop an existing key
-  without a migration, because installed profiles depend on it.
+  `benchmark_ready/profile.py` with a default that keeps the earlier behaviour, and to
+  `hosts/example.toml`. Never drop an existing key; a renamed key keeps its old name as an
+  alias, because installed profiles depend on it (`LIVE_SCHEMA` in
+  `tests/test_interface.py` lists the keys in use).
+- A new workload is a module in `benchmark_ready/workloads/` registered with `@register`
+  (README.md, "Adding a workload"); plan, driver and aggregate code never names a kind.
 - Every change to the machine is recorded before it is made and restored per item. A value
   that cannot be read is null, never zero. Another session's processes are never killed.
 - The root helper (`root/bench-root-helper`) is installed as a root-owned copy and allowed

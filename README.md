@@ -14,19 +14,63 @@ code or the defaults belongs to one project. A project's own services, container
 locks appear only as entries in the machine's host profile (for example as `[live]`
 services that must stay idle, or `[containers]` projects to stop).
 
-## The stable entry point
+## Interface (the contract)
 
-Other projects and scripts call:
+Other projects and scripts depend on what this section lists. It changes only compatibly:
+nothing listed is removed or renamed, new options and profile keys are optional with a
+default that keeps the old behaviour, and JSON output only gains keys.
+[tests/test_interface.py](tests/test_interface.py) fails if any of it breaks.
+
+### Entry point
 
 ```
-~/src/benchmark-ready/bin/bench <command>
+~/src/benchmark-ready/bin/bench <command> [options]
 ```
 
-It reads the host profile from `$BENCH_PROFILE`, else
-`~/.config/benchmark-ready/<short hostname>.toml`, and runs `bench.py` with `python3 -I`.
-Its commands, options and exit codes (below) are the interface: call it rather than
-importing `benchmark_ready` or running `bench.py` with a profile of your own. A project may keep
-a thin wrapper that calls it (for example to pin `BENCH_PROFILE`).
+`bin/bench` reads the host profile from `$BENCH_PROFILE`, else
+`~/.config/benchmark-ready/<short hostname>.toml`, and runs `bench.py --profile PROFILE`
+with `/usr/bin/python3 -I`; without a profile it exits 2. (`bench.py` alone takes
+`--profile`, else `$BENCH_HOST_PROFILE`.) Call `bin/bench` rather than
+importing the `benchmark_ready` package, whose modules are not an interface. A project may
+keep a thin wrapper that calls it (for example to pin `BENCH_PROFILE`). `bench.py` stays at
+the top of the repository: a running session's ExecStopPost, its dead-man timer and a
+manual bench mode's timer call it by path, through the hidden subcommands `drive`,
+`deadman` and `deadman-manual`, whose arguments are part of the contract too.
+
+### Commands and exit codes
+
+Every command exits 2 when the profile cannot be read or has an unknown key (argparse also
+exits 2 on a usage error) and 3 when it is refused: bench mode held by another live
+session, the root helper missing, or a public summary that would leak a path.
+
+| Command | What it does | Exit |
+|---|---|---|
+| `probe` | Read-only snapshot: sensors, GPU, memory, containers, platform, nvidia-powerd | 0 |
+| `identity` | Read-only software, platform, GPU and GPU power identity (`gpu_power`) | 0 |
+| `quiet on --max DURATION [--owner-pid PID] [--reason R]` | Bench mode by hand. Prints the lease token that `off` needs; a dead-man timer restores after `--max` (1 s to 24 h, as `90m`, `2h`, `1h30m`) or once the owner has gone. The owner is the calling shell unless `--owner-pid` names a longer-lived process | 0; 2 without `--max`; 3 refused |
+| `quiet off [--token T] [--force] [--waive NAME...] [--reason R]` | Restore. Needs the token, a provably dead owner or `--force` (never on another live session) | 0 restored; 1 incomplete; 3 refused |
+| `quiet status`, `quiet reconcile [--token T]` | State and deviations; bring drifted items back | 0 |
+| `quiet check` | Deviations from the recorded quiet state | 0 none; 1 some |
+| `baseline [--seconds N]` | Idle baseline (at least 600 s; see thermal below) | 0 valid; 1 invalid; 2 bench mode off |
+| `cooldown` | Wait until cool against the baseline; fails closed on missing sensors | 0 cool; 1 not; 2 no usable baseline |
+| `gate [--token T] [--session S] [--duration S] [--vram-ref MIB] [--wait S]` | Quiet-state check | 0 pass; 75 wait; 2 abort |
+| `run PLAN [--follow]`, `resume SESSION [--follow]` | Start or resume a session under systemd (below); prints the session, folder and unit | 0 started; 1 not started (bench mode on, no such session, bad plan); with `--follow`, 130 when stopped by Ctrl-C or a closed terminal |
+| `stop SESSION` | Stop a running session; restore follows | 0; 1 |
+| `aggregate SESSION` | Private and sanitised public summaries; prints their folder | 0; 3 leak found |
+| `sessions` | List sessions in the results folder | 0 |
+| `recover` | Boot-time recovery (see [systemd/](systemd/)) | 0; 1 restore incomplete |
+| `swap-reset` | Empty swap through the root helper (`sudo -n`) | 0 done; 1 failed or refused; 3 no helper |
+
+### Host profile
+
+TOML, one per machine, outside the repository. The schema and defaults are `DEFAULTS` in
+[benchmark_ready/profile.py](benchmark_ready/profile.py);
+[hosts/example.toml](hosts/example.toml) shows the keys with invented names. Unknown keys are an error, so a typo cannot silently
+disable a check. A new key always has a default that keeps the earlier behaviour, so an
+existing profile loads unchanged. A key is never removed or renamed; if one ever must be,
+the old name stays accepted as an alias. Plans (`run PLAN`) follow the same rule; their
+keys are in [benchmark_ready/plan.py](benchmark_ready/plan.py) and the
+[examples/](examples/).
 
 ## Rules for every user
 
@@ -65,110 +109,144 @@ python3 -I bench.py --profile PROFILE <command>        # what bin/bench runs
 Defaults when the profile does not set them: state in `~/.local/state/benchmark-ready`,
 results in `~/bench-results` and transient systemd units named `bench-*`.
 
-## Commands
-
-| Command | What it does |
-|---|---|
-| `probe`, `identity` | Read-only snapshot of sensors, GPU, memory, containers; software and platform identity |
-| `quiet on --max 2h [--owner-pid PID]`, `quiet off/status/check/reconcile` | Bench mode by hand. `on` needs `--max` and prints the lease token that `off` needs; a dead-man timer restores after `--max` or once the owner has gone. The owner is the calling shell unless `--owner-pid` names a longer-lived process (for example a terminal's shell when `on` runs from a script) |
-| `baseline [--seconds N]` | Idle baseline, at least 600 s, accepted only when the last two thirds are flat (median pairwise slope, robust to sensor jitter) and the last sixth has not risen or fallen (`thermal.baseline_step_max_c`) |
-| `cooldown` | Wait until cool against the baseline; fails closed on missing sensors |
-| `gate [--duration S] [--wait S]` | Quiet-state check: exit 0 pass, 75 wait, 2 abort |
-| `run PLAN [--follow]`, `resume SESSION`, `stop SESSION` | A session under systemd (below) |
-| `aggregate SESSION` | Private and sanitised public summaries |
-| `recover` | Boot-time recovery (see [systemd/](systemd/)) |
-| `swap-reset` | Empty swap through the root helper (`sudo -n`); exit 0 done, 1 failed or refused, 3 no helper |
-
 ## Components
 
-- **quiet** (`benchmark_ready/quiet.py`): machine state only. Takes the lease, records each item
-  before changing it (containers by id with compose project, service, dependencies and
-  health; runtime-masked user units; panel brightness and volume; root toggles), stops CI
-  runners only when idle (re-checked immediately before each stop), and restores per item,
-  best effort, in dependency order, waiting for each container to be at least as healthy
-  as recorded (healthy > starting > unhealthy; one not healthy when stopped passes). The
-  state is cleared only when every item is back or waived (`off --waive NAME`). Brightness
-  and volume that cannot be set (no graphical session, for example after a reboot before
-  login) stay pending in `display-pending.json` and are applied by boot recovery once
-  someone logs in, or by the next `quiet off` or `quiet on`; after 24 h they are dropped
-  and kept as a note in the history. Other benchmark processes are never killed:
+Modules of the `benchmark_ready` package, by what they own:
+
+| Module | Owns |
+|---|---|
+| `cli` | The commands above |
+| `profile`, `plan` | Host profile schema and defaults; plan schema, checks and slot order |
+| `quiet` | Bench mode: the state file, lease, user units, toggle records, reconcile, restore, status |
+| `containers`, `display`, `roothelper` | The items bench mode changes: Docker containers; panel and sound; the root helper (toggles, swap reset, CPU energy) |
+| `lease` | Ownership of bench mode and the GPU benchmark lock |
+| `probe` | Every read of machine state (sensors, GPU, CPU, memory, processes, containers, units, timers, power, nvidia-powerd) |
+| `identity`, `modelfiles` | What code ran (software, live services, GPU power); model and binary file identity |
+| `cgroups` | Whose processes are whose: the session's own units, live services, kernel threads, foreign |
+| `gate`, `thermal` | Is the machine quiet and in the expected state; is it cool |
+| `supervise` | Launch under systemd, the dead-man timers, boot recovery |
+| `driver` | One session: order, journal and resume, retries, the slot loop, the manifest |
+| `swap`, `contamination`, `sampler`, `energy` | Swap resets in a session; the measured window and the contamination rule; 1 Hz samples; CPU and GPU energy |
+| `workloads/` | What is measured, one module per kind (see "Adding a workload") |
+| `aggregate` | Private and public summaries |
+| `hostio`, `store`, `journal`, `errors` | The machine boundary (tests replace it), durable files, the session journal, shared errors |
+
+- **quiet** (with `containers`, `display` and `roothelper`): machine state only. Takes the
+  lease, records each item before changing it (containers by id with compose project,
+  service, dependencies and health; runtime-masked user units; panel brightness and volume;
+  root toggles), stops CI runners only when idle (re-checked immediately before each stop),
+  and restores per item, best effort, in dependency order, waiting for each container to be
+  at least as healthy as recorded (healthy > starting > unhealthy; one not healthy when
+  stopped passes). The state is cleared only when every item is back or waived (`off --waive
+  NAME`). Brightness and volume that cannot be set (no graphical session, for example after
+  a reboot before login) stay pending in `display-pending.json` and are applied by boot
+  recovery once someone logs in, or by the next `quiet off` or `quiet on`; after 24 h they
+  are dropped and kept as a note in the history. Other benchmark processes are never killed:
   bench mode is refused whilst one runs and the driver waits. Root toggles are recorded as
-  pending before the helper runs, and restore resets every recorded toggle.
-  A runtime mask has no effect on a unit whose file is in the user's config directory
-  (that directory outranks `/run`); such a unit is stopped instead, recorded as
-  `stopped_only`, and kept stopped by reconcile and the gate.
-- **lease** (`benchmark_ready/lease.py`): an owner record (session token plus the driver's unit or
-  a pid with its start time) in the state file. `off` needs the token, a provably dead owner
-  (including a different boot) or `--force`. A flock serialises every state change, and the
-  driver holds the shared GPU benchmark lock for the whole session.
-- **probe** (`benchmark_ready/probe.py`): every read; a value that cannot be read is null, never
-  zero and never a crash. Temperatures come from hwmon, processes from `/proc`.
-- **gate** (`benchmark_ready/gate.py`): lease and recorded state still in force, permanently masked
-  units still masked, no timer due within the iteration, live services idle (cgroup CPU),
-  no busy or forbidden process (exact `comm`; the session's own processes recognised by
-  cgroup), no swapping, no foreign GPU process, free VRAM within tolerance of the session
-  reference, Ollama with nothing loaded, mains power and the expected power profile.
-- **thermal** (`benchmark_ready/thermal.py`): the only definition of "cool". Rolling median of the
-  CPU package, GPU within margin and not still falling fast, fans within margin, K
-  consecutive passes and a minimum gap. A missing value is never cool; a timeout re-baselines
-  and re-queues the iteration. The late-rise allowance of a baseline (the last sixth against
-  the rest) widens with sensor noise: on a sensor with +-3 C of noise a +3 C rise in the last
-  100-150 s can pass, which shifts the reference by about 1-2 C, within `margin_c`. A
-  baseline that passes its maximum age is replaced before the
-  next slot; `thermal.rebaseline_each_round` starts every round with a fresh one. Every
-  baseline (start, resume, age, per round, cool-down timeout) takes one path: a re-baseline
-  first cools down against the current baseline (with the minimum gap), and a baseline
-  warmer than the session's first (from the journal) by more than the margin is not
-  adopted. It is measured again every `thermal.warmer_retry_s` (default 1 h) for up to
-  `thermal.warmer_max_s` (4 h); then the session ends with the reason. A session uses only
-  baselines it measured itself: one stored by an earlier session or by `bench baseline` is
-  never adopted, and only the session's own first baseline is the reference for "warmer".
-  Each baseline's provenance (session and time) is in the journal, in every iteration's
-  `result.json` and in both summaries; a baseline from another session blocks publishing.
-- **energy** (`benchmark_ready/energy.py`): CPU package energy (RAPL, through the root helper's
-  read-only `cpu-energy` verb, as the counters are root-only) and GPU energy (NVML total
-  energy, where `nvidia-smi --query-gpu=total_energy_consumption` exists), read at the start
-  and end of each measured window only, never at 1 Hz. Counter wraparound is handled with
-  `max_energy_range_uj`. Each iteration records package and subzone joules and mean watts
-  (with `cpu_warning` if a package's subzones add up to more than the package). Where the
-  driver lacks the NVML field (for example the 550 series), `gpu_j_sampled` estimates GPU energy
-  from the 1 Hz power samples, integrated over exactly the window between the two readings
-  (both on the monotonic clock; each power sample is timed when `nvidia-smi` delivered
-  it, not when the record was written; power is interpolated at the edges and the last
-  reading held to the end). The aggregate and public summary give joules per request
-  (`cpu_j_per_request`, `gpu_j_per_request`, `gpu_sampled_j_per_request`) beside the tokens
-  each request covers (`prompt_tokens_per_request`, `generated_tokens_per_request`): the
-  window is mostly prompt processing, so it is never divided by generated tokens alone.
-  Only the sampled GPU power can be split by phase, using each request's `prompt_ms` and
-  `predicted_ms` ending at its reply: `gpu_sampled_j_per_prompt_token` and
-  `gpu_sampled_j_per_generated_token` (estimates at 1 Hz). The two phases add up to less
-  than the window's `gpu_j_sampled`: the window also holds the gaps between phases (HTTP
-  round trips, tokenising, the server's bookkeeping between one request's reply and the
-  next one's prompt processing), which belong to neither. RAPL gives one CPU total per
-  window, so CPU energy is per request only. An unavailable reading is null, unless the
-  plan sets `require_cpu_energy = true`: then the session will not start without it and an
-  iteration that loses it fails.
-- **sampler** (`benchmark_ready/sampler.py`): 1 Hz series per iteration, including throttle reasons,
-  system CPU idle and the CPU seconds of every live-service cgroup. Fans are read through
-  the SMM interface, which stalls the CPU, so only every `sensors.fan_sample_s`.
-- **workloads** (`benchmark_ready/workloads.py`): `dry-sleep`, `dry-cpu`, `command` (any external
-  measurement printing JSON) and `llama-server` (flags must contain `--fit off`, `-ngl`, `-c`,
-  `-np 1` and any MoE override in full, as `-x V` or `--x=V`; transient unit bound to the driver; refuses a port already in
-  use and checks `/props` reports the planned model and context; uncounted warm-up; every
-  request's `prompt_n` and `predicted_n` must match the plan; reload figure with page-cache
-  residency, optional cold start; full argv, build options and the llama-fit-params output
-  recorded). `params.env` (a table) sets the server's environment, passed to the unit as
-  `--setenv` and to the `--version` and `ldd` identity calls, for example
-  `LD_LIBRARY_PATH` for a build that bundles its CUDA runtime in `lib/`. Every CUDA library
-  `ldd` lists, for the binary and for any `libggml-cuda*.so` backend beside it or in the
-  build's `lib/` (loaded at run time in `GGML_BACKEND_DL` builds), must resolve (`=> not
-  found` fails the configuration before the first slot). `cuda_build` is true when
-  anything CUDA is linked or the CMake cache says `GGML_CUDA`, false when the cache says
-  otherwise, and unknown (which blocks publishing) when neither tells;
-  the binary's sha256 and each library's resolved file are recorded.
-- **driver** (`benchmark_ready/driver.py`): plan, order, journal, retries, contamination rule and
-  manifest. **aggregate** (`benchmark_ready/aggregate.py`): per-launch medians, then mean, SD,
-  min-max and every value across launches; exclusions counted by reason.
+  pending before the helper runs, and restore resets every recorded toggle. A runtime mask
+  has no effect on a unit whose file is in the user's config directory (that directory
+  outranks `/run`); such a unit is stopped instead, recorded as `stopped_only`, and kept
+  stopped by reconcile and the gate.
+- **lease**: an owner record (session token plus the driver's unit or a pid with its start
+  time) in the state file. `off` needs the token, a provably dead owner (including a
+  different boot) or `--force`. A flock serialises every state change, and the driver holds
+  the shared GPU benchmark lock for the whole session.
+- **probe**: every read; a value that cannot be read is null, never zero and never a crash.
+  Temperatures come from hwmon, processes from `/proc`. Each snapshot records
+  nvidia-powerd's state (`active_state`, and `load_state`, which is `not-found` when it is
+  not installed).
+- **gate**: lease and recorded state still in force, permanently masked units still masked,
+  no timer due within the iteration, live services idle (cgroup CPU), no busy or forbidden
+  process (exact `comm`; the session's own processes recognised by cgroup), no swapping, no
+  foreign GPU process, free VRAM within tolerance of the session reference, Ollama with
+  nothing loaded (when the profile names one), mains power, the expected power profile and,
+  when `gate.nvidia_powerd` is not `any`, nvidia-powerd in the expected state (see "GPU
+  power").
+- **thermal**: the only definition of "cool". Rolling median of the CPU package, GPU within
+  margin and not still falling fast, fans within margin, K consecutive passes and a minimum
+  gap. A missing value is never cool; a timeout re-baselines and re-queues the iteration.
+  The late-rise allowance of a baseline (the last sixth against the rest) widens with sensor
+  noise: on a sensor with +-3 C of noise a +3 C rise in the last 100-150 s can pass, which
+  shifts the reference by about 1-2 C, within `margin_c`. A baseline that passes its maximum
+  age is replaced before the next slot; `thermal.rebaseline_each_round` starts every round
+  with a fresh one. Every baseline (start, resume, age, per round, cool-down timeout) takes
+  one path: a re-baseline first cools down against the current baseline (with the minimum
+  gap), and a baseline warmer than the session's first (from the journal) by more than the
+  margin is not adopted. It is measured again every `thermal.warmer_retry_s` (default 1 h)
+  for up to `thermal.warmer_max_s` (4 h); then the session ends with the reason. A session
+  uses only baselines it measured itself: one stored by an earlier session or by `bench
+  baseline` is never adopted, and only the session's own first baseline is the reference for
+  "warmer". Each baseline's provenance (session and time) is in the journal, in every
+  iteration's `result.json` and in both summaries; a baseline from another session blocks
+  publishing.
+- **energy**: CPU package energy (RAPL, through the root helper's read-only `cpu-energy`
+  verb, as the counters are root-only) and GPU energy (NVML total energy, where `nvidia-smi
+  --query-gpu=total_energy_consumption` exists), read at the start and end of each measured
+  window only, never at 1 Hz. Counter wraparound is handled with `max_energy_range_uj`. Each
+  iteration records package and subzone joules and mean watts (with `cpu_warning` if a
+  package's subzones add up to more than the package). Where the driver lacks the NVML field
+  (for example the 550 series), `gpu_j_sampled` estimates GPU energy from the 1 Hz power
+  samples, integrated over exactly the window between the two readings (both on the
+  monotonic clock; each power sample is timed when `nvidia-smi` delivered it, not when the
+  record was written; power is interpolated at the edges and the last reading held to the
+  end). The aggregate and public summary give joules per request (`cpu_j_per_request`,
+  `gpu_j_per_request`, `gpu_sampled_j_per_request`) beside the tokens each request covers
+  (`prompt_tokens_per_request`, `generated_tokens_per_request`): the window is mostly prompt
+  processing, so it is never divided by generated tokens alone. Only the sampled GPU power
+  can be split by phase, using each request's `prompt_ms` and `predicted_ms` ending at its
+  reply: `gpu_sampled_j_per_prompt_token` and `gpu_sampled_j_per_generated_token` (estimates
+  at 1 Hz). The two phases add up to less than the window's `gpu_j_sampled`: the window also
+  holds the gaps between phases (HTTP round trips, tokenising, the server's bookkeeping
+  between one request's reply and the next one's prompt processing), which belong to
+  neither. RAPL gives one CPU total per window, so CPU energy is per request only. An
+  unavailable reading is null, unless the plan sets `require_cpu_energy = true`: then the
+  session will not start without it and an iteration that loses it fails.
+- **sampler**: 1 Hz series per iteration, including throttle reasons, system CPU idle and
+  the CPU seconds of every live-service cgroup. Fans are read through the SMM interface,
+  which stalls the CPU, so only every `sensors.fan_sample_s`.
+- **workloads** (`workloads/`): `dry-sleep`, `dry-cpu`, `command` (any external measurement
+  printing JSON) and `llama-server` (flags must contain `--fit off`, `-ngl`, `-c`, `-np 1`
+  and any MoE override in full, as `-x V` or `--x=V`; transient unit bound to the driver;
+  refuses a port already in use and checks `/props` reports the planned model and context;
+  uncounted warm-up; every request's `prompt_n` and `predicted_n` must match the plan;
+  reload figure with page-cache residency, optional cold start; full argv, build options and
+  the llama-fit-params output recorded). `params.env` (a table) sets the server's
+  environment, passed to the unit as `--setenv` and to the `--version` and `ldd` identity
+  calls, for example `LD_LIBRARY_PATH` for a build that bundles its CUDA runtime in `lib/`.
+  Every CUDA library `ldd` lists, for the binary and for any `libggml-cuda*.so` backend
+  beside it or in the build's `lib/` (loaded at run time in `GGML_BACKEND_DL` builds), must
+  resolve (`=> not found` fails the configuration before the first slot). `cuda_build` is
+  true when anything CUDA is linked or the CMake cache says `GGML_CUDA`, false when the
+  cache says otherwise, and unknown (which blocks publishing) when neither tells; the
+  binary's sha256 and each library's resolved file are recorded.
+- **driver**, **supervise**, **swap**, **contamination**: the plan's order, journal, retries
+  and manifest; launch, dead-man and recovery; the plan's swap resets; the measured window
+  and the contamination rule. **aggregate**: per-launch medians, then mean, SD, min-max and
+  every value across launches; exclusions counted by reason.
+
+## Adding a workload
+
+A workload owns starting its subject, the uncounted warm-up and the measurement; it never
+touches machine state or gates. Two ways to add one:
+
+- **Without Python here**: the `command` workload runs any program (`params.argv`) whose
+  last line of output is JSON with a `"metrics"` object (`{"metrics": {"rtf": [0.21,
+  0.22]}}`); `warmup_argv` runs uncounted first and `params.identity` (a table) is recorded
+  and published as the program's identity. Use this for a script in another project.
+- **As a module**: add `benchmark_ready/workloads/<name>.py` with a subclass of
+  `workloads.base.Workload` that sets `kind` and is decorated with `@register`. Every
+  module in the package is imported with it, so plans can name the new kind at once; no
+  other module changes. The interface (`check_params`, `prepare`, `prehash`, `identity`,
+  `start`, `warmup`, `measure`, `stop`, `pid`, and the class methods `fingerprint`,
+  `public_identity` and `publish_blockers` for the summaries) is described in
+  [benchmark_ready/workloads/base.py](benchmark_ready/workloads/base.py);
+  [llama.py](benchmark_ready/workloads/llama.py) is the full example. Name any transient
+  unit `<unit_base>-srv-<slot>` and bind it to the driver unit (both in `ctx`), so the gate
+  and contamination rule count it as the session's own. Public identity is an allow-list:
+  never a path or an environment.
+
+Workloads live in this repository on purpose: results count as publishable only from a
+committed harness (`git status` clean at the start), which out-of-tree code would escape.
 
 ## A session
 
@@ -243,7 +321,8 @@ Clear swap. The gate and the contamination rule allow no swap traffic
 root helper is installed this is automatic: `swap_reset = true` in the plan's `[session]`
 empties swap after bench mode is on (most memory free) and before the baseline, and records
 swap in use before and after in the manifest. It fails closed: without the helper, without
-password-less sudo, whilst Ollama has a model loaded or cannot be asked, or if the reset
+password-less sudo, whilst the live Ollama (if the profile names one) has a model loaded or
+cannot be asked, or if the reset
 fails or is refused, the session ends before measuring.
 `bench swap-reset` does the same by hand. Without the helper, the owner step is
 `sudo swapoff -a && sudo swapon -a`.
@@ -274,6 +353,31 @@ model) is recorded and the session carries on, the contamination rule judging th
 usual. Any other failure (sudo refusing, swapoff or swapon failing) or swap left off after a
 reset ends the session through the normal restore path; the resets at the start and between
 rounds also end it if swap is left off.
+
+## GPU power and nvidia-powerd
+
+On laptops that support Dynamic Boost, NVIDIA's `nvidia-powerd` daemon balances power
+between CPU and GPU, and can let the GPU draw above its default power limit, up to its
+maximum, when the system's power and thermal budget allows (NVIDIA's Linux driver README,
+"Dynamic Boost on Linux"). With it running, a GPU-bound figure also depends on CPU load and
+temperatures; without it, the GPU stays at its default limit. Figures from the two states
+do not compare.
+
+Every probe snapshot records the daemon's state (`nvidia_powerd`: `active_state` and
+`load_state`, `not-found` when it is not installed); `identity` and each session's
+manifest record `gpu_power`, the power limits (`power_limit`, which is N/A on some laptops,
+`enforced_power_limit`, the cap that applied, and the default, minimum and maximum) with
+the daemon's state; the public summary carries `gpu_power` too. The profile key
+`gate.nvidia_powerd` sets the expected state:
+
+| Value | Gate |
+|---|---|
+| `any` (default) | Not checked; recorded only |
+| `active` | Abort (exit 2) unless the unit is active |
+| `inactive` | Abort (exit 2) if the unit is active; not installed counts as inactive |
+
+Whilst the state cannot be read, or the unit is starting or stopping, a checking gate
+waits. Choose the value that matches the runs you want to compare with, and keep it.
 
 ## Root toggles
 
@@ -318,7 +422,7 @@ After changing the helper in the repository, install it again with the first com
 Undo: `sudo rm /etc/sudoers.d/bench-root-helper /usr/local/sbin/bench-root-helper` and
 clear `[root] helper`.
 
-### Moving from the lipa-bench-root names
+### Moving from the older helper names
 
 These tools began inside another repository, which installed the helper as
 `/usr/local/sbin/lipa-bench-root` with the rule `/etc/sudoers.d/lipa-bench-root`. A profile
