@@ -1,0 +1,173 @@
+"""The machine-state record: what the machine was set to for a lease, written when the
+lease is prepared and again when it is restored, and on demand (`bench record`).
+
+`public` holds only what may be published beside a result (no path, no container or unit
+name, no environment); `private` keeps the rest. The comparability key is a sha256 over a
+fixed list of public fields (`KEY_FIELDS`): two runs whose keys match ran on the same
+hardware, firmware, driver, kernel and power settings. Fields that move on their own
+(temperatures, the enforced power limit under Dynamic Boost, clock-event reasons) are
+recorded but not in the key. A value that cannot be read is null, and null is hashed as
+null.
+
+Used by the restore path (`quiet off` in a lease's ExecStopPost), so it imports no
+session or workload code.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+
+from . import identity, probe
+from .errors import LeakError
+from .store import write_json_atomic
+
+SCHEMA_VERSION = 1
+
+# The comparability key's fields, in order. Append only: a change makes old keys differ.
+KEY_FIELDS = (
+    "gpu.name", "gpu.vbios", "gpu.driver", "gpu.cuda",
+    "gpu.power_default_limit", "gpu.power_min_limit", "gpu.power_max_limit",
+    "gpu.nvidia_powerd", "gpu.persistence", "gpu.clock_lock",
+    "cpu.model", "cpu.microcode", "cpu.governor", "cpu.epp", "cpu.pstate", "cpu.no_turbo",
+    "cpu.min_freq_khz", "cpu.max_freq_khz", "cpu.scaling_min_khz", "cpu.scaling_max_khz",
+    "platform.product", "platform.bios", "platform.platform_profile",
+    "platform.power_profile", "platform.ac_online", "platform.charge_limit",
+    "kernel.release", "kernel.cmdline_sha256", "kernel.thp", "kernel.swappiness",
+)
+
+CPUFREQ = "/sys/devices/system/cpu/cpu0/cpufreq"
+GPU_RECORD_FIELDS = ["name", "vbios_version", "driver_version", "persistence_mode",
+                     "clocks_event_reasons.active"]
+
+
+def _int(host, path: str) -> int | None:
+    v = probe.first_line(host, path)
+    return int(v) if v is not None and v.isdigit() else None
+
+
+def field(public: dict, name: str):
+    """The value of a dotted field name in the public part (None if absent)."""
+    cur = public
+    for part in name.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+    return cur
+
+
+def key(public: dict) -> str:
+    vals = [[f, field(public, f)] for f in KEY_FIELDS]
+    return hashlib.sha256(json.dumps(vals, sort_keys=True, separators=(",", ":"))
+                          .encode()).hexdigest()
+
+
+def _sha256_file(path: str | None) -> str | None:
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | None = None,
+          baseline: dict | None = None, profile_path: str | None = None,
+          repo: str | None = None) -> dict:
+    """The record now. `state` is the quiet state (toggles, stopped items), `lease` the
+    lease file, `baseline` the lease's baseline in use."""
+    g = probe.gpu(host, GPU_RECORD_FIELDS)
+    power = identity.gpu_power(host)
+    plat = probe.platform(host)
+    st = state or {}
+    toggles = [{k: t.get(k) for k in ("kind", "value", "original", "state")}
+               for t in st.get("toggles", []) if t.get("state") != "undone"]
+    lock = next((t["value"] for t in toggles
+                 if t["kind"] == "gpu_clock_lock" and t["state"] == "applied"), None)
+    cmdline = probe.first_line(host, "/proc/cmdline")
+    units = st.get("units", [])
+    public = {
+        "gpu": {
+            "name": g.get("name"), "vbios": g.get("vbios_version"),
+            "driver": g.get("driver_version"), "cuda": identity.cuda_version(host),
+            "power_limit": power.get("power_limit"),
+            "enforced_power_limit": power.get("enforced_power_limit"),
+            "power_default_limit": power.get("power_default_limit"),
+            "power_min_limit": power.get("power_min_limit"),
+            "power_max_limit": power.get("power_max_limit"),
+            "nvidia_powerd": power.get("nvidia_powerd"),
+            "persistence": g.get("persistence_mode"),
+            "clock_lock": lock,
+            "clock_event_reasons": g.get("clocks_event_reasons_active"),
+        },
+        "cpu": {
+            "model": plat["cpu_model"], "microcode": plat["microcode"],
+            "governor": plat["governor"], "epp": plat["epp"],
+            "pstate": probe.first_line(host, "/sys/devices/system/cpu/intel_pstate/status"),
+            "no_turbo": plat["no_turbo"],
+            "min_freq_khz": _int(host, f"{CPUFREQ}/cpuinfo_min_freq"),
+            "max_freq_khz": _int(host, f"{CPUFREQ}/cpuinfo_max_freq"),
+            "scaling_min_khz": _int(host, f"{CPUFREQ}/scaling_min_freq"),
+            "scaling_max_khz": _int(host, f"{CPUFREQ}/scaling_max_freq"),
+        },
+        "platform": {
+            "product": plat["product"], "bios": plat["bios_version"],
+            "platform_profile": plat["platform_profile"],
+            "power_profile": plat["power_profile"], "ac_online": plat["ac_online"],
+            "charge_limit": plat["battery_charge_limit"],
+        },
+        "kernel": {
+            "release": probe.first_line(host, "/proc/sys/kernel/osrelease"),
+            "cmdline_sha256": hashlib.sha256(cmdline.encode()).hexdigest()
+            if cmdline else None,
+            "thp": plat["thp"],
+            "thp_defrag": probe.first_line(host, "/sys/kernel/mm/transparent_hugepage/defrag"),
+            "swappiness": plat["swappiness"],
+        },
+        "bench_mode": {
+            "toggles": toggles,
+            "containers_stopped": sum(1 for c in st.get("containers", []) if c.get("stopped")),
+            "units_masked": sum(1 for u in units if u.get("masked")),
+            "units_stopped_only": sum(1 for u in units
+                                      if not u.get("masked") and u.get("stopped_only")),
+        },
+        "baseline": None if not baseline else {
+            k: baseline.get(k) for k in ("cpu", "gpu", "fan", "at", "session")},
+        "lease": None if not lease else {
+            k: lease.get(k) for k in ("session", "mode", "max_s", "idle_s", "created_at",
+                                      "deadline_at", "running_at", "ended_at",
+                                      "end_reason")},
+        "harness": {**(identity.git_revision(host, repo) or {"commit": None, "dirty": None}
+                       if repo else {"commit": None, "dirty": None}),
+                    "profile_sha256": _sha256_file(profile_path)},
+    }
+    private = {
+        "kernel_cmdline": cmdline,
+        "profile_path": profile_path,
+        "containers_stopped": [c.get("name") for c in st.get("containers", [])
+                               if c.get("stopped")],
+        "units": [u.get("unit") for u in units],
+        "lease_dir": (lease or {}).get("dir"),
+        "command": (lease or {}).get("command"),
+    }
+    return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),
+            "comparability_key": key(public), "comparability_fields": list(KEY_FIELDS),
+            "public": public, "private": private}
+
+
+def public_view(rec: dict) -> dict:
+    return {k: v for k, v in rec.items() if k != "private"}
+
+
+def check_public(rec: dict) -> None:
+    """Raise LeakError if the public part names the home directory or the user."""
+    text = json.dumps(public_view(rec), sort_keys=True)
+    home = os.path.expanduser("~")
+    for needle in {home, os.path.basename(home)} - {"", "/"}:
+        if needle in text:
+            raise LeakError(f"public record contains {needle!r}")
+
+
+def write(path: str, rec: dict) -> None:
+    write_json_atomic(path, rec)
