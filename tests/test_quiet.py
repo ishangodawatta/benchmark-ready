@@ -523,6 +523,18 @@ def test_swap_reset_without_ollama_configured_needs_no_ollama_check(machine, tmp
     assert r["ok"] is True and machine.helper_calls == [["swap-reset"]]
 
 
+def test_swap_reset_with_only_an_ollama_unit_still_asks_ollama(machine, tmp_path):
+    """An Ollama unit without a URL is still an Ollama that may hold a model: unknown
+    counts as loaded, so the reset is refused."""
+    helper = tmp_path / "helper"
+    helper.write_text("#!/bin/sh\n")
+    prof = make_profile(str(tmp_path), root={"helper": str(helper)},
+                        live={"ollama_url": "", "ollama_unit": "ollama.service"})
+    with pytest.raises(QuietError, match="cannot tell whether Ollama"):
+        Quiet(machine, prof).swap_reset()
+    assert machine.helper_calls == []
+
+
 # swappiness ---------------------------------------------------------------------------------
 def _helper_prof(tmp_path):
     helper = tmp_path / "helper"
