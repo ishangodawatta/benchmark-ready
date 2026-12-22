@@ -151,6 +151,7 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
         "lease_dir": (lease or {}).get("dir"),
         "command": (lease or {}).get("command"),
         "end_reason": (lease or {}).get("end_reason"),
+        "owner_approved": (lease or {}).get("owner_approved"),
     }
     return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),
             "comparability_key": key(public), "comparability_fields": list(KEY_FIELDS),

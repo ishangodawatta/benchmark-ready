@@ -48,6 +48,10 @@ OK, NOT_CLEAN, USAGE, REFUSED, PERSON, LOST, NOT_YET = 0, 1, 2, 3, 4, 5, 75
 EXIT = {"ok": OK, "not_clean": NOT_CLEAN, "usage": USAGE, "refused": REFUSED,
         "needs_person": PERSON, "lease_lost": LOST, "not_yet": NOT_YET}
 
+# The owner's rule: an agent may start a lease of up to two hours without asking; a longer
+# one needs the owner's approval (`--owner-approved "<who and when>"`). Policy, not a machine
+# specific, so it is fixed here rather than in the profile.
+MAX_UNATTENDED_S = 2 * 3600
 START_WAIT_S = 60  # `with` and `prepare` return after this unless the lease is ready sooner
 READY_BUDGET_S = 180  # `ready` without --wait
 POLL_S = 5
@@ -134,7 +138,14 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
           idle_s: int | None = None, owner_pid: int | None = None,
           toggles: dict | None = None, command: list[str] | None = None,
           wait_lease_s: float = 0, follow: bool = False, cwd: str | None = None,
-          env: dict | None = None, log=_stderr) -> tuple[int, dict]:
+          env: dict | None = None, owner_approved: str | None = None,
+          log=_stderr) -> tuple[int, dict]:
+    owner_approved = (owner_approved or "").strip() or None
+    if max_s > MAX_UNATTENDED_S and owner_approved is None:
+        return REFUSED, {"error": (
+            f"refused: --max {max_s} s is above {MAX_UNATTENDED_S // 3600} h; a longer "
+            "lease needs the owner's approval. Ask the owner, then pass --owner-approved "
+            "\"<who and when>\"")}
     q = Quiet(host, prof, log)
     now = host.now()
     session = f"lease-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}-" \
@@ -167,6 +178,7 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
         "max_s": int(max_s), "idle_s": idle_s, "owner_pid": owner_pid,
         "owner_starttime": owner_start, "toggles": toggles or {},
         "command": list(command) if command else None, "cwd": cwd,
+        "owner_approved": owner_approved,
         "profile_path": os.path.abspath(profile_path) if profile_path else None,
         "created_at": utcnow(), "created_epoch": now, "deadline": now + max_s,
         "deadline_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + max_s)),

@@ -163,6 +163,8 @@ def _lease_opts(p: argparse.ArgumentParser) -> None:
     p.add_argument("--idle", help="end the lease when no token call comes within this long")
     p.add_argument("--wait-lease",
                    help="wait up to this long for another lease or session to end")
+    p.add_argument("--owner-approved", metavar="WHO_AND_WHEN",
+                   help="needed for --max above 2 h: who approved it and when (recorded)")
     p.add_argument("--toggle", action="append", default=[], metavar="K=V",
                    help="gpu_clock_lock=MIN,MAX, cpu_turbo=on|off or swappiness=N "
                    "(root helper)")
@@ -359,14 +361,16 @@ def _lease_cmd(host, prof, args, out) -> int:
                 rc, res = leases.start(host, prof, args.profile, mode="with", max_s=max_s,
                                        idle_s=idle_s, toggles=toggles, command=cmd,
                                        wait_lease_s=wait_s, follow=args.follow,
-                                       cwd=os.getcwd(), log=_log)
+                                       cwd=os.getcwd(), owner_approved=args.owner_approved,
+                                       log=_log)
             else:
                 if args.owner_pid is None and idle_s is None:
                     return usage("prepare needs --owner-pid PID or --idle DUR (an owner)")
                 rc, res = leases.start(host, prof, args.profile, mode="prepare",
                                        max_s=max_s, idle_s=idle_s, owner_pid=args.owner_pid,
                                        toggles=toggles, wait_lease_s=wait_s,
-                                       cwd=os.getcwd(), log=_log)
+                                       cwd=os.getcwd(), owner_approved=args.owner_approved,
+                                       log=_log)
         elif args.cmd == "restore":
             rc, res = leases.restore(host, prof, args.token, log=_log)
         elif args.cmd == "ready":

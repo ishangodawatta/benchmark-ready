@@ -38,7 +38,8 @@ def bench(m, tmp_path, capsys, *argv):
 
 
 def start_with(m, tmp_path, capsys, *extra, cmd=("bench-script", "--iterations", "3")):
-    return bench(m, tmp_path, capsys, "with", "--max", "24h", *extra, "--", *cmd)
+    return bench(m, tmp_path, capsys, "with", "--max", "24h", "--owner-approved",
+                 "test owner, test time", *extra, "--", *cmd)
 
 
 def unit_main(m, prof, tmp_path, out):
@@ -540,7 +541,8 @@ def test_prepare_holds_until_the_owner_goes(m, prof, tmp_path, capsys):
 
 
 def test_prepare_with_idle_ends_without_token_calls(m, prof, tmp_path, capsys):
-    rc, out = bench(m, tmp_path, capsys, "prepare", "--max", "24h", "--idle", "10m")
+    rc, out = bench(m, tmp_path, capsys, "prepare", "--max", "24h", "--idle", "10m",
+                       "--owner-approved", "test owner, test time")
     assert rc == 0
     assert unit_main(m, prof, tmp_path, out) == 0
     rec = lease_rec(prof, out)
@@ -549,7 +551,8 @@ def test_prepare_with_idle_ends_without_token_calls(m, prof, tmp_path, capsys):
 
 
 def test_token_calls_renew_the_idle_heartbeat(m, prof, tmp_path, capsys):
-    rc, out = bench(m, tmp_path, capsys, "prepare", "--max", "24h", "--idle", "10m")
+    rc, out = bench(m, tmp_path, capsys, "prepare", "--max", "24h", "--idle", "10m",
+                       "--owner-approved", "test owner, test time")
     calls = {"n": 0}
 
     def tick(t):
