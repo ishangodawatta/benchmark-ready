@@ -29,6 +29,20 @@ class Result:
         return self.rc == 0
 
 
+def _group_alive(pgid: int) -> bool:
+    """Whether any process of the group is still running (zombies waiting for their
+    reaper do not count)."""
+    for d in glob.glob("/proc/[0-9]*/stat"):
+        try:
+            with open(d, encoding="utf-8", errors="replace") as f:
+                f_ = f.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(f_) > 2 and f_[2] == str(pgid) and f_[0] != "Z":
+            return True
+    return False
+
+
 class Host:
     """The real machine. `root` prefixes /proc and /sys reads (tests use a fake tree)."""
 
@@ -87,9 +101,7 @@ class Host:
         except subprocess.TimeoutExpired:
             pass
         while time.monotonic() < deadline:
-            try:
-                os.killpg(p.pid, 0)
-            except ProcessLookupError:
+            if not _group_alive(p.pid):
                 return
             time.sleep(0.2)
         try:
