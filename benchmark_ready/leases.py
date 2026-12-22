@@ -417,13 +417,11 @@ def run(host: Host, prof: dict, profile_path: str | None, session: str,
     finally:
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, signal.SIG_IGN)  # ExecStopPost covers SIGKILL
+        # The command and everything it started (its process group) stop before the
+        # machine is put back.
         p = child.get("p")
-        if p is not None and p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(timeout=30)
-            except Exception:  # noqa: BLE001
-                p.kill()
+        if p is not None and not child.get("stopped"):
+            host.stop_group(p)
         cur = leasefile.load(prof, session) or {}
         if cur.get("ended_at"):  # ended by someone else (restore, dead-man): keep their end
             rec.update({k: cur[k] for k in ("ended_at", "ended_epoch", "end_reason",
@@ -451,7 +449,8 @@ def _run_command(host: Host, rec: dict, child: dict, log) -> tuple[int | None, s
         why = _ended_on_disk(rec) or supervise.lease_end_reason(host, rec, check_unit=False)
         if why:
             log(f"ending the command: {why}")
-            p.terminate()
+            host.stop_group(p)
+            child["stopped"] = True
             return None, why
         host.sleep(POLL_S)
 

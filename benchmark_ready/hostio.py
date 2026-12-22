@@ -9,6 +9,7 @@ import dataclasses
 import glob
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -61,7 +62,7 @@ class Host:
         logf = open(log_path, "a", encoding="utf-8")
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, env=env, cwd=cwd, text=True,
-                             errors="replace", bufsize=1)
+                             errors="replace", bufsize=1, start_new_session=True)
 
         def tee() -> None:
             with logf:
@@ -72,6 +73,33 @@ class Host:
                     sys.stderr.flush()
         threading.Thread(target=tee, daemon=True).start()
         return p
+
+    def stop_group(self, p: subprocess.Popen, timeout: float = 30) -> None:
+        """Stop a command started by `spawn` and its whole process group: SIGTERM, up to
+        `timeout` seconds for the group to go, then SIGKILL for what is left."""
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        deadline = time.monotonic() + timeout
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(p.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.2)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
     def http_json(self, url: str, timeout: float = 5, body: dict | None = None):
         data = json.dumps(body).encode() if body is not None else None

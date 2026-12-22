@@ -850,3 +850,30 @@ def test_thermal_warmer_is_the_drivers_rule(prof):
     assert thermal.warmer(prof, None, {"cpu": 90}) is None
     assert thermal.warmer(prof, {"cpu": 40, "gpu": 40}, {"cpu": 42, "gpu": 40}) is None
     assert "CPU" in thermal.warmer(prof, {"cpu": 40, "gpu": 40}, {"cpu": 44, "gpu": 40})
+
+
+def test_host_stop_group_stops_the_commands_children(tmp_path):
+    """Real processes (sh and sleep only): a background child of the command dies too."""
+    import time as _t
+    from benchmark_ready.hostio import Host
+    h = Host(str(tmp_path / "root"))
+    log = str(tmp_path / "cmd.log")
+    p = h.spawn(["sh", "-c", "sleep 60 & echo $!; wait"], {"PATH": os.environ["PATH"]},
+                str(tmp_path), log)
+    child = None
+    for _ in range(100):
+        text = open(log).read().strip() if os.path.exists(log) else ""
+        if text:
+            child = int(text.splitlines()[0])
+            break
+        _t.sleep(0.05)
+    assert child
+    h.stop_group(p, timeout=5)
+    assert p.poll() is not None
+    for _ in range(50):
+        if not os.path.exists(f"/proc/{child}") or \
+                open(f"/proc/{child}/stat").read().split()[2] == "Z":
+            break
+        _t.sleep(0.05)
+    else:
+        raise AssertionError("the background child survived")
