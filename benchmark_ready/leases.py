@@ -687,6 +687,13 @@ def _load_window(host: Host, prof: dict, rec: dict, live: dict, d: dict) -> Wind
     return win
 
 
+def _self_is_own(host: Host, prof: dict, rec: dict) -> bool:
+    """Whether this process runs in one of the lease's own units."""
+    text = host.read("/proc/self/cgroup") or ""
+    cg = text.strip().splitlines()[0].split("::")[-1] if text.strip() else ""
+    return bool(cg) and cgroups.is_own_cgroup(leasefile.marker(prof, rec["session"]), cg)
+
+
 def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
                 log=_stderr) -> tuple[int, dict]:
     """Re-run the instant checks, then read the window's opening counters in the driver's
@@ -727,9 +734,11 @@ def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
         "window": wid, "opened_at": utcnow(), "t0": t0, "e0": e0, "live": live,
         "tb": tb, "lb": lb, "snapshot_before": snap, "sampler": unit if r.ok else None,
         "counters": _dump_window(win)})
-    # This process's CPU after the opening counters falls inside the window: it is taken
-    # off the foreign CPU the same way as the dead-man's runs.
-    supervise.account_deadman_cpu(rec["dir"], supervise.own_cpu_s() - cpu0)
+    # Outside the lease, this process's CPU after the opening counters falls inside the
+    # window as foreign: it is taken off the same way as the dead-man's runs. Inside the
+    # lease (called from its command) it is already own.
+    if not _self_is_own(host, prof, rec):
+        supervise.account_deadman_cpu(rec["dir"], supervise.own_cpu_s() - cpu0)
     return OK, {"window": wid, "session": rec["session"]}
 
 
@@ -750,7 +759,8 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     q = Quiet(host, prof, log)
     e1 = energy.reading(host, q)
     measure_s = host.monotonic() - o["t0"]
-    supervise.account_deadman_cpu(rec["dir"])  # this process, all inside the window
+    if not _self_is_own(host, prof, rec):
+        supervise.account_deadman_cpu(rec["dir"])  # this process, all inside the window
     win = _load_window(host, prof, rec, o["live"], o["counters"])
     win.close()
     if o.get("sampler"):
