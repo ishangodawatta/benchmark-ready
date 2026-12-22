@@ -17,7 +17,7 @@ import signal
 import sys
 import time
 
-from . import energy, gate, lease, probe, thermal
+from . import cgroups, energy, gate, identity, lease, probe, thermal
 from . import plan as plan_mod
 from .hostio import Host
 from .journal import CLEAN, Journal, Schedule, initial_order
@@ -274,7 +274,7 @@ def contamination(prof: dict, live_before: dict, live_after: dict, drift: list[s
                   window: dict | None = None) -> list[str]:
     """Pure: why a measured iteration is not clean (empty list = clean).
 
-    `window` describes the measured window: `activity` (gate.cpu_activity with new
+    `window` describes the measured window: `activity` (cgroups.cpu_activity with new
     processes counted), `swap_pages`, `disk_bytes` and `throttle` (NVML reasons seen)."""
     c = prof["contamination"]
     ollama_unit = prof["live"]["ollama_unit"]
@@ -612,7 +612,7 @@ class Driver:
             "at": utcnow(), "session": self.session, "plan_sha256": self.plan["_sha256"],
             "seed": self.plan["session"]["seed"], "design": self.plan["session"]["design"],
             "purpose": self.plan["session"]["purpose"],
-            "software": probe.software(self.host, self.prof, repo),
+            "software": identity.software(self.host, self.prof, repo),
             "platform": probe.platform(self.host), "gpu": g,
             "vram_free_reference_mib": self.vram_ref,
             "quiet": {"containers_stopped": len([c for c in st.get("containers", [])
@@ -620,8 +620,8 @@ class Driver:
                       **Quiet.unit_counts({"units": st.get("units", [])}),
                       "containers": [c["name"] for c in st.get("containers", [])],
                       "units": [u["unit"] for u in st.get("units", [])]},
-            "live_services": sorted(gate.live_cgroups(self.host, self.prof)),
-            "live_identity": probe.live_identity(self.host, self.prof),
+            "live_services": sorted(cgroups.live_cgroups(self.host, self.prof)),
+            "live_identity": identity.live_identity(self.host, self.prof),
             "memory": probe.meminfo(self.host),
             "swap_reset": self.swap_rec,
             # Environment each configuration's workload runs with (paths such as
@@ -829,24 +829,24 @@ class Driver:
             sw_launch = probe.swap_pages(self.host)
             result["launch"] = w.start(idir)
             w.warmup(int(s["warmup"]))
-            live = gate.live_cgroups(self.host, self.prof)
+            live = cgroups.live_cgroups(self.host, self.prof)
             result["snapshot_before"] = probe.snapshot(self.host, self.prof)
-            tb, lb = probe.timers(self.host), gate.cgroup_cpu(self.host, live)
+            tb, lb = probe.timers(self.host), cgroups.cgroup_cpu(self.host, live)
             p0, sw0, d0 = (probe.proc_table(self.host), probe.swap_pages(self.host),
                            probe.disk_bytes(self.host))
-            own = gate.own_marker(self.prof, self.session)
+            own = cgroups.own_marker(self.prof, self.session)
             # Totals from cgroup usage: per-process ticks and /proc/stat disagree on
             # NO_HZ_FULL kernels, and exited processes are only in their cgroup.
-            own_cg0 = gate.own_cgroups(own, p0)
+            own_cg0 = cgroups.own_cgroups(own, p0)
             dcg = probe.unit_cgroup(self.host, self.unit, user=True)
             if dcg:
                 own_cg0.add(dcg)
             tot0 = probe.cgroup_total_s(self.host)
             dm0 = deadman_cpu_s(self.sdir)
             own0 = {cg: probe.cgroup_usage_s(self.host, cg) for cg in own_cg0}
-            live0 = gate.cgroup_cpu(self.host, live)
+            live0 = cgroups.cgroup_cpu(self.host, live)
             io0 = {pid: probe.proc_io(self.host, pid) for pid, p in p0.items()
-                   if gate.is_own_cgroup(own, p["cgroup"])}
+                   if cgroups.is_own_cgroup(own, p["cgroup"])}
             sampler = Sampler(self.host, self.prof, os.path.join(idir, "samples.jsonl"),
                               pid_fn=w.pid).start()
             e0 = energy.reading(self.host, self.q)
@@ -858,8 +858,8 @@ class Driver:
                            probe.disk_bytes(self.host))
             tot1 = probe.cgroup_total_s(self.host)
             dm_d = round(max(0.0, deadman_cpu_s(self.sdir) - dm0), 3)
-            live1 = gate.cgroup_cpu(self.host, live)
-            own_cg = own_cg0 | gate.own_cgroups(own, p1)
+            live1 = cgroups.cgroup_cpu(self.host, live)
+            own_cg = own_cg0 | cgroups.own_cgroups(own, p1)
             own_d = sum(max(0.0, (probe.cgroup_usage_s(self.host, cg) or 0.0)
                             - (own0.get(cg) or 0.0)) for cg in own_cg)
             live_d = sum(max(0.0, live1[k] - live0[k]) for k in live
@@ -871,14 +871,14 @@ class Driver:
             # the window are missed, which errs towards contamination.
             own_r = own_w = 0
             for pid, p in p1.items():
-                if not gate.is_own_cgroup(own, p["cgroup"]):
+                if not cgroups.is_own_cgroup(own, p["cgroup"]):
                     continue
                 now, then = probe.proc_io(self.host, pid), io0.get(pid) or (0, 0)
                 if now:
                     own_r += max(0, now[0] - then[0])
                     own_w += max(0, now[1] - then[1])
             sampler.stop()
-            la, ta = gate.cgroup_cpu(self.host, live), probe.timers(self.host)
+            la, ta = cgroups.cgroup_cpu(self.host, live), probe.timers(self.host)
             result["snapshot_after"] = probe.snapshot(self.host, self.prof)
             result.update(m)
             result["energy"] = energy.window(e0, e1)
@@ -890,7 +890,7 @@ class Driver:
                 raise WorkloadError("CPU energy required but unavailable for this iteration")
             live_paths = {v for v in live.values() if v}
             hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
-            act = gate.cpu_activity(p0, p1, hz, max(result["measure_s"], 1e-3), own,
+            act = cgroups.cpu_activity(p0, p1, hz, max(result["measure_s"], 1e-3), own,
                                     live_paths, count_new=True)
             window = {"seconds": result["measure_s"], "activity": act,
                       "foreign_cpu_s": foreign_cpu,
@@ -902,8 +902,8 @@ class Driver:
             for line in read_jsonl(os.path.join(idir, "samples.jsonl")):
                 for a in line.get("gpu_apps") or []:
                     cg = p1.get(a["pid"], {}).get("cgroup", "")
-                    if not gate.is_own_cgroup(own, cg) and not any(
-                            cg == v or cg.startswith(v + "/") for v in live_paths):
+                    if not cgroups.is_own_cgroup(own, cg) and \
+                            not cgroups.in_cgroups(cg, live_paths):
                         foreign.append(f"{a['name']}({a['pid']})")
                 bits = probe.clock_event_bits(
                     (line.get("gpu") or {}).get("clocks_event_reasons_active"))

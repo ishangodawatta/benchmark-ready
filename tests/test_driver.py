@@ -420,12 +420,12 @@ def test_foreign_cpu_is_a_rate_not_a_total(prof):
 
 
 def test_own_cgroups_from_processes():
-    from benchhost import gate
+    from benchhost import cgroups
     procs = {1: {"cgroup": "/u/app.slice/bench-s1.service"},
              2: {"cgroup": "/u/app.slice/bench-s1-srv-2.service/sub"},
              3: {"cgroup": "/u/app.slice/bench-s10.service"},
              4: {"cgroup": "/u/session-2.scope"}}
-    assert gate.own_cgroups("bench-s1", procs) == {"/u/app.slice/bench-s1.service",
+    assert cgroups.own_cgroups("bench-s1", procs) == {"/u/app.slice/bench-s1.service",
                                                    "/u/app.slice/bench-s1-srv-2.service"}
 
 
@@ -435,7 +435,7 @@ def test_own_model_page_in_is_not_foreign_io(prof):
 
 
 def test_cpu_activity_splits_own_live_kernel_foreign():
-    from benchhost import gate
+    from benchhost import cgroups
     own = "/a/bench-s1.service"
     p0 = {10: {"comm": "x", "ticks": 0, "cgroup": own, "ppid": 1},
           11: {"comm": "kworker", "ticks": 0, "cgroup": "/", "ppid": 2},
@@ -443,11 +443,11 @@ def test_cpu_activity_splits_own_live_kernel_foreign():
           13: {"comm": "f", "ticks": 0, "cgroup": "/u/s.scope", "ppid": 1}}
     p1 = {k: dict(v, ticks=100) for k, v in p0.items()}
     p1[14] = {"comm": "new", "ticks": 50, "cgroup": "/u/t.scope", "ppid": 1}
-    a = gate.cpu_activity(p0, p1, 100, 10.0, "bench-s1", {"/live/a.service"}, count_new=True)
+    a = cgroups.cpu_activity(p0, p1, 100, 10.0, "bench-s1", {"/live/a.service"}, count_new=True)
     assert (a["own_ticks"], a["live_ticks"], a["kernel_ticks"]) == (100, 100, 100)
     assert a["foreign_cpu_s"] == 1.5
     assert [x["comm"] for x in a["foreign"]] == ["f", "new"]
-    b = gate.cpu_activity(p0, p1, 100, 10.0, "bench-s1", {"/live/a.service"}, count_new=False)
+    b = cgroups.cpu_activity(p0, p1, 100, 10.0, "bench-s1", {"/live/a.service"}, count_new=False)
     assert b["foreign_cpu_s"] == 1.0
 
 

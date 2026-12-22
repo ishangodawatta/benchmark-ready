@@ -394,11 +394,11 @@ def _files(tmp_path):
 
 
 def _no_hashing(monkeypatch):
-    from benchhost import probe
+    from benchhost import modelfiles
 
     def boom(*a, **k):
         raise AssertionError("hashed inside a slot")
-    monkeypatch.setattr(probe, "file_sha256", boom)
+    monkeypatch.setattr(modelfiles, "file_sha256", boom)
 
 
 def test_identity_in_a_slot_does_no_hashing(machine, prof, tmp_path, monkeypatch):

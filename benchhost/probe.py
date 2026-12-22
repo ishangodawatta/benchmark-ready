@@ -1,9 +1,10 @@
-"""Every sensor and identity read. Each returns None (or an empty value) on failure, never
-raises and never invents a zero. Snapshot, gate, sampler and thermal all use this module.
+"""Every read of the machine's state: sensors, GPU, CPU, memory, processes, cgroups,
+containers, units, timers, power and display. Each returns None (or an empty value) on
+failure, never raises and never invents a zero. Snapshot, gate, sampler and thermal all use
+this module; what code ran is in `identity`, model and binary files in `modelfiles`.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -123,12 +124,6 @@ def gpu_apps(host: Host) -> list[dict] | None:
         if len(p) >= 3 and p[0].isdigit():
             apps.append({"pid": int(p[0]), "name": os.path.basename(p[1]), "used_mib": num(p[2])})
     return apps
-
-
-def cuda_version(host: Host) -> str | None:
-    r = host.run(["nvidia-smi"], timeout=15)
-    m = re.search(r"CUDA Version:\s*([0-9.]+)", r.out) if r.ok else None
-    return m.group(1) if m else None
 
 
 # CPU, processes, memory -------------------------------------------------------------------
@@ -386,15 +381,6 @@ def ollama_loaded(host: Host, url: str) -> list[str] | None:
     return [m.get("name") for m in d.get("models") or []]
 
 
-def ollama_version(host: Host, url: str) -> str | None:
-    if not url:
-        return None
-    try:
-        return host.http_json(url.rstrip("/") + "/api/version", timeout=5).get("version")
-    except Exception:  # noqa: BLE001
-        return None
-
-
 # Power and platform -----------------------------------------------------------------------
 def first_line(host: Host, path: str) -> str | None:
     s = host.read(path)
@@ -444,61 +430,6 @@ def platform(host: Host) -> dict:
     }
 
 
-def software(host: Host, prof: dict, repo_dir: str | None = None) -> dict:
-    osr = host.read("/etc/os-release") or ""
-    pretty = re.search(r'^PRETTY_NAME="?([^"\n]+)"?$', osr, re.MULTILINE)
-    out = {
-        "kernel": first_line(host, "/proc/sys/kernel/osrelease"),
-        "os": pretty.group(1) if pretty else None,
-        "nvidia_driver": gpu(host, ["driver_version"]).get("driver_version"),
-        "cuda_supported": cuda_version(host),
-        "ollama_version": ollama_version(host, prof["live"]["ollama_url"]),
-        "harness": git_revision(host, repo_dir) if repo_dir else None,
-    }
-    return out
-
-
-def live_identity(host: Host, prof: dict) -> dict:
-    """What code each live service ran: unit file, executable path (not its arguments or
-    environment, which may hold secrets), git revision of its working directory and when
-    it started; live containers by image id."""
-    out: dict = {}
-    for units, user in ((prof["live"]["user_units"], True),
-                        (prof["live"]["system_units"], False)):
-        for u in units:
-            argv = ["systemctl"] + (["--user"] if user else []) + [
-                "show", "-p", "FragmentPath", "-p", "ExecStart", "-p", "WorkingDirectory",
-                "-p", "ActiveEnterTimestamp", u]
-            r = host.run(argv, timeout=10)
-            v = {}
-            for line in r.out.splitlines() if r.ok else []:
-                k, _, val = line.partition("=")
-                v[k] = val
-            m = re.search(r"path=([^ ;]+)", v.get("ExecStart", ""))
-            wd = v.get("WorkingDirectory") or None
-            out[u] = {"fragment": v.get("FragmentPath") or None,
-                      "exec": m.group(1) if m else None,
-                      "workdir": wd,
-                      "git": git_revision(host, wd) if wd and wd.startswith("/") else None,
-                      "active_since": v.get("ActiveEnterTimestamp") or None}
-    for c in containers(host) or []:
-        if c["project"] in prof["live"]["projects"]:
-            r = host.run(["docker", "inspect", "-f", "{{.Image}} {{.Config.Image}}", c["id"]],
-                         timeout=20)
-            img = r.out.split() if r.ok else []
-            out[f"container:{c['name']}"] = {"image_id": img[0] if img else None,
-                                             "image": img[1] if len(img) > 1 else None}
-    return out
-
-
-def git_revision(host: Host, d: str) -> dict | None:
-    r = host.run(["git", "-C", d, "rev-parse", "HEAD"], timeout=10)
-    if not r.ok:
-        return None
-    dirty = host.run(["git", "-C", d, "status", "--porcelain", "--", "."], timeout=10)
-    return {"commit": r.out.strip(), "dirty": bool(dirty.out.strip()) if dirty.ok else None}
-
-
 # Display and sound ------------------------------------------------------------------------
 def graphical_session(host: Host) -> str | None:
     r = host.run(["loginctl", "list-sessions", "--no-legend", "--json=short"], timeout=10)
@@ -535,118 +466,6 @@ def volume(host: Host) -> dict | None:
     if not m:
         return None
     return {"volume": float(m.group(1)), "muted": "MUTED" in r.out}
-
-
-# Model files ------------------------------------------------------------------------------
-def file_sha256(path: str, chunk: int = 1 << 20) -> str | None:
-    """sha256 of a file, read in chunks (never whole into memory); None if unreadable."""
-    h = hashlib.sha256()
-    try:
-        with open(path, "rb") as f:
-            while True:
-                b = f.read(chunk)
-                if not b:
-                    break
-                h.update(b)
-    except OSError:
-        return None
-    return h.hexdigest()
-
-
-def cached_sha256(path: str, hashes: dict | None = None,
-                  allow_hash: bool = True) -> tuple[str | None, str | None]:
-    """(sha256, note) of a file through `hashes`, a record kept by the caller (a session
-    persists it): resolved path -> size, mtime_ns, inode, ctime_ns and sha256. A file
-    whose size, mtime, inode or ctime differs from its record is hashed again, or with
-    `allow_hash` False (inside a measured slot) left unknown with a note saying why. The
-    inode and ctime catch new bytes given the old mtime (`cp -p`, `rsync -a`,
-    `touch -r`): a copy into place changes the inode, and setting the mtime changes the
-    ctime (to the kernel's coarse clock, so a change within one tick of the hash, a few
-    milliseconds, could still go unseen)."""
-    real = os.path.realpath(path)
-    try:
-        st = os.stat(real)
-    except OSError:
-        return None, "unreadable"
-    rec = (hashes or {}).get(real)
-    key = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino,
-           "ctime_ns": st.st_ctime_ns}
-    if rec and all(rec.get(k) == v for k, v in key.items()):
-        return rec["sha256"], None
-    if not allow_hash:
-        return None, ("changed since it was hashed before the slots" if rec
-                      else "not hashed before the slots")
-    digest = file_sha256(real)
-    if digest is None:
-        return None, "unreadable"
-    if hashes is not None:
-        hashes[real] = {**key, "sha256": digest}
-    return digest, None
-
-
-def hf_identity(path: str, hashes: dict | None = None, allow_hash: bool = True) -> dict:
-    """Identity of a model file. In a Hugging Face cache the snapshot directory is the repo
-    commit and the snapshot entry links to `models--*/blobs/<sha256>`; that link is read
-    one step only, because current caches make the blob itself a link into a shared store
-    whose file name is not this file's hash. Anything else (not a link, a target outside
-    the repo's blobs, a name that is not 64 hex digits) is hashed instead, through
-    `hashes` (see cached_sha256; never inside a slot). `sha256_method` says which:
-    "hf-cache-link", "hashed" or None (unknown, with a `note`)."""
-    real = os.path.realpath(path)
-    parts = path.split(os.sep)
-    out = {"file": os.path.basename(path), "sha256": None, "sha256_method": None,
-           "repo": None, "commit": None, "relative": None, "size": None}
-    try:
-        st = os.stat(real)
-        out["size"] = st.st_size
-    except OSError:
-        return out
-    repo_dir = None
-    for i, p in enumerate(parts):
-        if p.startswith("models--") and i + 2 < len(parts) and parts[i + 1] == "snapshots":
-            out["repo"] = p[len("models--"):].replace("--", "/")
-            out["commit"] = parts[i + 2]
-            out["relative"] = "/".join(parts[i + 3:])
-            repo_dir = os.sep.join(parts[:i + 1])
-    if repo_dir is not None:
-        try:
-            target = os.path.normpath(os.path.join(os.path.dirname(path), os.readlink(path)))
-        except OSError:
-            target = None
-        if target is not None and \
-                os.path.dirname(target) == os.path.normpath(os.path.join(repo_dir, "blobs")) \
-                and re.fullmatch(r"[0-9a-f]{64}", os.path.basename(target)):
-            out["sha256"], out["sha256_method"] = os.path.basename(target), "hf-cache-link"
-            return out
-    digest, note = cached_sha256(path, hashes, allow_hash)
-    if digest is None:
-        out["note"] = note
-        return out
-    out["sha256"], out["sha256_method"] = digest, "hashed"
-    return out
-
-
-def model_shards(path: str) -> list[str]:
-    """All shards of a split GGUF (name-00001-of-0000N.gguf), else the file itself."""
-    m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
-    if not m:
-        return [path]
-    n = int(m.group(3))
-    return [f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf" for i in range(1, n + 1)]
-
-
-def page_cache_residency(host: Host, paths: list[str]) -> float | None:
-    """Fraction of the files' bytes resident in the page cache (fincore)."""
-    total = res = 0
-    for p in paths:
-        r = host.run(["fincore", "--bytes", "--noheadings", "--output", "RES,SIZE",
-                      os.path.realpath(p)], timeout=60)
-        v = r.out.split() if r.ok else []
-        if len(v) < 2:
-            return None
-        res += int(v[0])
-        total += int(v[1])
-    return res / total if total else None
 
 
 # Snapshot ---------------------------------------------------------------------------------

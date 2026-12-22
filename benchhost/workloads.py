@@ -18,7 +18,7 @@ import re
 import shlex
 import time
 
-from . import probe
+from . import modelfiles, probe
 from .hostio import Host
 from .store import read_json, write_json_atomic
 
@@ -210,7 +210,7 @@ class LlamaServer(Workload):
         return out
 
     def shards(self) -> list[str]:
-        return probe.model_shards(self.p["model"])
+        return modelfiles.model_shards(self.p["model"])
 
     HASHES = "file-sha256.json"
 
@@ -225,9 +225,9 @@ class LlamaServer(Workload):
     def prehash(self) -> None:
         h = self._hashes()
         before = json.dumps(h, sort_keys=True)
-        probe.cached_sha256(self.p["binary"], h)
+        modelfiles.cached_sha256(self.p["binary"], h)
         for s in self.shards():
-            probe.hf_identity(s, h)
+            modelfiles.hf_identity(s, h)
         if self.ctx.get("sdir") and json.dumps(h, sort_keys=True) != before:
             write_json_atomic(os.path.join(self.ctx["sdir"], self.HASHES), h)
 
@@ -304,7 +304,7 @@ class LlamaServer(Workload):
         return {"workload": self.kind,
                 "server_version": (v.out + v.err).strip()[-400:] or None,
                 "binary": os.path.realpath(self.p["binary"]),
-                "binary_sha256": probe.cached_sha256(self.p["binary"], self._hashes(),
+                "binary_sha256": modelfiles.cached_sha256(self.p["binary"], self._hashes(),
                                                      allow_hash=False)[0],
                 "env": env,
                 "build_options": opts,
@@ -313,7 +313,7 @@ class LlamaServer(Workload):
                 "cuda_libs": {k: os.path.basename(os.path.realpath(p))
                               for k, p in paths.items()},
                 "cuda_lib_paths": {k: os.path.realpath(p) for k, p in paths.items()},
-                "model": [probe.hf_identity(s, self._hashes(), allow_hash=False)
+                "model": [modelfiles.hf_identity(s, self._hashes(), allow_hash=False)
                           for s in self.shards()],
                 "flags": frozen.get("flags"),
                 "log_verbosity": self.p.get("log_verbosity"),
@@ -376,7 +376,7 @@ class LlamaServer(Workload):
                                 "a server this session did not start")
         if self.p.get("cache", "warm") == "cold":
             self.host.evict(shards)
-        res = probe.page_cache_residency(self.host, shards)
+        res = modelfiles.page_cache_residency(self.host, shards)
         out["page_cache_residency"] = res
         if res is None:
             raise WorkloadError("page-cache residency could not be measured")

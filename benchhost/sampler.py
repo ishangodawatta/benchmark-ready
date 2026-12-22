@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import threading
 
-from . import gate, probe
+from . import cgroups, probe
 from .hostio import Host
 
 
@@ -31,7 +31,7 @@ class Sampler:
         self._threads: list[threading.Thread] = []
         self._smi = None
         self.count = 0
-        self.live = gate.live_cgroups(host, prof)
+        self.live = cgroups.live_cgroups(host, prof)
         fs = float(prof["sensors"].get("fan_sample_s", 10))
         self.fan_every = 0 if fs <= 0 else max(1, round(fs / interval))
 
@@ -76,7 +76,7 @@ class Sampler:
             "core_mhz": probe.core_freqs_mhz(self.host),
             "cpu_idle_pct": idle,
             "swap_pages": probe.swap_pages(self.host),
-            "live_cpu_s": gate.cgroup_cpu(self.host, self.live),
+            "live_cpu_s": cgroups.cgroup_cpu(self.host, self.live),
             "major_faults": self._major_faults(),
         }
         if n is not None and self.fan_every and n % self.fan_every == 0:

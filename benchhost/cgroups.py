@@ -1,0 +1,95 @@
+"""Whose processes are whose: the session's own units, the live services and kernel
+threads, told apart by cgroup (never by a substring of a command line), and CPU use split
+between them and everything else (foreign)."""
+from __future__ import annotations
+
+import re
+
+from . import probe
+from .hostio import Host
+
+
+def is_own_cgroup(marker: str | None, cg: str) -> bool:
+    """True if the cgroup belongs to one of the session's own units: the driver
+    (`<marker>.service`), its servers (`<marker>-srv-N.service`) or its dead-man. Matched
+    on whole path segments, so session s1 never exempts session s10."""
+    if not marker:
+        return False
+    pat = re.compile(re.escape(marker) + r"(-srv-\d+|-deadman)?\.service")
+    return any(pat.fullmatch(seg) for seg in cg.split("/"))
+
+
+def in_cgroups(cg: str, paths) -> bool:
+    """True if `cg` is one of `paths` or below one of them."""
+    return any(cg == p or cg.startswith(p + "/") for p in paths)
+
+
+def live_cgroups(host: Host, prof: dict) -> dict[str, str | None]:
+    """Name -> cgroup path of every live service (user units, system units, containers)."""
+    out: dict[str, str | None] = {}
+    for u in prof["live"]["user_units"]:
+        out[u] = probe.unit_cgroup(host, u, user=True)
+    for u in prof["live"]["system_units"]:
+        out[u] = probe.unit_cgroup(host, u, user=False)
+    if prof["live"]["projects"]:
+        for c in probe.containers(host) or []:
+            if c["project"] in prof["live"]["projects"] and c["running"]:
+                out[f"container:{c['name']}"] = f"/system.slice/docker-{c['id']}.scope"
+    return out
+
+
+def cgroup_cpu(host: Host, cgs: dict[str, str | None]) -> dict[str, float | None]:
+    return {k: probe.cgroup_usage_s(host, v) for k, v in cgs.items()}
+
+
+def own_marker(prof: dict, session: str) -> str:
+    return f"{prof['units']['prefix']}-{session}"
+
+
+def own_cgroups(marker: str | None, procs: dict) -> set[str]:
+    """The session's own unit cgroups, cut at the unit segment, from the processes seen."""
+    out = set()
+    for p in procs.values():
+        segs = p["cgroup"].split("/")
+        for i in range(len(segs)):
+            if is_own_cgroup(marker, "/".join(segs[i:i + 1])):
+                out.add("/".join(segs[:i + 1]))
+                break
+    return out
+
+
+def is_kernel_thread(pid: int, p: dict) -> bool:
+    return pid == 2 or p.get("ppid") == 2
+
+
+def cpu_activity(p0: dict, p1: dict, hz: float, dt: float, marker: str | None,
+                 live_paths: set[str], count_new: bool) -> dict:
+    """Pure: CPU use between two process tables, split into own, live, kernel and foreign.
+    With count_new, a process absent from p0 counts with all its ticks (it started within
+    the window)."""
+    out = {"own_ticks": 0, "live_ticks": 0, "kernel_ticks": 0, "foreign_ticks": 0,
+           "foreign": []}
+    for pid, p in p1.items():
+        before = p0.get(pid)
+        if before is not None and before["comm"] != p["comm"]:
+            before = None  # pid reused
+        if before is None and not count_new:
+            continue
+        d = p["ticks"] - (before["ticks"] if before else 0)
+        if d <= 0:
+            continue
+        cg = p["cgroup"]
+        if is_own_cgroup(marker, cg):
+            out["own_ticks"] += d
+        elif in_cgroups(cg, live_paths):
+            out["live_ticks"] += d
+        elif is_kernel_thread(pid, p):
+            out["kernel_ticks"] += d
+            out["kernel"] = out.get("kernel", []) + [(p["comm"], pid, d / hz)]
+        else:
+            out["foreign_ticks"] += d
+            out["foreign"].append({"comm": p["comm"], "pid": pid, "cpu_s": round(d / hz, 3),
+                                   "pct": round(100.0 * d / hz / dt, 1)})
+    out["foreign"].sort(key=lambda x: -x["cpu_s"])
+    out["foreign_cpu_s"] = round(out["foreign_ticks"] / hz, 3)
+    return out

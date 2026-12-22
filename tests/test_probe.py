@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from benchhost import probe
+from benchhost import identity, modelfiles, probe
 
 
 def test_gpu_csv_missing_fields_are_null():
@@ -64,7 +64,7 @@ def test_hf_identity_from_cache_layout(tmp_path):
     snap.mkdir(parents=True)
     blob.write_bytes(b"x" * 10)
     os.symlink(blob, snap / "m.gguf")
-    ident = probe.hf_identity(str(snap / "m.gguf"))
+    ident = modelfiles.hf_identity(str(snap / "m.gguf"))
     assert ident == {"file": "m.gguf", "sha256": "ab" * 32, "sha256_method": "hf-cache-link",
                      "repo": "org/Repo-GGUF", "commit": "c0ffee", "relative": "Q4/m.gguf",
                      "size": 10}
@@ -90,7 +90,7 @@ def _hub(tmp_path, content=b"model bytes"):
 
 def test_hf_identity_reads_the_snapshot_link_one_step(tmp_path):
     path, own = _hub(tmp_path)
-    ident = probe.hf_identity(str(path))
+    ident = modelfiles.hf_identity(str(path))
     assert ident["sha256"] == own, "not the shared store's name"
     assert ident["sha256_method"] == "hf-cache-link"
     assert ident["size"] == len(b"model bytes")
@@ -101,7 +101,7 @@ def test_hf_identity_hashes_a_file_outside_the_cache_layout(tmp_path):
     f = tmp_path / "models" / "m.gguf"
     f.parent.mkdir()
     f.write_bytes(b"plain file" * 1000)
-    ident = probe.hf_identity(str(f))
+    ident = modelfiles.hf_identity(str(f))
     assert ident["sha256"] == hashlib.sha256(b"plain file" * 1000).hexdigest()
     assert ident["sha256_method"] == "hashed"
 
@@ -114,21 +114,21 @@ def test_hf_identity_hashes_when_the_blob_name_is_not_a_sha256(tmp_path):
     snap = repo / "snapshots" / "c1"
     snap.mkdir(parents=True)
     os.symlink("../../blobs/not-a-hash", snap / "m.gguf")
-    ident = probe.hf_identity(str(snap / "m.gguf"))
+    ident = modelfiles.hf_identity(str(snap / "m.gguf"))
     assert ident["sha256"] == hashlib.sha256(b"abc").hexdigest()
     assert ident["sha256_method"] == "hashed"
     assert ident["repo"] == "org/R" and ident["commit"] == "c1"
 
 
 def test_hf_identity_of_a_missing_file_is_null(tmp_path):
-    ident = probe.hf_identity(str(tmp_path / "gone.gguf"))
+    ident = modelfiles.hf_identity(str(tmp_path / "gone.gguf"))
     assert ident["sha256"] is None and ident["sha256_method"] is None
 
 
 def test_model_shards():
-    assert probe.model_shards("/m/x-00001-of-00003.gguf") == [
+    assert modelfiles.model_shards("/m/x-00001-of-00003.gguf") == [
         "/m/x-00001-of-00003.gguf", "/m/x-00002-of-00003.gguf", "/m/x-00003-of-00003.gguf"]
-    assert probe.model_shards("/m/x.gguf") == ["/m/x.gguf"]
+    assert modelfiles.model_shards("/m/x.gguf") == ["/m/x.gguf"]
 
 
 def test_container_records(machine):
@@ -143,7 +143,7 @@ def test_live_identity_records_code_not_environment(machine, prof):
     u["exec"] = ("{ path=/opt/assistant/bin/serve ; argv[]=/opt/assistant/bin/serve --port 9 "
                  "--token s3cret ; ignore_errors=no ; start_time=[n/a] }")
     u["workdir"] = "/opt/assistant"
-    ids = probe.live_identity(machine, prof)
+    ids = identity.live_identity(machine, prof)
     a = ids["assistant.service"]
     assert a["exec"] == "/opt/assistant/bin/serve"
     assert a["fragment"].endswith("assistant.service") and a["active_since"]
@@ -161,7 +161,7 @@ def test_replaced_file_with_its_old_mtime_is_hashed_again(tmp_path, how):
     f.write_bytes(b"A" * 4096)
     st = os.stat(f)
     hashes: dict = {}
-    assert probe.cached_sha256(str(f), hashes)[0] == hashlib.sha256(b"A" * 4096).hexdigest()
+    assert modelfiles.cached_sha256(str(f), hashes)[0] == hashlib.sha256(b"A" * 4096).hexdigest()
     time.sleep(0.05)  # the kernel's ctime clock is coarse (a tick, up to 10 ms)
     if how == "in-place":
         f.write_bytes(b"B" * 4096)
@@ -171,5 +171,5 @@ def test_replaced_file_with_its_old_mtime_is_hashed_again(tmp_path, how):
         os.replace(new, f)
     os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert os.stat(f).st_size == st.st_size and os.stat(f).st_mtime_ns == st.st_mtime_ns
-    assert probe.cached_sha256(str(f), hashes, allow_hash=False)[0] is None
-    assert probe.cached_sha256(str(f), hashes)[0] == hashlib.sha256(b"B" * 4096).hexdigest()
+    assert modelfiles.cached_sha256(str(f), hashes, allow_hash=False)[0] is None
+    assert modelfiles.cached_sha256(str(f), hashes)[0] == hashlib.sha256(b"B" * 4096).hexdigest()
