@@ -19,7 +19,7 @@ from . import probe
 from .hostio import Host
 from .store import append_jsonl, ensure_private_dir, read_json, read_jsonl, write_json_atomic
 
-ACTIVE = ("active", "activating", "reloading")
+ACTIVE = ("active", "activating", "reloading", "deactivating")
 PREPARING = ("starting", "lock", "quiet-on", "toggles", "baseline", "cool-down", "gate")
 HELD = ("running", "held")
 
