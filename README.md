@@ -323,9 +323,9 @@ Clear swap. The gate and the contamination rule allow no swap traffic
 root helper is installed this is automatic: `swap_reset = true` in the plan's `[session]`
 empties swap after bench mode is on (most memory free) and before the baseline, and records
 swap in use before and after in the manifest. It fails closed: without the helper, without
-password-less sudo, whilst the live Ollama (if the profile names one) has a model loaded or
-cannot be asked, or if the reset
-fails or is refused, the session ends before measuring.
+password-less sudo, whilst the live Ollama (if the profile names its URL or unit) has a
+model loaded or cannot be asked, or if the reset fails or is refused, the session ends
+before measuring.
 `bench swap-reset` does the same by hand. Without the helper, the owner step is
 `sudo swapoff -a && sudo swapon -a`.
 

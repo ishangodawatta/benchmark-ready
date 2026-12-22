@@ -74,10 +74,13 @@ class RootHelper:
         installed or the reset is refused before swap is touched; `ok` is False when sudo or
         the helper refused or failed."""
         # A model loaded in the live Ollama would be forced back into RAM or fight swapoff
-        # for it, so it must be empty; unknown counts as loaded. Without a live Ollama in
-        # the profile there is nothing to ask.
-        url = self.prof["live"]["ollama_url"]
-        loaded = probe.ollama_loaded(self.host, url) if url else []
+        # for it, so it must be empty; unknown counts as loaded. Only a profile that names
+        # no live Ollama at all (neither URL nor unit) has nothing to ask.
+        live = self.prof["live"]
+        if live["ollama_url"] or live["ollama_unit"]:
+            loaded = probe.ollama_loaded(self.host, live["ollama_url"])
+        else:
+            loaded = []
         if loaded is None:
             raise QuietError("swap reset refused: cannot tell whether Ollama has a model "
                              "loaded")
