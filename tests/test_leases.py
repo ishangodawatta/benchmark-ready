@@ -699,6 +699,27 @@ def test_window_subtracts_the_bench_commands_own_cpu(m, prof, tmp_path, capsys,
     assert r["counters"]["deadman_cpu_s"] == 0.6 and r["counters"]["foreign_cpu_s"] == 0
 
 
+def test_window_inside_the_lease_does_not_account_its_own_cpu(m, prof, tmp_path, capsys,
+                                                              monkeypatch):
+    """Run from the lease's command, the window commands are in an own cgroup: their CPU
+    is already the benchmark's own and must not also be taken off the foreign CPU."""
+    def body(out, seen):
+        tok = out["token"]
+        m.write("/proc/self/cgroup", "0::/user.slice/user-1000.slice/user@1000.service/"
+                f"app.slice/bench-{out['session']}.service\n")
+        monkeypatch.setattr(supervise, "own_cpu_s", lambda: 0.6)
+        rc, o = bench(m, tmp_path, capsys, "window", "open", "--token", tok)
+        m.t += 10
+        seen["r"] = bench(m, tmp_path, capsys, "window", "close", "--token", tok,
+                          "--window", o["window"])
+        seen["file"] = os.path.exists(os.path.join(lease_rec(prof, out)["dir"],
+                                                   supervise.DEADMAN_CPU))
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    rc, r = seen["r"]
+    assert rc == 0 and r["counters"]["deadman_cpu_s"] == 0
+    assert not seen["file"]
+
+
 def test_window_open_rechecks_the_quiet_state(m, prof, tmp_path, capsys):
     def body(out, seen):
         m.containers["d" * 64]["running"] = True  # a stopped container came back
