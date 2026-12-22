@@ -6,6 +6,9 @@ process runs it (the driver, systemd's ExecStopPost, the dead-man timer, boot re
 
 `off` is per item and best effort: one failure never stops the rest, the display is always
 restored, and the state is cleared only when every item is back or explicitly waived.
+
+The items themselves live beside this module: containers (`containers`), panel and sound
+(`display`) and root toggles (`roothelper`); user units are masked here.
 """
 from __future__ import annotations
 
@@ -13,23 +16,14 @@ import os
 
 from . import lease, probe
 from .cgroups import in_cgroups, is_own_cgroup
+from .containers import Containers, classify
+from .display import Display
+from .errors import QuietError
 from .hostio import Host
+from .roothelper import SESSION_TOGGLES, TOGGLES, RootHelper
 from .store import ensure_private_dir, read_json, utcnow, write_json_atomic, write_json_new
 
-
-HEALTH_RANK = {"unhealthy": 0, "starting": 1, "healthy": 2}
-
-
-def health_ok(recorded: str | None, now: str | None) -> bool:
-    """At least as healthy as recorded (healthy > starting > unhealthy). Only a container
-    that was healthy has a health to regain; anything else passes."""
-    if recorded != "healthy":
-        return True
-    return HEALTH_RANK.get(now or "", -1) >= HEALTH_RANK["healthy"]
-
-
-class QuietError(RuntimeError):
-    pass
+__all__ = ["Quiet", "QuietError"]
 
 
 class Quiet:
@@ -39,10 +33,10 @@ class Quiet:
         self.dir = prof["paths"]["state_dir"]
         self.state_path = os.path.join(self.dir, "state.json")
         self.history = os.path.join(self.dir, "history")
-        # Brightness and volume that could not be put back yet (no graphical session, e.g.
-        # after a reboot before login). Kept apart from the state so the lease is released.
-        self.pending_path = os.path.join(self.dir, "display-pending.json")
         self.log = log or (lambda m: None)
+        self.containers = Containers(host, prof, self._save, self.log)
+        self.display = Display(host, prof, self.dir, self.log)
+        self.helper = RootHelper(host, prof, self.log)
 
     # State ---------------------------------------------------------------------------------
     def state(self) -> dict | None:
@@ -58,45 +52,8 @@ class Quiet:
     def _event(self, st: dict, kind: str, **kw) -> None:
         st.setdefault("events", []).append({"at": utcnow(), "kind": kind, **kw})
 
-    # Classification ------------------------------------------------------------------------
-    def classify(self, cs: list[dict]) -> dict[str, list[dict]]:
-        c = self.prof["containers"]
-        keep = set(c["keep_projects"]) | set(self.prof["live"]["projects"])
-        out: dict[str, list[dict]] = {"keep": [], "ci": [], "stop": [], "unknown": []}
-        for x in cs:
-            if not x["running"]:
-                continue
-            p = x["project"]
-            if p in keep:
-                out["keep"].append(x)
-            elif p in c["ci_projects"]:
-                out["ci"].append(x)
-            elif p in c["stop_projects"]:
-                out["stop"].append(x)
-            else:
-                out["unknown"].append(x)
-        return out
-
-    def ci_busy(self, cid: str) -> bool | None:
-        """True when a runner container is running a job, None when it cannot be told.
-        Busy: a worker process exists, or the listener has a child (the short window
-        between accepting a job and the worker appearing)."""
-        procs = probe.container_pids(self.host, cid)
-        if procs is None:
-            return None
-        c = self.prof["containers"]
-        for pid, args in procs:
-            if c["ci_worker"] in args:
-                return True
-            if c["ci_listener"] in args and probe.children(self.host, pid):
-                return True
-        return False
-
-    def is_runner(self, cid: str) -> bool:
-        procs = probe.container_pids(self.host, cid) or []
-        return any(self.prof["containers"]["ci_listener"] in a for _, a in procs)
-
     def other_bench(self, own: str | None = None) -> list[dict]:
+        """Benchmark processes (profile `other_bench.comm`) that are not this session's."""
         names = set(self.prof["other_bench"]["comm"])
         if not names:
             return []
@@ -110,37 +67,6 @@ class Quiet:
                 for pid, p in probe.proc_table(self.host).items()
                 if p["comm"] in names and pid != me and not is_own_cgroup(own, p["cgroup"])
                 and not in_cgroups(p["cgroup"], live)]
-
-    # Docker helpers ------------------------------------------------------------------------
-    def _docker_stop(self, cid: str) -> bool:
-        t = str(self.prof["containers"]["stop_timeout_s"])
-        return self.host.run(["docker", "stop", "-t", t, cid], timeout=120).ok
-
-    @staticmethod
-    def stop_order(items: list[dict]) -> list[dict]:
-        """Dependents before their dependencies (reverse of start order)."""
-        return list(reversed(Quiet.start_order(items)))
-
-    @staticmethod
-    def start_order(items: list[dict]) -> list[dict]:
-        """Dependencies first, within each compose project; stable otherwise."""
-        by_key = {(i.get("project"), i.get("service")): i for i in items}
-        done: list[dict] = []
-        seen: set[int] = set()
-
-        def visit(i: dict, stack: tuple = ()) -> None:
-            if id(i) in seen or id(i) in stack:
-                return
-            for d in i.get("depends_on") or []:
-                dep = by_key.get((i.get("project"), d))
-                if dep is not None:
-                    visit(dep, stack + (id(i),))
-            seen.add(id(i))
-            done.append(i)
-
-        for i in items:
-            visit(i)
-        return done
 
     # on --------------------------------------------------------------------------------------
     def on(self, owner: dict) -> dict:
@@ -169,22 +95,18 @@ class Quiet:
         cs = probe.containers(self.host)
         if cs is None:
             raise QuietError("cannot list containers (docker unavailable)")
-        cls = self.classify(cs)
+        cls = classify(self.prof, cs)
         if cls["unknown"] and self.prof["containers"]["unknown"] == "refuse":
             raise QuietError("running containers in no profile list: "
                              + ", ".join(sorted(x["name"] for x in cls["unknown"])))
         pending = None
-        if not self.apply_pending_display():
-            pending = self.display_pending()  # the real originals: the panel is still quiet
-        vol = probe.volume(self.host)
+        if not self.display.apply_pending():
+            pending = self.display.pending()  # the real originals: the panel is still quiet
         st = {
             "version": 1, "owner": owner, "boot_id": probe.boot_id(self.host),
             "entered_at": utcnow(), "phase": "entering",
             "containers": [], "units": [], "toggles": [],
-            "display": {"brightness": probe.brightness(self.host, self.prof),
-                        "volume": vol["volume"] if vol else None,
-                        "muted": vol["muted"] if vol else None,
-                        "session": probe.graphical_session(self.host)},
+            "display": self.display.record(),
             "events": [],
         }
         if pending:
@@ -193,13 +115,13 @@ class Quiet:
                     st["display"][k] = pending[k]
         write_json_new(self.state_path, st)  # O_EXCL: two sessions cannot both enter
         if pending:
-            os.unlink(self.pending_path)  # the new state carries the originals now
+            self.display.drop_pending()  # the new state carries the originals now
         try:
-            self._stop_ci(st, cls["ci"])
-            self._stop_containers(st, cls["stop"] + (
+            self.containers.stop_ci(st, cls["ci"])
+            self.containers.stop_all(st, cls["stop"] + (
                 cls["unknown"] if self.prof["containers"]["unknown"] == "stop" else []))
             self._mask_units(st)
-            self._display_quiet(st)
+            self.display.quiet(st["display"], lambda kind, **kw: self._event(st, kind, **kw))
             st["phase"] = "on"
             self._event(st, "on")
             self._save(st)
@@ -222,58 +144,6 @@ class Quiet:
                 "units_stopped_only": sum(1 for u in st["units"]
                                           if not u["masked"] and u.get("stopped_only"))}
 
-    def _record_container(self, st: dict, x: dict, role: str) -> dict:
-        rec = {k: x[k] for k in ("id", "name", "project", "service", "depends_on", "health",
-                                 "restart")}
-        rec.update(role=role, stopped=False, recorded_at=utcnow())
-        st["containers"].append(rec)
-        self._save(st)
-        return rec
-
-    def _stop_ci(self, st: dict, ci: list[dict]) -> None:
-        """Each runner is re-checked immediately before it is stopped and stopped the moment
-        it is idle; never mid-job. Support containers (databases, proxies) of the CI
-        project are stopped after every runner is down."""
-        c = self.prof["containers"]
-        runners = [x for x in ci if self.is_runner(x["id"])]
-        support = [x for x in ci if x not in runners]
-        waited = 0.0
-        pending = list(runners)
-        while pending:
-            for x in list(pending):
-                busy = self.ci_busy(x["id"])
-                if busy is False:
-                    rec = self._record_container(st, x, "ci-runner")
-                    if self._docker_stop(x["id"]):
-                        rec["stopped"] = True
-                    else:
-                        raise QuietError(f"docker stop failed for {x['name']}")
-                    self._save(st)
-                    pending.remove(x)
-            if not pending:
-                break
-            if waited >= c["ci_wait_max_s"]:
-                raise QuietError("CI runners still busy after "
-                                 f"{c['ci_wait_max_s']}s: {[x['name'] for x in pending]}")
-            if waited == 0:
-                self.log(f"waiting for CI jobs: {[x['name'] for x in pending]}")
-            self.host.sleep(c["ci_poll_s"])
-            waited += c["ci_poll_s"]
-        for x in self.stop_order(support):
-            rec = self._record_container(st, x, "ci-support")
-            if not self._docker_stop(x["id"]):
-                raise QuietError(f"docker stop failed for {x['name']}")
-            rec["stopped"] = True
-            self._save(st)
-
-    def _stop_containers(self, st: dict, xs: list[dict]) -> None:
-        for x in self.stop_order(xs):
-            rec = self._record_container(st, x, "background")
-            if not self._docker_stop(x["id"]):
-                raise QuietError(f"docker stop failed for {x['name']}")
-            rec["stopped"] = True
-            self._save(st)
-
     def _mask_units(self, st: dict) -> None:
         for u in self.prof["units"]["mask_runtime"]:
             s = probe.unit_state(self.host, u)
@@ -295,98 +165,13 @@ class Quiet:
                 self._event(st, "mask-ineffective", unit=u)
             self._save(st)
 
-    def _set_brightness(self, value: int, session: str | None) -> bool:
-        dev = self.prof["display"]["backlight"]
-        if not dev:
-            return True
-        path = "/org/freedesktop/login1/session/auto"
-        if session:
-            r = self.host.run(["busctl", "call", "org.freedesktop.login1",
-                               "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
-                               "GetSession", "s", session])
-            if r.ok and '"' in r.out:
-                path = r.out.split('"')[1]
-        for _ in range(5):
-            r = self.host.run(["busctl", "call", "org.freedesktop.login1", path,
-                               "org.freedesktop.login1.Session", "SetBrightness", "ssu",
-                               "backlight", dev, str(int(value))])
-            if not r.ok:
-                return False
-            if probe.brightness(self.host, self.prof) == int(value):
-                return True
-            self.host.sleep(0.5)
-        return False
-
-    def _set_volume(self, vol: float | None, muted: bool | None) -> bool:
-        """Set and read back: wpctl sometimes exits 0 without applying an absolute volume,
-        so retry a few times and report failure if it never takes."""
-        for _ in range(5):
-            if vol is not None:
-                self.host.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{vol:.2f}"])
-            if muted is not None:
-                self.host.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@",
-                               "1" if muted else "0"])
-            now = probe.volume(self.host)
-            if now and (vol is None or abs(now["volume"] - vol) < 0.006) and \
-                    (muted is None or now["muted"] == muted):
-                return True
-            self.host.sleep(0.5)
-        return False
-
-    def _display_quiet(self, st: dict) -> None:
-        d = st["display"]
-        if d["brightness"] is None:
-            self._event(st, "display", note="no backlight reading; panel left alone")
-        elif not d["session"]:
-            self._event(st, "display", note="no graphical session; panel left alone")
-        elif not self._set_brightness(self.prof["display"]["brightness"], d["session"]):
-            self._event(st, "display", note="SetBrightness refused")
-        if d["volume"] is None:
-            self._event(st, "display", note="no audio sink; volume left alone")
-        elif not self._set_volume(float(self.prof["display"]["volume"]), True):
-            self._event(st, "display", note="wpctl refused")
-
     # Root toggles ----------------------------------------------------------------------------
     def has_helper(self) -> bool:
-        helper = self.prof["root"]["helper"]
-        return bool(helper) and os.path.exists(helper)
-
-    def _helper(self, *args: str, timeout: float = 30):
-        helper = self.prof["root"]["helper"]
-        if not self.has_helper():
-            raise QuietError("root helper not installed (root.helper in the profile)")
-        return self.host.run(["sudo", "-n", helper, *args], timeout=timeout)
+        return self.helper.installed()
 
     def swap_reset(self) -> dict:
-        """Empty swap through the root helper (swapoff -a, then always swapon -a), so pages
-        swapped out earlier do not swap back in whilst measuring. Raises QuietError when
-        the helper is not installed; `ok` is False when sudo or the helper refused or
-        failed."""
-        # A model loaded in the live Ollama would be forced back into RAM or fight swapoff
-        # for it, so it must be empty; unknown counts as loaded. Without a live Ollama in
-        # the profile there is nothing to ask.
-        url = self.prof["live"]["ollama_url"]
-        loaded = probe.ollama_loaded(self.host, url) if url else []
-        if loaded is None:
-            raise QuietError("swap reset refused: cannot tell whether Ollama has a model "
-                             "loaded")
-        if loaded:
-            raise QuietError(f"swap reset refused: Ollama has a model loaded ({loaded})")
-        m0 = probe.meminfo(self.host)
-        r = self._helper("swap-reset", timeout=660)  # the helper allows swapoff 600 s
-        m1 = probe.meminfo(self.host)
-        before, after = m0["swap_used_mib"], m1["swap_used_mib"]
-        rec = {"ok": r.ok, "rc": r.rc, "output": (r.out + r.err).strip()[-500:],
-               "before_swap_used_mib": before, "after_swap_used_mib": after,
-               "before_swap_total_mib": m0["swap_total_mib"],
-               "after_swap_total_mib": m1["swap_total_mib"], "at": utcnow()}
-        self.log(f"swap reset: {'ok' if r.ok else 'FAILED'}; swap in use {before} -> "
-                 f"{after} MiB ({rec['output']})")
-        return rec
-
-    SWAPPINESS = "/proc/sys/vm/swappiness"
-    # Toggles that hold for the whole session, not per configuration.
-    SESSION_TOGGLES = ("swappiness",)
+        """Empty swap through the root helper; see RootHelper.swap_reset."""
+        return self.helper.swap_reset()
 
     def set_swappiness(self, token: str, value: int) -> None:
         """Set vm.swappiness for the session through the root helper. Recorded (with the
@@ -403,7 +188,7 @@ class Quiet:
                 return
             if cur is not None and not self._undo_toggle(st, cur):
                 raise QuietError("cannot reset swappiness")
-            orig = probe.first_line(self.host, self.SWAPPINESS)
+            orig = self.helper.original("swappiness")
             if orig is None or not orig.isdigit():
                 raise QuietError(f"swappiness unreadable ({orig!r}); nothing to restore to")
             rec = {"kind": "swappiness", "value": value, "state": "pending",
@@ -411,7 +196,7 @@ class Quiet:
             st["toggles"].append(rec)
             self._save(st)
             try:
-                r = self._helper("swappiness", str(int(value)))
+                r = self.helper.apply("swappiness", value)
             except QuietError:
                 st["toggles"].remove(rec)  # nothing ran
                 self._save(st)
@@ -432,7 +217,7 @@ class Quiet:
             if not st or st["owner"].get("token") != token:
                 raise lease.LeaseError("set_toggles needs the session's lease")
             active = {t["kind"]: t for t in st["toggles"] if t["state"] != "undone"
-                      and t["kind"] not in self.SESSION_TOGGLES}
+                      and t["kind"] not in SESSION_TOGGLES}
             for kind, t in list(active.items()):
                 if want.get(kind) != t["value"] or t["state"] != "applied":
                     if not self._undo_toggle(st, t):
@@ -441,20 +226,15 @@ class Quiet:
             for kind, value in want.items():
                 if value is None or kind in active:
                     continue
-                if kind not in ("gpu_clock_lock", "cpu_turbo"):
+                if kind not in TOGGLES:
                     raise QuietError(f"unknown toggle {kind}")
-                orig = probe.first_line(self.host, "/sys/devices/system/cpu/intel_pstate/no_turbo") \
-                    if kind == "cpu_turbo" else None
                 # On record before the helper runs: if anything dies from here on, restore
                 # resets it (the reset is idempotent).
-                rec = {"kind": kind, "value": value, "state": "pending", "original": orig,
-                       "at": utcnow()}
+                rec = {"kind": kind, "value": value, "state": "pending",
+                       "original": self.helper.original(kind), "at": utcnow()}
                 st["toggles"].append(rec)
                 self._save(st)
-                if kind == "gpu_clock_lock":
-                    r = self._helper("gpu-lock-clocks", str(int(value[0])), str(int(value[1])))
-                else:
-                    r = self._helper("cpu-turbo", "on" if value else "off")
+                r = self.helper.apply(kind, value)
                 if not r.ok:
                     self._undo_toggle(st, rec)
                     raise QuietError(f"root helper failed for {kind}: {r.err.strip()}")
@@ -462,17 +242,7 @@ class Quiet:
                 self._save(st)
 
     def _undo_toggle(self, st: dict, t: dict) -> bool:
-        try:
-            if t["kind"] == "gpu_clock_lock":
-                ok = self._helper("gpu-reset-clocks").ok
-            elif t["kind"] == "cpu_turbo":
-                ok = self._helper("cpu-turbo", "off" if t.get("original") == "1" else "on").ok
-            elif t["kind"] == "swappiness" and str(t.get("original", "")).isdigit():
-                ok = self._helper("swappiness", str(t["original"])).ok
-            else:
-                ok = False
-        except QuietError:
-            ok = False
+        ok = self.helper.undo(t)
         if ok:
             t["state"] = "undone"
             t["undone_at"] = utcnow()
@@ -502,8 +272,8 @@ class Quiet:
         for c in st["containers"]:
             if c["stopped"] and c["id"] in running_ids:
                 dev.append(f"container restarted: {c['name']}")
-        for x in self.classify(cs)["unknown"] + self.classify(cs)["stop"] + \
-                self.classify(cs)["ci"]:
+        cls = classify(self.prof, cs)
+        for x in cls["unknown"] + cls["stop"] + cls["ci"]:
             if x["id"] not in {c["id"] for c in st["containers"]}:
                 dev.append(f"new container running: {x['name']}")
         for u in st["units"]:
@@ -524,23 +294,24 @@ class Quiet:
         self._event(st, "drift", found=dev)
         cs = probe.containers(self.host) or []
         running_ids = {c["id"] for c in cs if c["running"]}
+        ctl = self.containers
         for c in st["containers"]:
             if c["stopped"] and c["id"] in running_ids:
-                if c["role"] == "ci-runner" and self.ci_busy(c["id"]) is not False:
+                if c["role"] == "ci-runner" and ctl.ci_busy(c["id"]) is not False:
                     self._event(st, "drift-left", item=c["name"], why="CI job running")
                     continue
-                self._docker_stop(c["id"])
-        cls = self.classify(cs)
+                ctl.stop(c["id"])
+        cls = classify(self.prof, cs)
         known = {c["id"] for c in st["containers"]}
         new = [x for x in cls["stop"] if x["id"] not in known]
         if new:
-            self._stop_containers(st, new)
+            ctl.stop_all(st, new)
         new_ci = [x for x in cls["ci"] if x["id"] not in known]
         for x in new_ci:
-            if self.ci_busy(x["id"]) is False:
-                rec = self._record_container(st, x, "ci-runner" if self.is_runner(x["id"])
-                                             else "ci-support")
-                rec["stopped"] = self._docker_stop(x["id"])
+            if ctl.ci_busy(x["id"]) is False:
+                rec = ctl.record(st, x, "ci-runner" if ctl.is_runner(x["id"])
+                                 else "ci-support")
+                rec["stopped"] = ctl.stop(x["id"])
         for u in st["units"]:
             if u.get("stopped_only"):
                 self.host.run(["systemctl", "--user", "stop", u["unit"]], timeout=90)
@@ -556,7 +327,7 @@ class Quiet:
         with self._lock():
             st = self.state()
             if st is None:
-                if self.display_pending() and not self.apply_pending_display():
+                if self.display.pending() and not self.display.apply_pending():
                     self.log("bench mode is off; display still pending (no graphical "
                              "session)")
                 else:
@@ -568,18 +339,8 @@ class Quiet:
             self.log(f"restoring ({reason}; {why})")
             return self._restore_locked(st, reason=reason, waive=set(waive or []))
 
-    def _restore_locked(self, st: dict, reason: str, waive: set[str] | None = None) -> bool:
-        waive = waive or set()
-        st["phase"] = "restoring"
-        self._event(st, "restore", reason=reason)
-        self._save(st)
-        rebooted = st.get("boot_id") not in (None, probe.boot_id(self.host))
+    def _restore_units(self, st: dict, rebooted: bool) -> dict[str, str]:
         results: dict[str, str] = {}
-
-        for t in st["toggles"]:
-            if t["state"] != "undone":  # pending or applied: reset either way
-                results[f"toggle:{t['kind']}"] = "ok" if self._undo_toggle(st, t) else "failed"
-
         for u in st["units"]:
             key = f"unit:{u['unit']}"
             try:
@@ -600,13 +361,28 @@ class Quiet:
             except Exception as e:  # noqa: BLE001 - one item never stops the rest
                 results[key] = f"error: {e!r}"
             self._save(st)
+        return results
+
+    def _restore_locked(self, st: dict, reason: str, waive: set[str] | None = None) -> bool:
+        waive = waive or set()
+        st["phase"] = "restoring"
+        self._event(st, "restore", reason=reason)
+        self._save(st)
+        rebooted = st.get("boot_id") not in (None, probe.boot_id(self.host))
+        results: dict[str, str] = {}
+
+        for t in st["toggles"]:
+            if t["state"] != "undone":  # pending or applied: reset either way
+                results[f"toggle:{t['kind']}"] = "ok" if self._undo_toggle(st, t) else "failed"
+
+        results.update(self._restore_units(st, rebooted))
 
         try:
-            results.update(self._restore_containers(st))
+            results.update(self.containers.restore(st))
         except Exception as e:  # noqa: BLE001
             results["containers"] = f"error: {e!r}"
 
-        results.update(self._restore_display(st["display"]))
+        results.update(self.display.restore(st["display"]))
 
         st["restore_results"] = results
         failed = {k: v for k, v in results.items()
@@ -618,13 +394,8 @@ class Quiet:
             self._save(st)
             self.log("restore incomplete: " + "; ".join(f"{k}: {v}" for k, v in failed.items()))
             return False
-        d = st["display"]
         if any(k.startswith("display") and not v.startswith("ok") for k, v in results.items()):
-            write_json_atomic(self.pending_path,
-                              {"brightness": d.get("brightness"), "volume": d.get("volume"),
-                               "muted": d.get("muted"), "session": st["owner"].get("session"),
-                               "since": utcnow(), "since_epoch": self.host.now()})
-            self.log("display left pending until a graphical session exists")
+            self.display.leave_pending(st["display"], st["owner"].get("session"))
         ensure_private_dir(self.history)
         st["phase"] = "restored"
         stamp = utcnow().replace(":", "").replace("+0000", "Z")
@@ -638,116 +409,19 @@ class Quiet:
         self.log("off: restored " + ", ".join(sorted(results)) if results else "off: restored")
         return True
 
-    def _restore_display(self, d: dict) -> dict[str, str]:
-        """Brightness and volume as recorded, through the current graphical session (the
-        recorded one may be gone after a reboot). Without one: pending."""
-        results: dict[str, str] = {}
-        try:
-            sess = probe.graphical_session(self.host)
-            if d.get("brightness") is not None:
-                if sess is None:
-                    results["display:brightness"] = "pending (no graphical session)"
-                elif self._set_brightness(d["brightness"], sess):
-                    results["display:brightness"] = "ok"
-                else:
-                    results["display:brightness"] = "SetBrightness refused"
-            if d.get("volume") is not None:
-                if self._set_volume(d["volume"], d.get("muted")):
-                    results["display:volume"] = "ok"
-                elif sess is None:
-                    results["display:volume"] = "pending (no graphical session)"
-                else:
-                    results["display:volume"] = "not applied (read back differs)"
-        except Exception as e:  # noqa: BLE001
-            results["display"] = f"error: {e!r}"
-        return results
-
-    PENDING_DISPLAY_MAX_S = 24 * 3600
-
+    # Display left pending ---------------------------------------------------------------------
     def display_pending(self) -> dict | None:
-        """Brightness and volume still to put back. After a day they are dropped (kept as a
-        note in the history): by then the owner has set the panel and sound themselves."""
-        d = read_json(self.pending_path, None)
-        if d is None:
-            return None
-        if self.host.now() - float(d.get("since_epoch") or 0) > self.PENDING_DISPLAY_MAX_S:
-            ensure_private_dir(self.history)
-            stamp = utcnow().replace(":", "").replace("+0000", "Z")
-            note = os.path.join(self.history, f"{stamp}-display-expired.json")
-            if not os.path.exists(note):
-                write_json_new(note, {**d, "dropped_at": utcnow(),
-                                      "note": "pending display older than 24 h; not applied"})
-            os.unlink(self.pending_path)
-            self.log("pending display older than 24 h dropped; see the history")
-            return None
-        return d
+        return self.display.pending()
 
     def apply_pending_display(self) -> bool:
         """True when nothing is pending (any more)."""
-        d = self.display_pending()
-        if d is None:
-            return True
-        res = self._restore_display(d)
-        if all(v.startswith("ok") for v in res.values()):
-            os.unlink(self.pending_path)
-            self.log("pending display restored")
-            return True
-        return False
-
-    def _restore_containers(self, st: dict) -> dict[str, str]:
-        results: dict[str, str] = {}
-        if not st["containers"]:
-            return results
-        cs = probe.containers(self.host, all_=True)
-        if cs is None:
-            return {f"container:{c['name']}": "docker unavailable" for c in st["containers"]}
-        by_id = {c["id"]: c for c in cs}
-        by_svc = {(c["project"], c["service"]): c for c in cs if c["project"]}
-        started: list[tuple[dict, str]] = []
-        for c in self.start_order(st["containers"]):
-            key = f"container:{c['name']}"
-            cur = by_id.get(c["id"])
-            cid = c["id"]
-            note = ""
-            if cur is None:
-                alt = by_svc.get((c["project"], c["service"]))
-                if alt is None:
-                    results[key] = "missing (id gone, no container for its compose service)"
-                    continue
-                cid, cur, note = alt["id"], alt, f" (replaced by {alt['id'][:12]})"
-            if not cur["running"]:
-                r = self.host.run(["docker", "start", cid], timeout=120)
-                if not r.ok:
-                    results[key] = f"start failed: {r.err.strip()[:200]}"
-                    continue
-            started.append((c, cid))
-            results[key] = "ok" + note
-        # Wait for each to be at least as healthy as when it was stopped.
-        deadline = self.host.monotonic() + self.prof["containers"]["health_wait_s"]
-        for c, cid in started:
-            key = f"container:{c['name']}"
-            while True:
-                cur = next((x for x in (probe.containers(self.host, all_=True) or [])
-                            if x["id"] == cid), None)
-                if cur is None or not cur["running"]:
-                    results[key] = "not running after start"
-                    break
-                if health_ok(c["health"], cur["health"]):
-                    break
-                if self.host.monotonic() >= deadline:
-                    # Not restored until it is as healthy as it was: the state stays
-                    # pending and a later `quiet off` checks again.
-                    results[key] = f"health {cur['health']}, was {c['health']}" + \
-                        results[key][2:]
-                    break
-                self.host.sleep(3)
-        return results
+        return self.display.apply_pending()
 
     # status ------------------------------------------------------------------------------------
     def status(self) -> dict:
         st = self.state()
         if st is None:
-            pend = self.display_pending()
+            pend = self.display.pending()
             return {"bench_mode": "off", **({"display_pending": pend} if pend else {})}
         alive = lease.owner_alive(self.host, st["owner"], st.get("boot_id"))
         return {"bench_mode": st["phase"], "owner": {k: v for k, v in st["owner"].items()

@@ -16,7 +16,7 @@ import re
 
 from . import probe
 from .hostio import Host
-from .quiet import Quiet, QuietError
+from .quiet import Quiet
 
 ZONE = re.compile(r"intel-rapl(:[0-9]+){1,2}")
 NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
@@ -34,11 +34,8 @@ def parse_rapl(text: str) -> dict:
 
 
 def read_cpu(q: Quiet) -> dict | None:
-    try:
-        r = q._helper("cpu-energy", timeout=10)
-    except QuietError:
-        return None
-    z = parse_rapl(r.out) if r.ok else {}
+    r = q.helper.cpu_energy()
+    z = parse_rapl(r.out) if r is not None and r.ok else {}
     return z or None
 
 
