@@ -291,7 +291,7 @@ def test_a_container_labelled_with_the_lease_is_its_own(m, prof, tmp_path, capsy
 
 
 @pytest.mark.parametrize("other", ["lease-other-0000", "ended"])
-def test_a_container_labelled_with_another_session_is_unknown(m, prof, tmp_path, capsys,
+def test_a_container_labelled_with_another_session_is_not_own(m, prof, tmp_path, capsys,
                                                               other):
     def body(out, seen):
         tok, s = out["token"], out["session"]
@@ -721,3 +721,17 @@ def test_after_a_reboot_restore_unloads_no_model(m, prof, tmp_path, capsys):
     with open(os.path.join(Q(m, prof).history, h[-1])) as f:
         results = json.load(f)["restore_results"]
     assert results["subject:ollama"] == "after reboot: not the lease's"
+
+
+@pytest.mark.parametrize("unknown", ["refuse", "stop"])
+def test_a_container_labelled_for_another_session_refuses_quiet_on(m, tmp_path, unknown):
+    from benchmark_ready.errors import QuietError
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), containers={"unknown": unknown})
+    labelled(m, "a7" * 32, "other-sessions", "lease-other-0000")
+    with pytest.raises(QuietError, match="other-sessions"):
+        Quiet(m, prof).on(lease.owner_for_unit("bench-lease-a.service", "tok", "lease-a"),
+                          lease_part={"session": "lease-a", "keep_projects_extra": []})
+    assert m.containers["a7" * 32]["running"]
+    assert not any(c[:2] == ["docker", "stop"] and c[-1] == "a7" * 32 for c in m.calls)
+    assert Quiet(m, prof).state() is None

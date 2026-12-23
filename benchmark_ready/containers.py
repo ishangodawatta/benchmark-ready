@@ -29,18 +29,20 @@ def classify(prof: dict, cs: list[dict], keep_extra=(),
     """Running containers by what bench mode does with them: own (labelled with
     `own_session`, the lease holding bench mode), keep (kept and live projects, and
     `keep_extra`, a lease's `--keep-project` names), ci, stop, unknown (in no profile
-    list). A container labelled with any other session, ended or not, is unknown."""
+    list), other_labelled (labelled with any other session, ended or not: another
+    benchmark's, which bench mode never stops and refuses to start beside)."""
     c = prof["containers"]
     keep = set(c["keep_projects"]) | set(prof["live"]["projects"]) | set(keep_extra)
-    out: dict[str, list[dict]] = {"own": [], "keep": [], "ci": [], "stop": [],
-                                  "unknown": []}
+    out: dict[str, list[dict]] = {"own": [], "other_labelled": [], "keep": [], "ci": [],
+                                  "stop": [], "unknown": []}
     for x in cs:
         if not x["running"]:
             continue
         p = x["project"]
         label = x.get("bench_session")
         if label is not None:
-            out["own" if own_session and label == own_session else "unknown"].append(x)
+            out["own" if own_session and label == own_session
+                else "other_labelled"].append(x)
         elif p in keep:
             out["keep"].append(x)
         elif p in c["ci_projects"]:

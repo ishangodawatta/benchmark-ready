@@ -117,6 +117,9 @@ class Quiet:
         if cs is None:
             raise QuietError("cannot list containers (docker unavailable)")
         cls = self._classify({"lease": lease_part}, cs)
+        if cls["other_labelled"]:  # whatever containers.unknown says: never stopped
+            raise QuietError("running containers labelled for another benchmark session: "
+                             + ", ".join(sorted(x["name"] for x in cls["other_labelled"])))
         if cls["unknown"] and self.prof["containers"]["unknown"] == "refuse":
             raise QuietError("running containers in no profile list: "
                              + ", ".join(sorted(x["name"] for x in cls["unknown"])))
@@ -296,7 +299,7 @@ class Quiet:
             if c["stopped"] and c["id"] in running_ids:
                 dev.append(f"container restarted: {c['name']}")
         cls = self._classify(st, cs)
-        for x in cls["unknown"] + cls["stop"] + cls["ci"]:
+        for x in cls["unknown"] + cls["stop"] + cls["ci"] + cls["other_labelled"]:
             if x["id"] not in {c["id"] for c in st["containers"]}:
                 dev.append(f"new container running: {x['name']}")
         for u in st["units"]:
