@@ -110,13 +110,14 @@ bench restore --token T                          # prepare and restore: manual u
 
 `--max` (1 s to 24 h) is always a hard cap. Above 2 hours it needs the owner's approval
 (item 5 under "Recommended practice on a shared machine"): without
-`--owner-approved "<who and when>"` the lease is refused with exit 3. The text is kept in the lease state and the private record. Only one lease starts
-at a time: the front end claims `leases/claim.json` with `O_EXCL` before it starts the
-unit, and the claim is released when the lease ends (one whose lease ended, or whose unit
-never started within 5 minutes, is stale and taken over). `--idle` applies to `with` too. `--wait-lease`
-waits for another lease or session to end instead of refusing. `--toggle` takes
-`gpu_clock_lock=MIN,MAX` (MHz; one value locks both), `cpu_turbo=on|off` or
-`swappiness=N` (0 to 100); toggles need the root helper and are restored per item.
+`--owner-approved "<who and when>"` the lease is refused with exit 3. The text is kept in
+the lease state and the private record. Only one lease starts at a time: the front end
+claims `leases/claim.json` with `O_EXCL` before it starts the unit, and the claim is
+released when the lease ends (one whose lease ended, or whose unit never started within 5
+minutes, is stale and taken over). `--idle` applies to `with` too. `--wait-lease` waits
+for another lease or session to end instead of refusing. `--toggle` takes
+`gpu_clock_lock=MIN,MAX` (MHz; one value locks both), `cpu_turbo=on|off` or `swappiness=N`
+(0 to 100); toggles need the root helper and are restored per item.
 
 Options of `with` and `prepare` that describe the benchmark (all optional; without them a
 lease behaves as before). They are checked before anything starts: a bad value exits 2,
@@ -183,10 +184,10 @@ while [ "$i" -lt 5 ]; do
   rc=0; "$BENCH" ready --token "$BENCH_TOKEN" --duration 120 >/dev/null || rc=$?
   case $rc in
     0) ;;
-    75) continue ;;                 # not yet: cooling down or waiting for the gate
+    75) sleep 30; continue ;;       # not yet: cooling down or waiting for the gate
     *) exit "$rc" ;;                # 4 needs a person, 5 lease lost
   esac
-  out=$("$BENCH" window open --token "$BENCH_TOKEN") || continue   # 75: a check failed
+  out=$("$BENCH" window open --token "$BENCH_TOKEN" --duration 120) || continue  # 75
   w=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["window"])')
   ./measure-once > "result-$i.json"
   if "$BENCH" window close --token "$BENCH_TOKEN" --window "$w" > "window-$i.json"; then
