@@ -795,3 +795,37 @@ def test_cannot_list_without_an_own_container_seen_does_not_hold(m, tmp_path, ca
         m.docker_fails = True
     out, seen = run_with(m, prof, tmp_path, capsys, body)
     assert Quiet(m, prof).state() is None and lease_rec(prof, out)["restored"] is True
+
+
+@pytest.mark.parametrize("started", ["before", "after"])
+def test_a_labelled_container_missed_at_window_open(m, prof, tmp_path, capsys, started):
+    """A labelled container the opening listing missed: if it was already running when
+    the window opened, its usage has no opening reading and is not counted as own."""
+    def body(out, seen):
+        tok = out["token"]
+        rc, o = bench(m, tmp_path, capsys, "window", "open", "--token", tok)
+        t_open = m.t
+        m.t += 60
+        cg = labelled(m, "d0" * 32, "own-missed", out["session"],
+                      started=t_open - 30 if started == "before" else t_open + 10)
+        m.add_proc(7701, "worker", 3000, cg)
+        m.add_cgroup_cpu(cg, 30.0)
+        seen["r"] = bench(m, tmp_path, capsys, "window", "close", "--token", tok,
+                          "--window", o["window"])
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    rc, r = seen["r"]
+    if started == "after":
+        assert rc == 0, r["reasons"]
+        assert r["counters"]["foreign_cpu_s"] == 0
+    else:
+        assert rc == 1
+        assert "own labelled container not measured at window open" in r["reasons"]
+        assert r["counters"]["foreign_cpu_s"] == 30.0, "its CPU is not hidden as own"
+
+
+def test_docker_start_times_parse_to_epoch_seconds():
+    from benchmark_ready import probe
+    assert probe.rfc3339_epoch("1970-01-01T00:00:10.500000000Z") == 10.5
+    assert probe.rfc3339_epoch("1970-01-01T01:00:10+01:00") == 10.0
+    assert probe.rfc3339_epoch("1970-01-01T00:00:10Z") == 10.0
+    assert probe.rfc3339_epoch("yesterday") is None and probe.rfc3339_epoch(None) is None

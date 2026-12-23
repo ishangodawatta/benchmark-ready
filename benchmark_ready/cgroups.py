@@ -68,6 +68,12 @@ def container_scope(cg: str) -> str | None:
     return None
 
 
+def scope_container_id(cg: str) -> str | None:
+    """The container id of a `docker-<id>.scope` cgroup."""
+    scope = container_scope(cg)
+    return scope.rsplit("/docker-", 1)[1][:-len(".scope")] if scope else None
+
+
 def labelled_cgroups(host: Host, session: str | None) -> set[str]:
     """The cgroups (systemd's `docker-<id>.scope`) of the running containers labelled with
     the lease's session: the benchmark's own."""

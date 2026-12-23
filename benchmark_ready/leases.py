@@ -856,6 +856,7 @@ def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
     tb, lb = probe.timers(host), cgroups.cgroup_cpu(host, live)
     win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live,
                  own_paths=own_paths).open()
+    opened_epoch = host.now()  # just after the opening counters
     cpu0 = supervise.own_cpu_s()
     unit = f"{leasefile.marker(prof, rec['session'])}-win-{wid}.service"
     r = supervise.launch_child(host, prof, rec, unit, "sampler",
@@ -867,7 +868,8 @@ def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
     e0 = energy.reading(host, q)
     t0 = host.monotonic()
     write_json_new(os.path.join(wdir, "open.json"), {
-        "window": wid, "opened_at": utcnow(), "t0": t0, "e0": e0, "live": live,
+        "window": wid, "opened_at": utcnow(), "opened_epoch": opened_epoch, "t0": t0,
+        "e0": e0, "live": live,
         "tb": tb, "lb": lb, "snapshot_before": snap, "sampler": unit if r.ok else None,
         "counters": _dump_window(win),
         **({"ollama_open": ollama_open} if allowed is not None else {})})
@@ -904,7 +906,17 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     labelled = cgroups.labelled_cgroups(host, rec["session"])
     if labelled:
         q.note_labelled_seen(q.state(), rec["session"])
-    win.adopt(labelled)
+    # A container with no opening reading is own only if it started within the window;
+    # one already running at the open, missed by its listing, would bring its whole
+    # lifetime's CPU. Its start time is read here, after the closing counters too.
+    unmeasured = set()
+    for cg in labelled - set(win.own0):
+        cid = cgroups.scope_container_id(cg)
+        started = probe.container_started_at(host, cid) if cid else None
+        if started is None or o.get("opened_epoch") is None or \
+                started <= float(o["opened_epoch"]):
+            unmeasured.add(cg)
+    win.adopt(labelled - unmeasured)
     if o.get("sampler"):
         host.run(["systemctl", "--user", "stop", o["sampler"]], timeout=60)
     la, ta = cgroups.cgroup_cpu(host, o["live"]), probe.timers(host)
@@ -925,6 +937,8 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
                     ollama_before=o.get("ollama_open"))
     if not o.get("sampler"):
         reasons.append("window sampler did not start (no GPU samples)")
+    if unmeasured:
+        reasons.append("own labelled container not measured at window open")
     clean = not reasons
     out = {"window": wid, "session": rec["session"],
            "verdict": "clean" if clean else "contaminated", "clean": clean,
