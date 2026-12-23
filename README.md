@@ -198,7 +198,7 @@ commands keep their earlier exit codes.
 | `quiet off [--token T] [--session S] [--force] [--waive NAME...] [--reason R]` | Restore. Needs the token, a provably dead owner or `--force` (never on another live session). `--session S` ends lease S and is accepted only from inside that lease's own units (its ExecStopPost), so another agent cannot end a lease by mistake; from anywhere else use the token or `restore` | 0 restored; 1 incomplete; 3 refused |
 | `quiet status`, `quiet reconcile [--token T]` | State and deviations; bring drifted items back | 0 |
 | `quiet check` | Deviations from the recorded quiet state | 0 none; 1 some |
-| `baseline [--seconds N]` | Idle baseline (at least 600 s; see thermal below) | 0 valid; 1 invalid; 2 bench mode off |
+| `baseline [--seconds N]` | Idle baseline (see thermal below). `--seconds` lengthens it: in mode `fixed` the whole measurement (at least `thermal.baseline_min_s`, 600 s), in mode `settle` the reference after settling (at least `thermal.reference_s`) | 0 valid; 1 invalid; 2 bench mode off |
 | `cooldown` | Wait until cool against the baseline; fails closed on missing sensors | 0 cool; 1 not; 2 no usable baseline |
 | `gate [--token T] [--session S] [--duration S] [--vram-ref MIB] [--wait S]` | Quiet-state check | 0 pass; 75 wait; 2 abort |
 | `run PLAN [--follow]`, `resume SESSION [--follow]` | Deprecated (use `with`). Start or resume a session under systemd (below); prints the session, folder and unit | 0 started; 1 not started (bench mode on, no such session, bad plan); with `--follow`, 130 when stopped by Ctrl-C or a closed terminal |
@@ -340,6 +340,26 @@ Modules of the `benchmark_ready` package, by what they own:
   "warmer". Each baseline's provenance (session and time) is in the journal, in every
   iteration's `result.json` and in both summaries; a baseline from another session blocks
   publishing.
+  `thermal.baseline_mode` chooses how a baseline is measured. `fixed` (the default):
+  `baseline_min_s` (at least 600 s) of samples, valid when the last two thirds are flat
+  (Theil-Sen slope of CPU package and GPU within `baseline_slope_max`), the last sixth sits
+  with the rest (`baseline_step_max_c`, widened to three standard errors) and no sample is
+  missing. `settle`: sample until the slopes over the last `settle_window_s` (120 s) are
+  within `baseline_slope_max` for `settle_consecutive` (3) checks in a row, with no sample
+  missing in the window, then take `reference_s` (60 s) of samples; the baseline is the
+  reference's median. The reference is invalid if a sample is missing or its level sits
+  off the settle window's (the same step test); its 60 s are too short for a slope test.
+  A sensor missing for `missing_max_s` ends it invalid at once, and so does not settling
+  within `settle_max_s` (1800 s). Between samples, a process that is not the benchmark's
+  own (its units and labelled containers; live services excluded; kernel threads judged,
+  as in the gate) using more than `settle_proc_cpu_pct_max` (5%, the default of
+  `gate.max_proc_cpu_pct`) of one core starts settling again from scratch, also during
+  the reference. On a quiet machine the first reference ends about 3-4 minutes after the
+  start (120 + 10 s to settle, then 60 s). The baseline record adds `mode`, `settle_s`,
+  `restarts` (time and reason), `reference` (start, end, span, samples) and
+  `foreign_top`, the five foreign processes with the most CPU over the whole measurement
+  (comm, pid, kind, CPU-s, highest % of a core; never a command line or path). Only
+  `mode` reaches the public record.
 - **energy**: CPU package energy (RAPL, through the root helper's read-only `cpu-energy`
   verb, as the counters are root-only) and GPU energy (NVML total energy, where `nvidia-smi
   --query-gpu=total_energy_consumption` exists), read at the start and end of each measured
@@ -418,9 +438,10 @@ The design behind `with` (and `prepare`), for anyone changing it.
 - **Baselines.** A lease uses only baselines it measured itself (in its folder), replaces
   one past `thermal.baseline_max_age_s`, and never adopts one warmer than its first by more
   than `thermal.margin_c`: that is measured again after `thermal.warmer_retry_s`, for up
-  to `thermal.warmer_max_s`, after which `ready` exits 4. A re-baseline takes over ten
-  minutes, so `ready` runs it as a unit under the lease (`lease-baseline`) and returns 75
-  meanwhile. A cool-down that has lasted `thermal.timeout_s` over several `ready` calls
+  to `thermal.warmer_max_s`, after which `ready` exits 4. A re-baseline takes minutes
+  (over ten in mode `fixed`; in mode `settle` about three on a quiet machine, up to
+  `thermal.settle_max_s` plus `thermal.reference_s`), so `ready` runs it as a unit under
+  the lease (`lease-baseline`) and returns 75 meanwhile. A cool-down that has lasted `thermal.timeout_s` over several `ready` calls
   re-baselines, as in a session.
 - **Windows.** `window open` and `window close` use the session's `Window`, sampler,
   energy reading and `judge` unchanged, in the same order (timers, live-service CPU,
