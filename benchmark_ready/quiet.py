@@ -77,7 +77,7 @@ class Quiet:
     def lease_part(st: dict | None) -> dict:
         """What a lease added to bench mode (`lease` in the state; empty otherwise): its
         session (containers labelled with it are its own), `keep_projects_extra`
-        (`--keep-project`)."""
+        (`--keep-project`) and `subject` (`--subject ollama`: unit, url, models)."""
         return (st or {}).get("lease") or {}
 
     def _classify(self, st: dict | None, cs: list[dict]) -> dict[str, list[dict]]:
@@ -411,6 +411,10 @@ class Quiet:
                 results.update(self.containers.remove_labelled(st, part["session"]))
             except Exception as e:  # noqa: BLE001 - one item never stops the rest
                 results["labelled-containers"] = f"error: {e!r}"
+        sub = part.get("subject") or {}
+        if sub.get("kind") == "ollama":
+            results.update(self._unload_ollama(st, sub))
+        if part:
             self.last_restore = st.get("lease_restore") or {}
 
         for t in st["toggles"]:
@@ -427,8 +431,10 @@ class Quiet:
         results.update(self.display.restore(st["display"]))
 
         st["restore_results"] = results
+        # A display left pending, or a subject's model left loaded, does not hold bench mode
+        # (both are recorded; the next lease's gate waits for a loaded model).
         failed = {k: v for k, v in results.items()
-                  if not v.startswith("ok") and not k.startswith("display")
+                  if not v.startswith("ok") and not k.startswith(("display", "subject"))
                   and k.split(":", 1)[-1] not in waive}
         st["restored_at"] = utcnow()
         if failed:
@@ -450,6 +456,33 @@ class Quiet:
         os.unlink(self.state_path)
         self.log("off: restored " + ", ".join(sorted(results)) if results else "off: restored")
         return True
+
+    def _unload_ollama(self, st: dict, sub: dict) -> dict[str, str]:
+        """Unload the lease's declared Ollama models that are loaded now, and only those:
+        never an undeclared model, never a restart of the service or a change to its
+        environment. Each is recorded before Ollama is asked."""
+        url = sub.get("url") or self.prof["live"]["ollama_url"]
+        loaded = probe.ollama_loaded(self.host, url)
+        if loaded is None:
+            return {"subject:ollama": "not asked: Ollama cannot be reached"}
+        declared = {probe.ollama_model(n) for n in sub.get("models") or []}
+        done = st.setdefault("lease_restore", {}).setdefault("ollama_unloaded", [])
+        results: dict[str, str] = {}
+        for name in loaded:
+            if probe.ollama_model(name) not in declared:
+                continue
+            item = {"model": name, "unloaded": False, "at": utcnow()}
+            done.append(item)
+            self._save(st)
+            try:
+                probe.ollama_unload(self.host, url, name)
+                item["unloaded"] = True
+                results[f"subject:ollama:{name}"] = "ok (unloaded)"
+            except Exception as e:  # noqa: BLE001 - recorded; one item never stops the rest
+                item["error"] = repr(e)[:200]
+                results[f"subject:ollama:{name}"] = f"unload failed: {e!r}"[:200]
+            self._save(st)
+        return results
 
     def lease_restore(self, session: str) -> dict | None:
         """What restore removed for the lease `session`: from this object's last restore,

@@ -174,6 +174,12 @@ def _lease_opts(p: argparse.ArgumentParser) -> None:
     p.add_argument("--harness", metavar="DIR",
                    help="the caller's git repository: its commit and dirty state are "
                    "recorded, and a dirty tree makes the run not publishable")
+    p.add_argument("--subject", choices=["ollama"],
+                   help="what the lease measures: `ollama` makes the profile's live Ollama "
+                   "the subject (its CPU and GPU count as the benchmark's own)")
+    p.add_argument("--ollama-model", action="append", default=[], metavar="NAME",
+                   help="with --subject ollama: a model the benchmark loads (repeatable); "
+                   "restore unloads these, and only these")
 
 
 LEASE_CMDS = ("with", "prepare", "restore", "ready", "window", "exec", "record", "status",
@@ -377,7 +383,8 @@ def _lease_cmd(host, prof, args, out) -> int:
                                        wait_lease_s=wait_s, follow=args.follow,
                                        cwd=os.getcwd(), owner_approved=args.owner_approved,
                                        keep_projects=args.keep_project,
-                                       harness=args.harness, log=_log)
+                                       harness=args.harness, subject=args.subject,
+                                       ollama_models=args.ollama_model, log=_log)
             else:
                 if args.owner_pid is None and idle_s is None:
                     return usage("prepare needs --owner-pid PID or --idle DUR (an owner)")
@@ -386,7 +393,8 @@ def _lease_cmd(host, prof, args, out) -> int:
                                        toggles=toggles, wait_lease_s=wait_s,
                                        cwd=os.getcwd(), owner_approved=args.owner_approved,
                                        keep_projects=args.keep_project,
-                                       harness=args.harness, log=_log)
+                                       harness=args.harness, subject=args.subject,
+                                       ollama_models=args.ollama_model, log=_log)
         elif args.cmd == "restore":
             rc, res = leases.restore(host, prof, args.token, log=_log)
         elif args.cmd == "ready":

@@ -398,3 +398,176 @@ def test_a_benchmark_process_in_the_leases_own_container_is_not_another_benchmar
     out, seen = run_with(m, prof, tmp_path, capsys, body)
     assert seen["own"] == []
     assert seen["other"] == ["other benchmark process: llama-bench (7402)"]
+
+
+# --subject ollama ------------------------------------------------------------------------------
+OLLAMA = ("--subject", "ollama", "--ollama-model", "m1", "--ollama-model", "m2:7b")
+OLLAMA_CG = "/system.slice/ollama.service"
+
+
+@pytest.mark.parametrize("extra", [
+    ["--ollama-model", "m1"],  # only with --subject ollama
+    ["--subject", "ollama"],  # declares no model
+    ["--subject", "other", "--ollama-model", "m1"],
+])
+def test_subject_usage_errors(m, prof, tmp_path, capsys, extra):
+    for argv in (["with", "--max", "1h", *extra, "--", "x"],
+                 ["prepare", "--max", "1h", "--idle", "10m", *extra]):
+        if "other" in extra:
+            with pytest.raises(SystemExit):
+                bench(m, tmp_path, capsys, *argv)
+            continue
+        rc, out = bench(m, tmp_path, capsys, *argv)
+        assert rc == 2 and "error" in out, out
+    assert not m.started_units and not leasefile.all_leases(prof)
+
+
+@pytest.mark.parametrize("key", ["ollama_url", "ollama_unit"])
+def test_subject_ollama_needs_the_profiles_ollama(m, tmp_path, capsys, key):
+    from fakes import make_profile
+    make_profile(str(tmp_path), live={key: ""})
+    rc, out = start_with(m, tmp_path, capsys, *OLLAMA)
+    assert rc == 2 and key in out["error"]
+    assert not m.started_units
+
+
+def test_prepare_still_needs_ollama_with_nothing_loaded(m, prof, tmp_path, capsys):
+    m.ollama = ["m1:latest"]
+    rc, out = start_with(m, tmp_path, capsys, *OLLAMA)
+    assert rc == 0
+    assert lease_rec(prof, out)["subject"] == {
+        "kind": "ollama", "models": ["m1", "m2:7b"], "unit": "ollama.service",
+        "url": "http://fake:11434"}
+    m.spawn_hook = lambda argv, env: 0
+    assert unit_main(m, prof, tmp_path, out) == leases.NOT_YET
+    assert "Ollama has models loaded" in lease_rec(prof, out)["end_reason"]
+
+
+def test_declared_models_are_allowed_inside_the_lease(m, prof, tmp_path, capsys):
+    def body(out, seen):
+        tok = out["token"]
+        m.ollama = ["m1:latest", "m2:7b"]
+        seen["ready"] = bench(m, tmp_path, capsys, "ready", "--token", tok, "--duration", "60")
+
+        def serving():  # Ollama is the subject: its CPU and GPU are the benchmark's
+            m.add_proc(7501, "ollama", 3000, OLLAMA_CG + "/runner")
+            m.add_cgroup_cpu(OLLAMA_CG, 30.0)
+            m.gpu_apps = [(7501, "ollama", 4000)]
+        seen["clean"] = window(m, tmp_path, capsys, tok, serving)
+        m.gpu_apps = []
+        m.ollama = ["m1:latest", "other:latest"]
+        seen["ready_other"] = bench(m, tmp_path, capsys, "ready", "--token", tok,
+                                    "--duration", "60")
+        seen["at_open"] = window(m, tmp_path, capsys, tok)
+
+        def load_other():
+            m.ollama = ["m1:latest", "other:latest"]
+        m.ollama = ["m1:latest"]
+        seen["at_close"] = window(m, tmp_path, capsys, tok, load_other)
+    out, seen = run_with(m, prof, tmp_path, capsys, body, *OLLAMA)
+    assert seen["ready"][0] == 0, seen["ready"][1]
+    rc, r = seen["clean"]
+    assert rc == 0, r["reasons"]
+    assert r["ollama"] == {"open": ["m1:latest", "m2:7b"], "close": ["m1:latest", "m2:7b"]}
+    assert OLLAMA_CG in r["counters"]["own_cgroups"]
+    assert r["counters"]["foreign_cpu_s"] == 0 and "ollama.service" not in r["live_cpu_s"]
+    rc, r = seen["ready_other"]
+    assert rc == 75 and any("other:latest" in x for x in r["reasons"]), r
+    rc, r = seen["at_open"]
+    assert rc == 1 and r["ollama"]["open"] == ["m1:latest", "other:latest"]
+    assert any("other:latest" in x and "open" in x for x in r["reasons"]), r["reasons"]
+    rc, r = seen["at_close"]
+    assert rc == 1 and r["ollama"] == {"open": ["m1:latest"],
+                                       "close": ["m1:latest", "other:latest"]}
+    assert any("other:latest" in x and "close" in x for x in r["reasons"]), r["reasons"]
+    assert not any("open" in x and "other" in x for x in r["reasons"])
+
+
+def test_without_a_subject_ollama_is_a_live_service_as_before(m, prof, tmp_path, capsys):
+    def body(out, seen):
+        def serving():
+            m.add_proc(7501, "ollama", 3000, OLLAMA_CG + "/runner")
+            m.add_cgroup_cpu(OLLAMA_CG, 30.0)
+            m.ollama = ["m1:latest"]
+        seen["w"] = window(m, tmp_path, capsys, out["token"], serving)
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    rc, r = seen["w"]
+    assert rc == 1 and "ollama" not in r
+    assert any("live service ollama.service used 30.00" in x for x in r["reasons"])
+    assert any("Ollama loaded a model" in x for x in r["reasons"])
+    assert not m.ollama_posts, "without a subject nothing is unloaded"
+
+
+def test_restore_unloads_only_declared_loaded_models(m, prof, tmp_path, capsys):
+    def body(out, seen):
+        m.ollama = ["m1:latest", "other:latest", "m2:7b"]
+    out, seen = run_with(m, prof, tmp_path, capsys, body, *OLLAMA)
+    assert seen["rc"] == 0 and Quiet(m, prof).state() is None
+    assert m.ollama_posts == [("/api/generate", {"model": "m1:latest", "keep_alive": 0}),
+                              ("/api/generate", {"model": "m2:7b", "keep_alive": 0})]
+    assert m.ollama == ["other:latest"], "an undeclared model is never unloaded"
+    touched = [c for c in m.calls if "ollama.service" in c and c[0] == "systemctl"
+               and not {"show"} & set(c)]
+    assert touched == [], "ollama.service is never restarted, stopped or reconfigured"
+    r = record_of(prof, out, "restore")
+    assert r["private"]["ollama_unloaded"] == ["m1:latest", "m2:7b"]
+    assert r["private"]["subject"] == {"kind": "ollama", "models": ["m1", "m2:7b"],
+                                       "unit": "ollama.service"}
+    assert r["public"]["bench_mode"]["subject"] == {"kind": "ollama", "models": 2,
+                                                    "unloaded": 2}
+
+
+def test_an_unload_that_fails_is_recorded_and_does_not_hold_bench_mode(m, prof, tmp_path,
+                                                                       capsys):
+    def body(out, seen):
+        m.ollama = ["m1:latest"]
+        m.ollama_unload_fails.add("m1:latest")
+    out, seen = run_with(m, prof, tmp_path, capsys, body, *OLLAMA)
+    assert Quiet(m, prof).state() is None
+    hist = Quiet(m, prof).lease_restore(out["session"])
+    assert hist["ollama_unloaded"] == [{"model": "m1:latest", "unloaded": False,
+                                        "at": hist["ollama_unloaded"][0]["at"],
+                                        "error": hist["ollama_unloaded"][0]["error"]}]
+    assert record_of(prof, out, "restore")["private"]["ollama_unloaded"] == []
+
+
+@pytest.mark.parametrize("path", ["deadman", "recover", "exec-stop-post"])
+def test_every_restore_path_unloads_the_declared_models(m, prof, tmp_path, capsys,
+                                                         monkeypatch, path):
+    rc, out = start_with(m, tmp_path, capsys, *OLLAMA)
+    rec = lease_rec(prof, out)
+    Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]),
+                      lease_part=leases.quiet_lease(rec))
+    m.ollama = ["m2:7b", "other:latest"]
+    if path == "deadman":
+        m.units[out["unit"]]["active"] = False  # killed whole
+        rc, _ = bench(m, tmp_path, capsys, "deadman-manual", "--session", out["session"],
+                      "--deadline", str(int(rec["deadline"])))
+    elif path == "recover":
+        m.units[out["unit"]]["active"] = False  # rebooted
+        rc, _ = bench(m, tmp_path, capsys, "recover")
+    else:
+        m.write("/proc/self/cgroup", "0::/user.slice/user-1000.slice/user@1000.service/"
+                f"app.slice/{out['unit']}\n")
+        with monkeypatch.context() as mp:
+            mp.setattr("benchmark_ready.profile.load", lambda p: prof)
+            rc, _ = bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
+                          "--reason", "stop-post")
+    assert rc == 0 and Quiet(m, prof).state() is None
+    assert m.ollama == ["other:latest"]
+    assert record_of(prof, out, "restore")["private"]["ollama_unloaded"] == ["m2:7b"]
+
+
+def test_the_subject_survives_into_the_quiet_state(m, prof, tmp_path, capsys):
+    def body(out, seen):
+        seen["st"] = Quiet(m, prof).state()["lease"]
+    out, seen = run_with(m, prof, tmp_path, capsys, body, *OLLAMA)
+    assert seen["st"]["subject"] == {"kind": "ollama", "models": ["m1", "m2:7b"],
+                                     "unit": "ollama.service", "url": "http://fake:11434"}
+
+
+def test_model_names_match_with_the_default_tag():
+    from benchmark_ready import probe
+    assert probe.ollama_model("m1") == probe.ollama_model("m1:latest") == "m1:latest"
+    assert probe.ollama_model("m2:7b") == "m2:7b"
+    assert probe.ollama_model("host:5000/ns/m3") == "host:5000/ns/m3:latest"

@@ -96,6 +96,9 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
     caller_now = identity.git_revision(host, caller_dir) if caller_dir else None
     removed = [c.get("name") or c.get("id")
                for c in (restore or {}).get("containers_removed") or [] if c.get("removed")]
+    unloaded = [x.get("model") for x in (restore or {}).get("ollama_unloaded") or []
+                if x.get("unloaded")]
+    subject = (lease or {}).get("subject")
     public = {
         "gpu": {
             "name": g.get("name"), "vbios": g.get("vbios_version"),
@@ -145,6 +148,10 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
             "kept_projects_extra": len((lease or {}).get("keep_projects") or []),
             # Containers labelled with the lease's session, removed by its restore.
             "labelled_containers_removed": len(removed),
+            # `--subject`: what the lease measured; model names and the unit are private.
+            "subject": None if not subject else {
+                "kind": subject.get("kind"), "models": len(subject.get("models") or []),
+                "unloaded": len(unloaded)},
         },
         "baseline": None if not baseline else {
             k: baseline.get(k) for k in ("cpu", "gpu", "fan", "at", "session")},
@@ -170,6 +177,9 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
         "kept_projects_extra": list((lease or {}).get("keep_projects") or []),
         "harness_dir": caller_dir,
         "labelled_containers_removed": removed,
+        "subject": None if not subject else {k: subject.get(k)
+                                             for k in ("kind", "models", "unit")},
+        "ollama_unloaded": unloaded,
     }
     why = publish_blockers(public["harness"], caller, caller_now)
     return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),

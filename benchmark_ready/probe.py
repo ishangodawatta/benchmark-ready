@@ -376,6 +376,18 @@ def timers(host: Host) -> list[dict] | None:
 
 
 # Ollama -----------------------------------------------------------------------------------
+def ollama_model(name: str) -> str:
+    """A model name as Ollama reports it: the tag defaults to `latest` (`m1` is
+    `m1:latest`; a registry port is not a tag)."""
+    return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
+
+
+def ollama_unload(host: Host, url: str, name: str) -> None:
+    """Ask Ollama to unload one model now (`keep_alive: 0`); raises on failure."""
+    host.http_json(url.rstrip("/") + "/api/generate", timeout=60,
+                   body={"model": name, "keep_alive": 0})
+
+
 def ollama_loaded(host: Host, url: str) -> list[str] | None:
     """Names of models resident in Ollama; None if it cannot be asked."""
     if not url:

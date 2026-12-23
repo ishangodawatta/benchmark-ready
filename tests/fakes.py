@@ -25,6 +25,8 @@ class FakeMachine(Host):
         self.gpu_ok = True
         self.gpu_apps: list[tuple[int, str, int]] = []
         self.ollama: list[str] | None = []
+        self.ollama_posts: list[tuple[str, dict]] = []  # (path, body) of every POST
+        self.ollama_unload_fails: set[str] = set()
         self.volume = {"volume": 0.4, "muted": False}
         self.brightness_ok = True
         self.volume_ignores = 0
@@ -187,6 +189,13 @@ class FakeMachine(Host):
             return {"models": [{"name": n} for n in self.ollama]}
         if url.endswith("/api/version"):
             return {"version": "0.0-fake"}
+        if url.endswith("/api/generate") and body is not None:
+            self.ollama_posts.append(("/api/generate", dict(body)))
+            if self.ollama is None or body.get("model") in self.ollama_unload_fails:
+                raise OSError("unload failed")
+            if body.get("keep_alive") == 0 and body.get("model") in self.ollama:
+                self.ollama.remove(body["model"])
+            return {"model": body.get("model"), "done": True, "done_reason": "unload"}
         raise OSError(url)
 
     # Containers -----------------------------------------------------------------------------

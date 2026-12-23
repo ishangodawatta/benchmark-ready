@@ -48,6 +48,14 @@ def live_cgroups(host: Host, prof: dict) -> dict[str, str | None]:
     return out
 
 
+def cgroup_of_unit(host: Host, prof: dict, unit: str) -> str | None:
+    """A unit's cgroup: as a system unit unless the profile lists it under
+    live.user_units; the other kind if that finds none."""
+    user = unit in prof["live"]["user_units"]
+    return probe.unit_cgroup(host, unit, user=user) or \
+        probe.unit_cgroup(host, unit, user=not user)
+
+
 def labelled_cgroups(host: Host, session: str | None) -> set[str]:
     """The cgroups (systemd's `docker-<id>.scope`) of the running containers labelled with
     the lease's session: the benchmark's own."""

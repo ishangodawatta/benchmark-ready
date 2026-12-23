@@ -18,11 +18,15 @@ from .supervise import deadman_cpu_s
 def judge(prof: dict, live_before: dict, live_after: dict, drift: list[str],
           timers_before: list | None, timers_after: list | None,
           ollama_after: list | None, foreign_gpu: list[str],
-          window: dict | None = None) -> list[str]:
+          window: dict | None = None, ollama_allowed=None,
+          ollama_before: list | None = None) -> list[str]:
     """Pure: why a measured iteration is not clean (empty list = clean).
 
     `window` describes the measured window: `activity` (cgroups.cpu_activity with new
-    processes counted), `swap_pages`, `disk_bytes` and `throttle` (NVML reasons seen)."""
+    processes counted), `swap_pages`, `disk_bytes` and `throttle` (NVML reasons seen).
+    With `ollama_allowed` (a lease whose subject is Ollama: its declared models), those
+    models may be loaded; any other one loaded at the window's open (`ollama_before`) or
+    close (`ollama_after`), or an Ollama that cannot be asked, contaminates it."""
     c = prof["contamination"]
     ollama_unit = prof["live"]["ollama_unit"]
     reasons = []
@@ -69,8 +73,18 @@ def judge(prof: dict, live_before: dict, live_after: dict, drift: list[str],
             reasons.append(f"live service {k} restarted during the run")
         elif a - b > limit:
             reasons.append(f"live service {k} used {a - b:.2f} CPU-s (limit {limit})")
-    if ollama_after:
-        reasons.append(f"Ollama loaded a model during the run: {ollama_after}")
+    if ollama_allowed is None:
+        if ollama_after:
+            reasons.append(f"Ollama loaded a model during the run: {ollama_after}")
+    else:
+        allowed = {probe.ollama_model(n) for n in ollama_allowed}
+        for when, seen in (("open", ollama_before), ("close", ollama_after)):
+            if seen is None:
+                reasons.append(f"Ollama could not be asked what is loaded at window {when}")
+                continue
+            extra = sorted(n for n in seen if probe.ollama_model(n) not in allowed)
+            if extra:
+                reasons.append(f"undeclared Ollama model loaded at window {when}: {extra}")
     reasons += [f"quiet state drifted: {d}" for d in drift]
     if timers_before is None or timers_after is None:
         reasons.append("timers unreadable")

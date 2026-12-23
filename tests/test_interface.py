@@ -28,9 +28,10 @@ COMMANDS = {
     "swap-reset": set(),
     # Leases: the main interface.
     "with": {"--max", "--idle", "--wait-lease", "--toggle", "--follow", "--owner-approved",
-             "--keep-project", "--harness", "command"},
+             "--keep-project", "--harness", "--subject", "--ollama-model", "command"},
     "prepare": {"--max", "--idle", "--wait-lease", "--toggle", "--owner-pid",
-                "--owner-approved", "--keep-project", "--harness"},
+                "--owner-approved", "--keep-project", "--harness", "--subject",
+                "--ollama-model"},
     "restore": {"--token"},
     "ready": {"--token", "--duration", "--wait", "--swap-reset-above"},
     "window": {"action", "--token", "--window", "--duration"},
