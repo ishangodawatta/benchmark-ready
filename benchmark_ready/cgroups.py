@@ -22,10 +22,10 @@ def is_own_cgroup(marker: str | None, cg: str) -> bool:
 
 
 def self_is_own(host, marker: str | None) -> bool:
-    """Whether this process runs in one of the session's own units (its first cgroup line,
-    as cgroup v2 gives it); False when the cgroup cannot be read."""
-    text = (host.read("/proc/self/cgroup") or "").strip()
-    cg = text.splitlines()[0].split("::")[-1] if text else ""
+    """Whether this process runs in one of the session's own units (its cgroup v2 line,
+    `0::`, also on a hybrid system); False when the cgroup cannot be read."""
+    lines = (host.read("/proc/self/cgroup") or "").splitlines()
+    cg = next((x[3:] for x in lines if x.startswith("0::")), "")
     return bool(cg) and is_own_cgroup(marker, cg)
 
 

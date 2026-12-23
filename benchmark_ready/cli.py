@@ -53,7 +53,7 @@ def build() -> argparse.ArgumentParser:
     q.add_argument("action", choices=["on", "off", "status", "check", "reconcile"])
     q.add_argument("--token", help="the session's lease token")
     q.add_argument("--session", help="off: a lease's session (its token is read from the "
-                   "lease folder)")
+                   "lease folder); accepted only from inside that lease's own units")
     q.add_argument("--owner-pid", type=int,
                    help="manual on: the process that owns bench mode (default: parent)")
     q.add_argument("--force", action="store_true", help="off: end another owner's bench mode")
@@ -302,7 +302,8 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
             leasefile.load(prof, args.session) if args.session else None
         if args.session and not args.token:
             # The session is not a secret (unit names carry it), so it is taken only from
-            # the lease's own units (its ExecStopPost): anyone else needs the token.
+            # the lease's own units (its ExecStopPost). A guard against mistakes, not a
+            # security boundary: a same-user process can name a unit under the marker.
             if not cgroups.self_is_own(host, leasefile.marker(prof, args.session)):
                 _log("quiet off --session is only for the lease's own units; "
                      "use --token, or bench restore")

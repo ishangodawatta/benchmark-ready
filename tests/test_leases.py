@@ -267,13 +267,15 @@ def test_exec_stop_post_after_a_normal_end_keeps_the_restore_record(m, prof, tmp
 
 
 def in_lease_unit(m, out):
-    """Run what follows as the lease unit's ExecStopPost does: inside the unit's cgroup."""
-    m.write("/proc/self/cgroup", "0::/user.slice/user-1000.slice/user@1000.service/"
-            f"app.slice/{out['unit']}\n")
+    """Run what follows as the lease unit's ExecStopPost does: inside the unit's cgroup
+    (after a v1 controller line, as on a hybrid system)."""
+    m.write("/proc/self/cgroup", "12:freezer:/\n0::/user.slice/user-1000.slice/"
+            f"user@1000.service/app.slice/{out['unit']}\n")
 
 
 @pytest.mark.parametrize("cgroup", [
     None,
+    "12:freezer:/\n0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope\n",
     "0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-1.scope\n",
     "0::/user.slice/user-1000.slice/user@1000.service/app.slice/bench-other.service\n",
 ])
