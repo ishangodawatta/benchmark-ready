@@ -413,7 +413,9 @@ class Quiet:
                 results["labelled-containers"] = f"error: {e!r}"
         sub = part.get("subject") or {}
         if sub.get("kind") == "ollama":
-            results.update(self._unload_ollama(st, sub))
+            # After a reboot no loaded model can be the lease's: leave Ollama alone.
+            results.update({"subject:ollama": "after reboot: not the lease's"} if rebooted
+                           else self._unload_ollama(st, sub))
         if part:
             self.last_restore = st.get("lease_restore") or {}
 

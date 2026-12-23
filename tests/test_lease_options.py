@@ -702,3 +702,22 @@ def test_window_close_lists_labelled_containers_after_the_closing_counters(
     rc, r = seen["late"]
     assert rc == 0, r["reasons"]
     assert r["counters"]["foreign_cpu_s"] == 0
+
+
+def test_after_a_reboot_restore_unloads_no_model(m, prof, tmp_path, capsys):
+    rc, out = start_with(m, tmp_path, capsys, *OLLAMA)
+    rec = lease_rec(prof, out)
+    Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]),
+                      lease_part=leases.quiet_lease(rec))
+    m.write("/proc/sys/kernel/random/boot_id", "boot-bbbb\n")
+    m.units[out["unit"]]["active"] = False
+    m.ollama = ["m1:latest"]  # loaded since the reboot: not the lease's
+    assert bench(m, tmp_path, capsys, "recover")[0] == 0
+    assert m.ollama_posts == [] and m.ollama == ["m1:latest"]
+    hist = Quiet(m, prof).lease_restore(out["session"])
+    assert hist.get("ollama_unloaded") in (None, [])
+    from benchmark_ready.quiet import Quiet as Q
+    h = [x for x in os.listdir(Q(m, prof).history) if out["session"] in x]
+    with open(os.path.join(Q(m, prof).history, h[-1])) as f:
+        results = json.load(f)["restore_results"]
+    assert results["subject:ollama"] == "after reboot: not the lease's"
