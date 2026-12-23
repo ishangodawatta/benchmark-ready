@@ -5,6 +5,9 @@ What the tools do, setup, the interface, the module map and tests are in
 [benchmark_ready/profile.py](benchmark_ready/profile.py). This file adds only what an agent
 changing the code needs to know.
 
+How to set the tools up for each kind of benchmark is in
+[docs/workloads.md](docs/workloads.md); keep it in step with the commands it describes.
+
 ## Scope
 
 These tools serve every project that benchmarks on the machine, not one product. Keep the
@@ -16,9 +19,9 @@ modules are not an interface; move code between them freely, but keep `bench.py`
 top and the hidden `drive`, `deadman`, `deadman-manual`, `lease-run`, `lease-baseline`,
 `lease-sample` and `lease-exec` subcommands, which armed systemd units call by path.
 `bench with` and the lease token commands are the main interface; plans, sessions and
-workloads are deprecated but must keep working. The rules every user follows before
-touching the GPU are in README.md ("Rules for every user"); follow them when running
-anything here on a real machine.
+workloads are deprecated but must keep working. The practice every user follows before
+touching the GPU is in README.md ("Recommended practice on a shared machine"); follow it
+when running anything here on a real machine.
 
 ## Invariants
 
