@@ -258,12 +258,43 @@ def test_exec_stop_post_after_a_normal_end_keeps_the_restore_record(m, prof, tmp
     monkeypatch.setenv("SERVICE_RESULT", "success")
     with monkeypatch.context() as mp:
         mp.setattr("benchmark_ready.profile.load", lambda p: prof)
+        in_lease_unit(m, out)
         assert bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
                      "--reason", "stop-post")[0] == 0
     assert json.load(open(path)) == before
     assert lease_rec(prof, out)["end_reason"] == "command exited with 0"
     assert lease.GpuLock(prof["paths"]["gpu_lock"]).acquire(m), "lock released"
 
+
+def in_lease_unit(m, out):
+    """Run what follows as the lease unit's ExecStopPost does: inside the unit's cgroup."""
+    m.write("/proc/self/cgroup", "0::/user.slice/user-1000.slice/user@1000.service/"
+            f"app.slice/{out['unit']}\n")
+
+
+@pytest.mark.parametrize("cgroup", [
+    None,
+    "0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-1.scope\n",
+    "0::/user.slice/user-1000.slice/user@1000.service/app.slice/bench-other.service\n",
+])
+def test_quiet_off_by_session_is_refused_outside_the_lease(m, prof, tmp_path, capsys,
+                                                           cgroup):
+    """The session is no secret: from an agent's shell, or another lease's unit, quiet
+    off --session must not end the lease; the token, or the lease's own unit, can."""
+    rc, out = start_with(m, tmp_path, capsys)
+    Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]))
+    if cgroup is not None:
+        m.write("/proc/self/cgroup", cgroup)
+    rc, _ = bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
+                  "--reason", "stop-post")
+    assert rc == 3
+    assert Quiet(m, prof).state() is not None
+    assert not lease_rec(prof, out).get("ended_at")
+    rc, _ = bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
+                  "--force")
+    assert rc == 3 and Quiet(m, prof).state() is not None
+    assert bench(m, tmp_path, capsys, "quiet", "off", "--token", out["token"])[0] == 0
+    assert Quiet(m, prof).state() is None
 
 def test_command_failure_is_reported_and_restored(m, prof, tmp_path, capsys):
     rc, out = start_with(m, tmp_path, capsys)
@@ -388,6 +419,7 @@ def test_a_killed_prepare_is_restored_by_its_exec_stop_post(m, prof, tmp_path, c
     monkeypatch.setenv("SERVICE_RESULT", "signal")
     monkeypatch.setenv("EXIT_CODE", "killed")
     monkeypatch.setenv("EXIT_STATUS", "KILL")
+    in_lease_unit(m, out)
     rc, _ = bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
                   "--reason", "stop-post")
     assert rc == 0
@@ -422,6 +454,7 @@ def test_exec_stop_post_after_max_records_the_reason(m, prof, tmp_path, capsys, 
     rc, out = start_with(m, tmp_path, capsys)
     Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]))
     monkeypatch.setenv("SERVICE_RESULT", "timeout")
+    in_lease_unit(m, out)
     assert bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
                  "--reason", "stop-post")[0] == 0
     assert lease_rec(prof, out)["end_reason"] == "maximum duration reached (RuntimeMaxSec)"

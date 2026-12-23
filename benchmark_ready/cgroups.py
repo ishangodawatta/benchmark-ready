@@ -21,6 +21,14 @@ def is_own_cgroup(marker: str | None, cg: str) -> bool:
     return any(pat.fullmatch(seg) for seg in cg.split("/"))
 
 
+def self_is_own(host, marker: str | None) -> bool:
+    """Whether this process runs in one of the session's own units (its first cgroup line,
+    as cgroup v2 gives it); False when the cgroup cannot be read."""
+    text = (host.read("/proc/self/cgroup") or "").strip()
+    cg = text.splitlines()[0].split("::")[-1] if text else ""
+    return bool(cg) and is_own_cgroup(marker, cg)
+
+
 def in_cgroups(cg: str, paths) -> bool:
     """True if `cg` is one of `paths` or below one of them."""
     return any(cg == p or cg.startswith(p + "/") for p in paths)

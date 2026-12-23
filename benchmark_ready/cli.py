@@ -15,7 +15,7 @@ import time
 
 # Restore paths (quiet, deadman, deadman-manual, recover) must not depend on the session or
 # workload code: driver and aggregate are imported only by the commands that need them.
-from . import gate, identity, lease, leasefile, probe, profile, supervise, thermal
+from . import cgroups, gate, identity, lease, leasefile, probe, profile, supervise, thermal
 from .errors import LeakError, SessionAbort
 from .hostio import Host
 from .quiet import Quiet, QuietError
@@ -300,6 +300,13 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
         st = q.state()
         rec = leasefile.find(prof, args.token) if args.token else \
             leasefile.load(prof, args.session) if args.session else None
+        if args.session and not args.token:
+            # The session is not a secret (unit names carry it), so it is taken only from
+            # the lease's own units (its ExecStopPost): anyone else needs the token.
+            if not cgroups.self_is_own(host, leasefile.marker(prof, args.session)):
+                _log("quiet off --session is only for the lease's own units; "
+                     "use --token, or bench restore")
+                return 3
         if args.session and rec is None:
             _log(f"no lease {args.session}; nothing done")
             return 1

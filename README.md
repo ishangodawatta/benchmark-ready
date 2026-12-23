@@ -169,7 +169,7 @@ commands keep their earlier exit codes.
 | `probe` | Read-only snapshot: sensors, GPU, memory, containers, platform, nvidia-powerd | 0 |
 | `identity` | Read-only software, platform, GPU and GPU power identity (`gpu_power`) | 0 |
 | `quiet on --max DURATION [--owner-pid PID] [--reason R]` | Bench mode by hand. Prints the lease token that `off` needs; a dead-man timer restores after `--max` (1 s to 24 h, as `90m`, `2h`, `1h30m`) or once the owner has gone. The owner is the calling shell unless `--owner-pid` names a longer-lived process | 0; 2 without `--max`; 3 refused |
-| `quiet off [--token T] [--force] [--waive NAME...] [--reason R]` | Restore. Needs the token, a provably dead owner or `--force` (never on another live session) | 0 restored; 1 incomplete; 3 refused |
+| `quiet off [--token T] [--session S] [--force] [--waive NAME...] [--reason R]` | Restore. Needs the token, a provably dead owner or `--force` (never on another live session). `--session S` ends lease S and is accepted only from inside that lease's own units (its ExecStopPost); from anywhere else use the token or `restore` | 0 restored; 1 incomplete; 3 refused |
 | `quiet status`, `quiet reconcile [--token T]` | State and deviations; bring drifted items back | 0 |
 | `quiet check` | Deviations from the recorded quiet state | 0 none; 1 some |
 | `baseline [--seconds N]` | Idle baseline (at least 600 s; see thermal below) | 0 valid; 1 invalid; 2 bench mode off |

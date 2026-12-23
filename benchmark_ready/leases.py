@@ -708,9 +708,7 @@ def _load_window(host: Host, prof: dict, rec: dict, live: dict, d: dict) -> Wind
 
 def _self_is_own(host: Host, prof: dict, rec: dict) -> bool:
     """Whether this process runs in one of the lease's own units."""
-    text = host.read("/proc/self/cgroup") or ""
-    cg = text.strip().splitlines()[0].split("::")[-1] if text.strip() else ""
-    return bool(cg) and cgroups.is_own_cgroup(leasefile.marker(prof, rec["session"]), cg)
+    return cgroups.self_is_own(host, leasefile.marker(prof, rec["session"]))
 
 
 def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
