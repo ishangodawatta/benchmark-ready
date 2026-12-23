@@ -26,10 +26,12 @@ default that keeps the old behaviour, and JSON output only gains keys.
 ### Entry point
 
 ```
-~/src/benchmark-ready/bin/bench <command> [options]
+bin/bench <command> [options]
 ```
 
-`bin/bench` reads the host profile from `$BENCH_PROFILE`, else
+Run it from the clone, or by its full path from anywhere; the examples below write that
+path as `$BENCH` (for example `BENCH=/path/to/benchmark-ready/bin/bench`). `bin/bench`
+reads the host profile from `$BENCH_PROFILE`, else
 `~/.config/benchmark-ready/<short hostname>.toml`, and runs `bench.py --profile PROFILE`
 with `/usr/bin/python3 -I`; without a profile it exits 2. (`bench.py` alone takes
 `--profile`, else `$BENCH_HOST_PROFILE`.) Call `bin/bench` rather than
@@ -98,8 +100,8 @@ bench restore --token T                          # prepare and restore: manual u
   is not taken as current and is shown with `"stale": true`.
 
 `--max` (1 s to 24 h) is always a hard cap. Above 2 hours it needs the owner's approval
-(rule 5 below): without `--owner-approved "<who and when>"` the lease is refused with
-exit 3. The text is kept in the lease state and the private record. Only one lease starts
+(item 5 under "Recommended practice on a shared machine"): without
+`--owner-approved "<who and when>"` the lease is refused with exit 3. The text is kept in the lease state and the private record. Only one lease starts
 at a time: the front end claims `leases/claim.json` with `O_EXCL` before it starts the
 unit, and the claim is released when the lease ends (one whose lease ended, or whose unit
 never started within 5 minutes, is stale and taken over). `--idle` applies to `with` too. `--wait-lease`
@@ -161,24 +163,24 @@ Once a lease is lost, every `--token` call exits 5.
 
 ### How a project uses it
 
-```
+```sh
 #!/bin/sh
-# my-bench.sh, run as: bench with --max 3h -- ./my-bench.sh
+# my-bench.sh, run as: "$BENCH" with --max 2h -- ./my-bench.sh
 set -eu
-bench() { ~/src/benchmark-ready/bin/bench "$@"; }
-bench exec --token "$BENCH_TOKEN" --name server -- ./my-server --port 8080
+BENCH=/path/to/benchmark-ready/bin/bench   # the lease's command gets few variables
+"$BENCH" exec --token "$BENCH_TOKEN" --name server -- ./my-server --port 8080
 i=0
 while [ "$i" -lt 5 ]; do
-  rc=0; bench ready --token "$BENCH_TOKEN" --duration 120 >/dev/null || rc=$?
+  rc=0; "$BENCH" ready --token "$BENCH_TOKEN" --duration 120 >/dev/null || rc=$?
   case $rc in
     0) ;;
     75) continue ;;                 # not yet: cooling down or waiting for the gate
     *) exit "$rc" ;;                # 4 needs a person, 5 lease lost
   esac
-  out=$(bench window open --token "$BENCH_TOKEN") || continue   # 75: a check failed
+  out=$("$BENCH" window open --token "$BENCH_TOKEN") || continue   # 75: a check failed
   w=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["window"])')
   ./measure-once > "result-$i.json"
-  if bench window close --token "$BENCH_TOKEN" --window "$w" > "window-$i.json"; then
+  if "$BENCH" window close --token "$BENCH_TOKEN" --window "$w" > "window-$i.json"; then
     i=$((i + 1))                    # clean: keep it
   fi                                # contaminated: measure again
 done
@@ -223,9 +225,11 @@ the old name stays accepted as an alias. Plans (`run PLAN`) follow the same rule
 keys are in [benchmark_ready/plan.py](benchmark_ready/plan.py) and the
 [examples/](examples/).
 
-## Rules for every user
+## Recommended practice on a shared machine
 
-Whoever benchmarks on the machine, person, agent or script, follows these every time:
+When several people, agents or scripts benchmark on one machine, each should follow these
+every time. The tools enforce some of them (the GPU lock is taken by every lease, and a
+lease over two hours is refused without approval); the rest depend on each user.
 
 1. **Check bench mode and the GPU lock before using the GPU.** `bin/bench quiet status`
    must say `"bench_mode": "off"` unless you hold the lease yourself. The GPU lock is the
@@ -791,11 +795,10 @@ After changing the helper in the repository, install it again with the first com
 Undo: `sudo rm /etc/sudoers.d/zz-bench-root-helper /usr/local/sbin/bench-root-helper` and
 clear `[root] helper`.
 
-### Moving from the older helper names
+### Replacing a helper installed under another name
 
-These tools began inside another repository, which installed the helper as
-`/usr/local/sbin/lipa-bench-root` with the rule `/etc/sudoers.d/lipa-bench-root`. A profile
-that names that helper keeps working unchanged. To move to the names above:
+A profile whose `[root] helper` names a helper installed elsewhere keeps working. To move
+to the names above:
 
 1. Check that nothing holds bench mode: `bin/bench quiet status` must report it off. A
    session records root toggles and restores them through the profile's helper, so do not
@@ -803,13 +806,9 @@ that names that helper keeps working unchanged. To move to the names above:
 2. Install the helper and rule under the new names (the commands in the previous section)
    and check that `sudo -n /usr/local/sbin/bench-root-helper status` works.
 3. In the host profile, change `[root] helper` to `/usr/local/sbin/bench-root-helper`.
-4. Remove the old names:
-   ```
-   sudo rm /etc/sudoers.d/lipa-bench-root /usr/local/sbin/lipa-bench-root
-   sudo rm -f /run/lipa-bench-root.energy.lock
-   ```
-   The old `cpu-energy` lock file would otherwise vanish at the next reboot; the new helper
-   uses `/run/bench-root-helper.energy.lock`.
+4. Remove the old helper and its sudoers rule, and its `cpu-energy` lock file under
+   `/run` if it made one (it would otherwise go at the next reboot). The new helper uses
+   `/run/bench-root-helper.energy.lock`.
 
 ## Tests
 
