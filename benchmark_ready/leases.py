@@ -28,7 +28,18 @@ import signal
 import threading
 import time
 
-from . import cgroups, energy, gate, lease, leasefile, probe, record, supervise, thermal
+from . import (
+    cgroups,
+    energy,
+    gate,
+    identity,
+    lease,
+    leasefile,
+    probe,
+    record,
+    supervise,
+    thermal,
+)
 from .contamination import Window, gpu_window, judge
 from .errors import QuietError, SessionAbort
 from .hostio import Host
@@ -115,6 +126,83 @@ def parse_toggles(items: list[str] | None) -> dict:
 
 
 # Front end: with, prepare ---------------------------------------------------------------------
+def check_keep_projects(host: Host, prof: dict, names: list[str] | None,
+                        log=_stderr) -> tuple[list[str], int, str | None]:
+    """`--keep-project NAME`: each must be a compose project with a running container now
+    (else a usage error). One the profile stops (stop_projects, ci_projects) is allowed for
+    this lease and logged. Returns (the sorted names, exit code, why not)."""
+    names = sorted(set(names or []))
+    if not names:
+        return [], OK, None
+    cs = probe.containers(host)
+    if cs is None:
+        return [], REFUSED, "--keep-project: cannot list containers (docker unavailable)"
+    up = {c["project"] for c in cs if c["running"] and c["project"]}
+    missing = [n for n in names if n not in up]
+    if missing:
+        return [], USAGE, ("--keep-project: not a running compose project: "
+                           + ", ".join(repr(n) for n in missing))
+    c = prof["containers"]
+    for n in names:
+        for key in ("stop_projects", "ci_projects"):
+            if n in c[key]:
+                log(f"--keep-project {n}: in containers.{key}; kept running for this lease")
+    return names, OK, None
+
+
+def check_harness(host: Host,
+                  harness: str | None) -> tuple[str | None, dict | None, str | None]:
+    """`--harness DIR`: the caller's git repository. Returns (absolute path, its commit and
+    dirty state now, None) or (None, None, why not)."""
+    if harness is None:
+        return None, None, None
+    d = os.path.abspath(harness)
+    rev = identity.git_revision(host, d, whole=True)
+    if rev is None:
+        return None, None, f"--harness {d}: not a git repository with a commit"
+    return d, rev, None
+
+
+SUBJECTS = ("ollama",)
+
+
+def check_subject(prof: dict, subject: str | None,
+                  models: list[str] | None) -> tuple[dict | None, str | None]:
+    """`--subject ollama` with `--ollama-model NAME`...: the profile's live Ollama
+    (live.ollama_unit, live.ollama_url) becomes what the lease measures, with these models.
+    Returns (the subject, None) or (None, why not)."""
+    models = sorted(set(models or []))
+    if subject is None:
+        if models:
+            return None, "--ollama-model is only valid with --subject ollama"
+        return None, None
+    if subject not in SUBJECTS:
+        return None, f"--subject: unknown subject {subject!r} ({', '.join(SUBJECTS)})"
+    live = prof["live"]
+    for key in ("ollama_url", "ollama_unit"):
+        if not live[key]:
+            return None, f"--subject ollama: the host profile sets no live.{key}"
+    if not models:
+        return None, "--subject ollama needs the models it serves: --ollama-model NAME"
+    return {"kind": "ollama", "models": models, "unit": live["ollama_unit"],
+            "url": live["ollama_url"]}, None
+
+
+def quiet_lease(rec: dict) -> dict:
+    """What the lease adds to bench mode, kept in the quiet state so that every check and
+    restore path (ExecStopPost, the dead-man, recover) sees the same set: its session (its
+    labelled containers), the extra kept projects and its subject (whose declared models
+    restore unloads)."""
+    return {"session": rec["session"],
+            "keep_projects_extra": list(rec.get("keep_projects") or []),
+            "subject": rec.get("subject")}
+
+
+def _ollama_allowed(rec: dict) -> list[str] | None:
+    sub = rec.get("subject") or {}
+    return list(sub["models"]) if sub.get("kind") == "ollama" else None
+
+
 def _busy(host: Host, prof: dict, q: Quiet) -> tuple[str | None, bool]:
     """Why the machine cannot take a new lease now, and whether waiting can help."""
     st = q.state()
@@ -139,6 +227,8 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
           toggles: dict | None = None, command: list[str] | None = None,
           wait_lease_s: float = 0, follow: bool = False, cwd: str | None = None,
           env: dict | None = None, owner_approved: str | None = None,
+          keep_projects: list[str] | None = None, harness: str | None = None,
+          subject: str | None = None, ollama_models: list[str] | None = None,
           log=_stderr) -> tuple[int, dict]:
     owner_approved = (owner_approved or "").strip() or None
     if max_s > MAX_UNATTENDED_S and owner_approved is None:
@@ -146,6 +236,15 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
             f"refused: --max {max_s} s is above {MAX_UNATTENDED_S // 3600} h; a longer "
             "lease needs the owner's approval. Ask the owner, then pass --owner-approved "
             "\"<who and when>\"")}
+    keep_projects, code, why = check_keep_projects(host, prof, keep_projects, log)
+    if why is not None:
+        return code, {"error": why}
+    harness_dir, harness_start, why = check_harness(host, harness)
+    if why is not None:
+        return USAGE, {"error": why}
+    subj, why = check_subject(prof, subject, ollama_models)
+    if why is not None:
+        return USAGE, {"error": why}
     q = Quiet(host, prof, log)
     now = host.now()
     session = f"lease-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}-" \
@@ -178,7 +277,10 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
         "max_s": int(max_s), "idle_s": idle_s, "owner_pid": owner_pid,
         "owner_starttime": owner_start, "toggles": toggles or {},
         "command": list(command) if command else None, "cwd": cwd,
-        "owner_approved": owner_approved,
+        "owner_approved": owner_approved, "keep_projects": keep_projects,
+        "harness_dir": harness_dir, "harness_start": harness_start, "subject": subj,
+        # This repository (bench.py's) as the lease starts: publishing needs it committed.
+        "bench_harness_start": identity.git_revision(host, supervise.REPO),
         "profile_path": os.path.abspath(profile_path) if profile_path else None,
         "created_at": utcnow(), "created_epoch": now, "deadline": now + max_s,
         "deadline_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + max_s)),
@@ -267,7 +369,8 @@ def _enter(host: Host, prof: dict, q: Quiet, rec: dict, log) -> None:
     waited = 0.0
     while True:
         try:
-            q.on(lease.owner_for_unit(rec["unit"], rec["token"], rec["session"]))
+            q.on(lease.owner_for_unit(rec["unit"], rec["token"], rec["session"]),
+                 lease_part=quiet_lease(rec))
             return
         except lease.LeaseError as e:
             raise LeaseFailure(REFUSED, str(e)) from e
@@ -680,7 +783,7 @@ def ready(host: Host, prof: dict, token: str, duration_s: float, wait_s: float |
 
     progress("gate")
     g = gate.wait_for(host, prof, q, token, rec["session"], duration_s, None,
-                      max_s=left(), log=log)
+                      max_s=left(), log=log, ollama_allowed=_ollama_allowed(rec))
     out["gate"] = {k: g.get(k) for k in ("verdict", "reasons", "waited_s", "cpu_idle_pct",
                                          "cpu_package_c")}
     code = {gate.PASS: OK, gate.WAIT: NOT_YET, gate.ABORT: PERSON}[g["verdict"]]
@@ -692,12 +795,14 @@ def _dump_window(win: Window) -> dict:
     return {"p0": {str(k): v for k, v in win.p0.items()}, "sw0": win.sw0, "d0": win.d0,
             "own_cg0": sorted(win.own_cg0), "tot0": win.tot0, "dm0": win.dm0,
             "own0": win.own0, "live0": win.live0,
-            "io0": {str(k): list(v) if v else None for k, v in win.io0.items()}}
+            "io0": {str(k): list(v) if v else None for k, v in win.io0.items()},
+            "own_paths": sorted(win.own_paths)}
 
 
 def _load_window(host: Host, prof: dict, rec: dict, live: dict, d: dict) -> Window:
     """The Window as `open` left it, in this process: the same class, the same counters."""
-    win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live)
+    win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live,
+                 own_paths=d.get("own_paths") or ())
     win.p0 = {int(k): v for k, v in d["p0"].items()}
     win.sw0, win.d0, win.tot0, win.dm0 = d["sw0"], d["d0"], d["tot0"], d["dm0"]
     win.own_cg0 = set(d["own_cg0"])
@@ -734,9 +839,24 @@ def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
     wdir = exclusive_dir(os.path.join(rec["dir"], "windows"), "w")
     wid = os.path.basename(wdir)
     live = cgroups.live_cgroups(host, prof)
+    # The lease's labelled containers are its own, like its units; so is its subject's unit
+    # (Ollama), which is then not a live service whose CPU is judged.
+    own_paths = cgroups.labelled_cgroups(host, rec["session"])
+    if own_paths:
+        q.note_labelled_seen(q.state(), rec["session"])
+    allowed = _ollama_allowed(rec)
+    ollama_open = None
+    if allowed is not None:
+        unit = rec["subject"]["unit"]
+        cg = live.pop(unit, None) or cgroups.cgroup_of_unit(host, prof, unit)
+        if cg:
+            own_paths.add(cg)
+        ollama_open = probe.ollama_loaded(host, rec["subject"]["url"])
     snap = probe.snapshot(host, prof)
     tb, lb = probe.timers(host), cgroups.cgroup_cpu(host, live)
-    win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live).open()
+    win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live,
+                 own_paths=own_paths).open()
+    opened_epoch = host.now()  # just after the opening counters
     cpu0 = supervise.own_cpu_s()
     unit = f"{leasefile.marker(prof, rec['session'])}-win-{wid}.service"
     r = supervise.launch_child(host, prof, rec, unit, "sampler",
@@ -748,9 +868,11 @@ def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
     e0 = energy.reading(host, q)
     t0 = host.monotonic()
     write_json_new(os.path.join(wdir, "open.json"), {
-        "window": wid, "opened_at": utcnow(), "t0": t0, "e0": e0, "live": live,
+        "window": wid, "opened_at": utcnow(), "opened_epoch": opened_epoch, "t0": t0,
+        "e0": e0, "live": live,
         "tb": tb, "lb": lb, "snapshot_before": snap, "sampler": unit if r.ok else None,
-        "counters": _dump_window(win)})
+        "counters": _dump_window(win),
+        **({"ollama_open": ollama_open} if allowed is not None else {})})
     # Outside the lease, this process's CPU after the opening counters falls inside the
     # window as foreign: it is taken off the same way as the dead-man's runs. Inside the
     # lease (called from its command) it is already own.
@@ -780,6 +902,21 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
         supervise.account_deadman_cpu(rec["dir"])  # this process, all inside the window
     win = _load_window(host, prof, rec, o["live"], o["counters"])
     win.close()
+    # Listed after the closing counters, so no Docker call falls inside the window.
+    labelled = cgroups.labelled_cgroups(host, rec["session"])
+    if labelled:
+        q.note_labelled_seen(q.state(), rec["session"])
+    # A container with no opening reading is own only if it started within the window;
+    # one already running at the open, missed by its listing, would bring its whole
+    # lifetime's CPU. Its start time is read here, after the closing counters too.
+    unmeasured = set()
+    for cg in labelled - set(win.own0):
+        cid = cgroups.scope_container_id(cg)
+        started = probe.container_started_at(host, cid) if cid else None
+        if started is None or o.get("opened_epoch") is None or \
+                started <= float(o["opened_epoch"]):
+            unmeasured.add(cg)
+    win.adopt(labelled - unmeasured)
     if o.get("sampler"):
         host.run(["systemctl", "--user", "stop", o["sampler"]], timeout=60)
     la, ta = cgroups.cgroup_cpu(host, o["live"]), probe.timers(host)
@@ -789,14 +926,19 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     en["gpu_j_sampled"] = energy.sampled_gpu_j(smp, o["e0"]["t"], e1["t"])
     win.p1.pop(os.getpid(), None)  # this process: its CPU is accounted above
     judged = win.judged(measure_s)
-    gpu = gpu_window(smp, win.p1, win.own, win.live_paths)
+    gpu = gpu_window(smp, win.p1, win.own, win.live_paths, win.own_paths)
     judged["throttle"] = probe.throttle_judged(gpu["bits"])
     counters = win.record(judged, gpu, None)
-    reasons = judge(prof, o["lb"], la, q.check(), o["tb"], ta,
-                    probe.ollama_loaded(host, prof["live"]["ollama_url"]),
-                    sorted(set(gpu["foreign"])), judged)
+    allowed = _ollama_allowed(rec)
+    ollama_close = probe.ollama_loaded(
+        host, rec["subject"]["url"] if allowed is not None else prof["live"]["ollama_url"])
+    reasons = judge(prof, o["lb"], la, q.check(), o["tb"], ta, ollama_close,
+                    sorted(set(gpu["foreign"])), judged, ollama_allowed=allowed,
+                    ollama_before=o.get("ollama_open"))
     if not o.get("sampler"):
         reasons.append("window sampler did not start (no GPU samples)")
+    if unmeasured:
+        reasons.append("own labelled container not measured at window open")
     clean = not reasons
     out = {"window": wid, "session": rec["session"],
            "verdict": "clean" if clean else "contaminated", "clean": clean,
@@ -805,6 +947,8 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
            "live_cpu_s": {k: (None if la.get(k) is None or o["lb"].get(k) is None
                               else round(la[k] - o["lb"][k], 3)) for k in la},
            "opened_at": o["opened_at"], "closed_at": utcnow()}
+    if allowed is not None:  # what /api/ps showed at each end of the window
+        out["ollama"] = {"open": o.get("ollama_open"), "close": ollama_close}
     write_json_new(os.path.join(wdir, "result.json"),
                    {**out, "snapshot_before": o["snapshot_before"], "snapshot_after": snap})
     rs = leasefile.ready_state(rec)

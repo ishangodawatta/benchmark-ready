@@ -48,6 +48,41 @@ def live_cgroups(host: Host, prof: dict) -> dict[str, str | None]:
     return out
 
 
+def cgroup_of_unit(host: Host, prof: dict, unit: str) -> str | None:
+    """A unit's cgroup: as a system unit unless the profile lists it under
+    live.user_units; the other kind if that finds none."""
+    user = unit in prof["live"]["user_units"]
+    return probe.unit_cgroup(host, unit, user=user) or \
+        probe.unit_cgroup(host, unit, user=not user)
+
+
+SCOPE = re.compile(r"docker-[0-9a-f]{64}\.scope")
+
+
+def container_scope(cg: str) -> str | None:
+    """The container scope (systemd cgroup driver: `docker-<id>.scope`) a cgroup is in."""
+    segs = cg.split("/")
+    for i, seg in enumerate(segs):
+        if SCOPE.fullmatch(seg):
+            return "/".join(segs[:i + 1])
+    return None
+
+
+def scope_container_id(cg: str) -> str | None:
+    """The container id of a `docker-<id>.scope` cgroup."""
+    scope = container_scope(cg)
+    return scope.rsplit("/docker-", 1)[1][:-len(".scope")] if scope else None
+
+
+def labelled_cgroups(host: Host, session: str | None) -> set[str]:
+    """The cgroups (systemd's `docker-<id>.scope`) of the running containers labelled with
+    the lease's session: the benchmark's own."""
+    if not session:
+        return set()
+    return {f"/system.slice/docker-{c['id']}.scope" for c in probe.containers(host) or []
+            if c["running"] and c.get("bench_session") == session}
+
+
 def cgroup_cpu(host: Host, cgs: dict[str, str | None]) -> dict[str, float | None]:
     return {k: probe.cgroup_usage_s(host, v) for k, v in cgs.items()}
 
@@ -73,10 +108,11 @@ def is_kernel_thread(pid: int, p: dict) -> bool:
 
 
 def cpu_activity(p0: dict, p1: dict, hz: float, dt: float, marker: str | None,
-                 live_paths: set[str], count_new: bool) -> dict:
+                 live_paths: set[str], count_new: bool, own_paths=()) -> dict:
     """Pure: CPU use between two process tables, split into own, live, kernel and foreign.
     With count_new, a process absent from p0 counts with all its ticks (it started within
-    the window)."""
+    the window). `own_paths` are further own cgroups (a lease's labelled containers, its
+    subject's unit)."""
     out = {"own_ticks": 0, "live_ticks": 0, "kernel_ticks": 0, "foreign_ticks": 0,
            "foreign": []}
     for pid, p in p1.items():
@@ -89,7 +125,7 @@ def cpu_activity(p0: dict, p1: dict, hz: float, dt: float, marker: str | None,
         if d <= 0:
             continue
         cg = p["cgroup"]
-        if is_own_cgroup(marker, cg):
+        if is_own_cgroup(marker, cg) or in_cgroups(cg, own_paths):
             out["own_ticks"] += d
         elif in_cgroups(cg, live_paths):
             out["live_ticks"] += d

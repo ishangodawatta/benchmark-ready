@@ -318,7 +318,8 @@ def finish_lease(host: Host, prof: dict, rec: dict, reason: str,
     try:
         r = record.build(host, prof, "restore", state=before, lease=rec,
                          baseline=read_json(os.path.join(rec["dir"], "baseline.json")),
-                         profile_path=rec.get("profile_path"), repo=REPO)
+                         profile_path=rec.get("profile_path"), repo=REPO,
+                         restore=q.lease_restore(rec["session"]))
         record.write(os.path.join(rec["dir"], "record-restore.json"), r)
     except Exception as e:  # noqa: BLE001 - a record never stops a restore
         log(f"lease {rec['session']}: cannot write the restore record: {e!r}")

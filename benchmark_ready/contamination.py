@@ -18,11 +18,15 @@ from .supervise import deadman_cpu_s
 def judge(prof: dict, live_before: dict, live_after: dict, drift: list[str],
           timers_before: list | None, timers_after: list | None,
           ollama_after: list | None, foreign_gpu: list[str],
-          window: dict | None = None) -> list[str]:
+          window: dict | None = None, ollama_allowed=None,
+          ollama_before: list | None = None) -> list[str]:
     """Pure: why a measured iteration is not clean (empty list = clean).
 
     `window` describes the measured window: `activity` (cgroups.cpu_activity with new
-    processes counted), `swap_pages`, `disk_bytes` and `throttle` (NVML reasons seen)."""
+    processes counted), `swap_pages`, `disk_bytes` and `throttle` (NVML reasons seen).
+    With `ollama_allowed` (a lease whose subject is Ollama: its declared models), those
+    models may be loaded; any other one loaded at the window's open (`ollama_before`) or
+    close (`ollama_after`), or an Ollama that cannot be asked, contaminates it."""
     c = prof["contamination"]
     ollama_unit = prof["live"]["ollama_unit"]
     reasons = []
@@ -69,8 +73,18 @@ def judge(prof: dict, live_before: dict, live_after: dict, drift: list[str],
             reasons.append(f"live service {k} restarted during the run")
         elif a - b > limit:
             reasons.append(f"live service {k} used {a - b:.2f} CPU-s (limit {limit})")
-    if ollama_after:
-        reasons.append(f"Ollama loaded a model during the run: {ollama_after}")
+    if ollama_allowed is None:
+        if ollama_after:
+            reasons.append(f"Ollama loaded a model during the run: {ollama_after}")
+    else:
+        allowed = {probe.ollama_model(n) for n in ollama_allowed}
+        for when, seen in (("open", ollama_before), ("close", ollama_after)):
+            if seen is None:
+                reasons.append(f"Ollama could not be asked what is loaded at window {when}")
+                continue
+            extra = sorted(n for n in seen if probe.ollama_model(n) not in allowed)
+            if extra:
+                reasons.append(f"undeclared Ollama model loaded at window {when}: {extra}")
     reasons += [f"quiet state drifted: {d}" for d in drift]
     if timers_before is None or timers_after is None:
         reasons.append("timers unreadable")
@@ -97,17 +111,23 @@ class Window:
     the culprits."""
 
     def __init__(self, host: Host, prof: dict, session: str, driver_unit: str, sdir: str,
-                 live: dict[str, str | None]):
+                 live: dict[str, str | None], own_paths=()):
         self.host, self.prof, self.sdir, self.live = host, prof, sdir, live
         self.driver_unit = driver_unit
         self.own = cgroups.own_marker(prof, session)
         self.live_paths = {v for v in live.values() if v}
+        # Own cgroups outside the unit marker (a lease's labelled containers, its subject's
+        # unit); none for a session.
+        self.own_paths = set(own_paths)
+
+    def is_own(self, cg: str) -> bool:
+        return cgroups.is_own_cgroup(self.own, cg) or cgroups.in_cgroups(cg, self.own_paths)
 
     def open(self) -> Window:
         h = self.host
         self.p0, self.sw0, self.d0 = probe.proc_table(h), probe.swap_pages(h), \
             probe.disk_bytes(h)
-        own_cg0 = cgroups.own_cgroups(self.own, self.p0)
+        own_cg0 = cgroups.own_cgroups(self.own, self.p0) | self.own_paths
         dcg = probe.unit_cgroup(h, self.driver_unit, user=True)
         if dcg:
             own_cg0.add(dcg)
@@ -117,31 +137,47 @@ class Window:
         self.own0 = {cg: probe.cgroup_usage_s(h, cg) for cg in own_cg0}
         self.live0 = cgroups.cgroup_cpu(h, self.live)
         self.io0 = {pid: probe.proc_io(h, pid) for pid, p in self.p0.items()
-                    if cgroups.is_own_cgroup(self.own, p["cgroup"])}
+                    if self.is_own(p["cgroup"])}
         return self
 
     def close(self) -> None:
+        """Read the closing counters. Only files are read here: own cgroups named later
+        (`adopt`, a lease's labelled containers, listed through Docker after this) use
+        the usage and I/O of every container scope, read now."""
         h = self.host
         self.p1, self.sw1, self.d1 = probe.proc_table(h), probe.swap_pages(h), \
             probe.disk_bytes(h)
-        tot1 = probe.cgroup_total_s(h)
+        self.tot1 = probe.cgroup_total_s(h)
         self.dm_d = round(max(0.0, deadman_cpu_s(self.sdir) - self.dm0), 3)
-        live1 = cgroups.cgroup_cpu(h, self.live)
-        self.own_cg = self.own_cg0 | cgroups.own_cgroups(self.own, self.p1)
-        self.own_d = sum(max(0.0, (probe.cgroup_usage_s(h, cg) or 0.0)
+        self.live1 = cgroups.cgroup_cpu(h, self.live)
+        scopes = {cg for cg in (cgroups.container_scope(p["cgroup"])
+                                for p in self.p1.values()) if cg}
+        read = self.own_cg0 | cgroups.own_cgroups(self.own, self.p1) | self.own_paths | scopes
+        self.usage1 = {cg: probe.cgroup_usage_s(h, cg) for cg in read}
+        self.io1 = {pid: probe.proc_io(h, pid) for pid, p in self.p1.items()
+                    if self.is_own(p["cgroup"]) or cgroups.container_scope(p["cgroup"])}
+        self.adopt()
+
+    def adopt(self, own_paths=()) -> None:
+        """Count `own_paths` (own cgroups that appeared within the window, such as a
+        labelled container the benchmark started) as own, from the closing counters."""
+        self.own_paths |= set(own_paths)
+        self.own_cg = self.own_cg0 | cgroups.own_cgroups(self.own, self.p1) | self.own_paths
+        self.own_d = sum(max(0.0, (self.usage1.get(cg) or 0.0)
                              - (self.own0.get(cg) or 0.0)) for cg in self.own_cg)
+        live1 = self.live1
         live_d = sum(max(0.0, live1[k] - self.live0[k]) for k in self.live
                      if self.live0.get(k) is not None and live1.get(k) is not None)
-        self.foreign_cpu = None if self.tot0 is None or tot1 is None else \
-            round(max(0.0, (tot1 - self.tot0) - self.own_d - live_d - self.dm_d), 3)
+        self.foreign_cpu = None if self.tot0 is None or self.tot1 is None else \
+            round(max(0.0, (self.tot1 - self.tot0) - self.own_d - live_d - self.dm_d), 3)
         # Own I/O per process (/proc/PID/io): the io controller is not delegated to user
         # units, so the units' io.stat does not exist. Own processes that exit within the
         # window are missed, which errs towards contamination.
         self.own_r = self.own_w = 0
         for pid, p in self.p1.items():
-            if not cgroups.is_own_cgroup(self.own, p["cgroup"]):
+            if not self.is_own(p["cgroup"]):
                 continue
-            now, then = probe.proc_io(h, pid), self.io0.get(pid) or (0, 0)
+            now, then = self.io1.get(pid), self.io0.get(pid) or (0, 0)
             if now:
                 self.own_r += max(0, now[0] - then[0])
                 self.own_w += max(0, now[1] - then[1])
@@ -150,7 +186,7 @@ class Window:
         """What `judge` reads about the window (`throttle` is added from the samples)."""
         self.activity = cgroups.cpu_activity(self.p0, self.p1, clock_ticks(),
                                              max(seconds, 1e-3), self.own, self.live_paths,
-                                             count_new=True)
+                                             count_new=True, own_paths=self.own_paths)
         return {"seconds": seconds, "activity": self.activity,
                 "foreign_cpu_s": self.foreign_cpu,
                 "swap_pages": None if self.sw0 is None or self.sw1 is None
@@ -182,15 +218,18 @@ class Window:
                 if gpu["samples"] else None}
 
 
-def gpu_window(samples: list[dict], procs: dict, own: str, live_paths: set[str]) -> dict:
+def gpu_window(samples: list[dict], procs: dict, own: str, live_paths: set[str],
+               own_paths=()) -> dict:
     """Pure: from the window's 1 Hz samples, the GPU processes that were neither the
-    session's nor a live service's (`foreign`), every clock-event reason seen (`bits`),
-    and how many readings there were and how many were at the SW power cap."""
+    session's (its units, or `own_paths`) nor a live service's (`foreign`), every
+    clock-event reason seen (`bits`), and how many readings there were and how many were
+    at the SW power cap."""
     foreign, bits_seen, cap, n = [], 0, 0, 0
     for line in samples:
         for a in line.get("gpu_apps") or []:
             cg = procs.get(a["pid"], {}).get("cgroup", "")
-            if not cgroups.is_own_cgroup(own, cg) and not cgroups.in_cgroups(cg, live_paths):
+            if not cgroups.is_own_cgroup(own, cg) and not cgroups.in_cgroups(cg, live_paths) \
+                    and not cgroups.in_cgroups(cg, own_paths):
                 foreign.append(f"{a['name']}({a['pid']})")
         bits = probe.clock_event_bits(
             (line.get("gpu") or {}).get("clocks_event_reasons_active"))

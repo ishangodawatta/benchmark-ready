@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import time
 
 from benchmark_ready.hostio import Host, Result
 
@@ -25,6 +26,8 @@ class FakeMachine(Host):
         self.gpu_ok = True
         self.gpu_apps: list[tuple[int, str, int]] = []
         self.ollama: list[str] | None = []
+        self.ollama_posts: list[tuple[str, dict]] = []  # (path, body) of every POST
+        self.ollama_unload_fails: set[str] = set()
         self.volume = {"volume": 0.4, "muted": False}
         self.brightness_ok = True
         self.volume_ignores = 0
@@ -36,6 +39,9 @@ class FakeMachine(Host):
         self.docker_down = 0  # `docker info` fails this many more times
         self.session = "7"
         self.fail_start: set[str] = set()
+        self.fail_rm: set[str] = set()
+        self.rm_gone: set[str] = set()
+        self.docker_fails = False  # every docker command fails (the daemon is down)
         self.killed: list[int] = []
         self.on_sleep = None  # hook(t) called on every sleep
         self.helper_calls: list[list[str]] = []
@@ -55,6 +61,9 @@ class FakeMachine(Host):
         self.spawn_hook = None
         self.group_stops: list[list[str]] = []
         self.on_group_stop = None
+        # git repositories by directory: {"commit": ..., "dirty": bool}. None: every
+        # directory answers as a clean repository with an empty commit.
+        self.git_repos: dict[str, dict] | None = None
         self.write("/proc/sys/kernel/random/boot_id", BOOT + "\n")
         self.set_cpu(total=1000, idle=990)
         for top in ("/system.slice", "/user.slice", "/init.scope"):
@@ -183,23 +192,37 @@ class FakeMachine(Host):
             return {"models": [{"name": n} for n in self.ollama]}
         if url.endswith("/api/version"):
             return {"version": "0.0-fake"}
+        if url.endswith("/api/generate") and body is not None:
+            self.ollama_posts.append(("/api/generate", dict(body)))
+            if self.ollama is None or body.get("model") in self.ollama_unload_fails:
+                raise OSError("unload failed")
+            if body.get("keep_alive") == 0 and body.get("model") in self.ollama:
+                self.ollama.remove(body["model"])
+            return {"model": body.get("model"), "done": True, "done_reason": "unload"}
         raise OSError(url)
 
     # Containers -----------------------------------------------------------------------------
     def add_container(self, cid: str, name: str, project: str | None, service: str,
-                      running=True, health=None, depends_on=(), procs=()) -> None:
+                      running=True, health=None, depends_on=(), procs=(),
+                      labels=None, started: float | None = None) -> None:
+        """`started`: when it started (epoch; default now on the fake clock)."""
         self.containers[cid] = {"Id": cid, "Name": "/" + name, "running": running,
                                 "health": health, "project": project, "service": service,
-                                "depends_on": list(depends_on), "procs": list(procs)}
+                                "depends_on": list(depends_on), "procs": list(procs),
+                                "labels": dict(labels or {}),
+                                "started": self.t if started is None else started}
 
     def _inspect(self, c: dict) -> dict:
-        labels = {"com.docker.compose.service": c["service"]}
+        labels = {**c.get("labels", {}), "com.docker.compose.service": c["service"]}
         if c["project"]:
             labels["com.docker.compose.project"] = c["project"]
         if c["depends_on"]:
             labels["com.docker.compose.depends_on"] = ",".join(
                 f"{d}:service_started:false" for d in c["depends_on"])
-        st = {"Running": c["running"]}
+        st = {"Running": c["running"],
+              # As Docker prints it: RFC 3339 with nanoseconds.
+              "StartedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(c["started"]))
+              + f".{int(round((c['started'] % 1) * 1e9)):09d}Z"}
         if c["health"]:
             st["Health"] = {"Status": c["health"]}
         return {"Id": c["Id"], "Name": c["Name"], "Config": {"Labels": labels}, "State": st,
@@ -208,7 +231,25 @@ class FakeMachine(Host):
     def _docker(self, a: list[str]) -> Result:
         if a[0] == "ps":
             ids = [i for i, c in self.containers.items() if c["running"] or "-a" in a]
+            for f in (a[i + 1] for i, x in enumerate(a) if x == "--filter"):
+                k, _, v = f.removeprefix("label=").partition("=")
+                ids = [i for i in ids if self.containers[i]["labels"].get(k) == v]
+            if "--format" in a:  # only the form the code uses
+                assert a[a.index("--format") + 1] == "{{.ID}} {{.Names}} {{.State}}"
+                return Result(0, "".join(
+                    f"{i} {self.containers[i]['Name'][1:]} "
+                    f"{'running' if self.containers[i]['running'] else 'exited'}\n"
+                    for i in ids))
             return Result(0, "\n".join(ids) + ("\n" if ids else ""))
+        if a[0] == "rm":
+            if a[-1] in self.rm_gone:  # removed by someone else after it was listed
+                self.containers.pop(a[-1], None)
+                return Result(1, "", f"Error response from daemon: No such container: "
+                                     f"{a[-1]}")
+            if a[-1] not in self.containers or a[-1] in self.fail_rm:
+                return Result(1, "", "Error response from daemon: cannot remove container")
+            del self.containers[a[-1]]
+            return Result(0, a[-1])
         if a[0] == "inspect":
             try:
                 return Result(0, json.dumps([self._inspect(self.containers[i]) for i in a[1:]]))
@@ -317,6 +358,8 @@ class FakeMachine(Host):
         self.envs.append((list(argv), env))
         cmd = argv[0]
         if cmd == "docker":
+            if self.docker_fails:
+                return Result(1, "", "Cannot connect to the Docker daemon")
             return self._docker(argv[1:])
         if cmd == "systemctl":
             return self._systemctl(argv[1:])
@@ -398,7 +441,17 @@ class FakeMachine(Host):
                 return Result(0, self.ldd_out.get(argv[-1], ""))
             return Result(0, self.ldd_out)
         if cmd == "git":
-            return Result(0, "")
+            if self.git_repos is None:
+                return Result(0, "")
+            repo = self.git_repos.get(argv[argv.index("-C") + 1]) if "-C" in argv else None
+            if repo is None:
+                return Result(128, "", "fatal: not a git repository")
+            if "rev-parse" in argv:
+                return Result(0, repo["commit"] + "\n")
+            if "status" in argv:  # `-- .` limits it to the directory's own subtree
+                dirty = repo["dirty"] or ("." not in argv and repo.get("dirty_elsewhere"))
+                return Result(0, " M changed.py\n" if dirty else "")
+            return Result(1, "", f"fake git: {argv}")
         return Result(127, "", f"fake: unknown command {shlex.join(argv)}")
 
 

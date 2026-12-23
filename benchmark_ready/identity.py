@@ -70,11 +70,14 @@ def live_identity(host: Host, prof: dict) -> dict:
     return out
 
 
-def git_revision(host: Host, d: str) -> dict | None:
+def git_revision(host: Host, d: str, whole: bool = False) -> dict | None:
+    """HEAD of the repository at `d` and whether it is dirty: below `d` only, or with
+    `whole` anywhere in the repository (matching HEAD, which is the whole repository's)."""
     r = host.run(["git", "-C", d, "rev-parse", "HEAD"], timeout=10)
     if not r.ok:
         return None
-    dirty = host.run(["git", "-C", d, "status", "--porcelain", "--", "."], timeout=10)
+    dirty = host.run(["git", "-C", d, "status", "--porcelain"]
+                     + ([] if whole else ["--", "."]), timeout=10)
     return {"commit": r.out.strip(), "dirty": bool(dirty.out.strip()) if dirty.ok else None}
 
 

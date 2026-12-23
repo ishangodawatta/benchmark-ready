@@ -19,8 +19,10 @@ from .hostio import Host
 from .cgroups import (
     cgroup_cpu,
     cpu_activity,
+    cgroup_of_unit,
     in_cgroups,
     is_own_cgroup,
+    labelled_cgroups,
     live_cgroups,
     own_marker,
 )
@@ -31,7 +33,10 @@ EXIT = {PASS: 0, WAIT: 75, ABORT: 2}
 
 
 def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str | None,
-          duration_s: float, vram_ref_mib: float | None = None) -> dict:
+          duration_s: float, vram_ref_mib: float | None = None,
+          ollama_allowed=None) -> dict:
+    """`ollama_allowed`: inside a lease whose subject is Ollama, the declared models, which
+    may be loaded (the lease's first gate passes None: nothing may be loaded)."""
     g = prof["gate"]
     reasons: list[tuple[str, str]] = []
     wait_until = None
@@ -95,7 +100,17 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
 
     # Process and cgroup CPU over the sample window.
     marker = own_marker(prof, session) if session else None
+    # Containers labelled with the session of the lease that holds bench mode are its own.
+    lease_session = Quiet.lease_part(st).get("session")
+    own_paths = labelled_cgroups(host, session) if session and session == lease_session \
+        else set()
+    if own_paths:
+        quiet.note_labelled_seen(st, session)
     live = live_cgroups(host, prof)
+    ounit = prof["live"]["ollama_unit"]
+    if ollama_allowed is not None and ounit and ounit not in live:
+        # The subject must still be idle here, and its GPU processes are not foreign.
+        live[ounit] = cgroup_of_unit(host, prof, ounit)
     live_paths = {v for v in live.values() if v}
     hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
     p0, c0, s0, l0 = (probe.proc_table(host), probe.cpu_times(host),
@@ -107,12 +122,13 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     dt = max(host.monotonic() - t0, 1e-3)
 
     def is_own(cg: str) -> bool:
-        return is_own_cgroup(marker, cg)
+        return is_own_cgroup(marker, cg) or in_cgroups(cg, own_paths)
 
     def is_live(cg: str) -> bool:
         return in_cgroups(cg, live_paths)
 
-    act = cpu_activity(p0, p1, hz, dt, marker, live_paths, count_new=False)
+    act = cpu_activity(p0, p1, hz, dt, marker, live_paths, count_new=False,
+                       own_paths=own_paths)
     own_ticks = act["own_ticks"]
     # The gate judges kernel threads too: before a measurement nothing should make them busy.
     busy = [f"{x['comm']}({x['pid']}) {x['pct']:.0f}%" for x in act["foreign"]
@@ -176,11 +192,16 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
             add(WAIT, f"free VRAM {free:.0f} MiB, reference {vram_ref_mib:.0f} "
                       f"(tolerance {g['vram_tolerance_mib']})")
 
-    # Live Ollama must have nothing loaded.
+    # Live Ollama must have nothing loaded (a lease's subject: only its declared models).
     if prof["live"]["ollama_url"]:
         loaded = probe.ollama_loaded(host, prof["live"]["ollama_url"])
         if loaded is None:
             add(WAIT, "cannot ask Ollama what is loaded")
+        elif ollama_allowed is not None:
+            allowed = {probe.ollama_model(n) for n in ollama_allowed}
+            extra = [n for n in loaded if probe.ollama_model(n) not in allowed]
+            if extra:
+                add(WAIT, f"Ollama has undeclared models loaded: {extra}")
         elif loaded:
             add(WAIT, f"Ollama has models loaded: {loaded}")
 
@@ -204,12 +225,13 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
 
 
 def wait_for(host: Host, prof: dict, quiet: Quiet, token, session, duration_s,
-             vram_ref_mib=None, max_s=None, log=lambda m: None) -> dict:
+             vram_ref_mib=None, max_s=None, log=lambda m: None, ollama_allowed=None) -> dict:
     """Retry until pass or abort, or until max_s; the last record is returned."""
     max_s = prof["gate"]["wait_max_s"] if max_s is None else max_s
     start = host.monotonic()
     while True:
-        r = check(host, prof, quiet, token, session, duration_s, vram_ref_mib)
+        r = check(host, prof, quiet, token, session, duration_s, vram_ref_mib,
+                  ollama_allowed)
         if r["verdict"] != WAIT or host.monotonic() - start >= max_s:
             r["waited_s"] = round(host.monotonic() - start, 1)
             return r

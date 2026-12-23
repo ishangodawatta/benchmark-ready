@@ -74,9 +74,10 @@ def _sha256_file(path: str | None) -> str | None:
 
 def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | None = None,
           baseline: dict | None = None, profile_path: str | None = None,
-          repo: str | None = None) -> dict:
+          repo: str | None = None, restore: dict | None = None) -> dict:
     """The record now. `state` is the quiet state (toggles, stopped items), `lease` the
-    lease file, `baseline` the lease's baseline in use."""
+    lease file, `baseline` the lease's baseline in use, `restore` what the restore removed
+    for the lease (`lease_restore` in the quiet state)."""
     g = probe.gpu(host, GPU_RECORD_FIELDS)
     power = identity.gpu_power(host)
     plat = probe.platform(host)
@@ -87,6 +88,17 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
                  if t["kind"] == "gpu_clock_lock" and t["state"] == "applied"), None)
     cmdline = probe.first_line(host, "/proc/cmdline")
     units = st.get("units", [])
+    # `--harness DIR`: the caller's repository, as at lease start (public) and now.
+    caller_dir = (lease or {}).get("harness_dir")
+    caller_start = (lease or {}).get("harness_start") or {}
+    caller = None if not caller_dir else {"commit": caller_start.get("commit"),
+                                          "dirty": caller_start.get("dirty")}
+    caller_now = identity.git_revision(host, caller_dir, whole=True) if caller_dir else None
+    removed = [c.get("name") or c.get("id")
+               for c in (restore or {}).get("containers_removed") or [] if c.get("removed")]
+    unloaded = [x.get("model") for x in (restore or {}).get("ollama_unloaded") or []
+                if x.get("unloaded")]
+    subject = (lease or {}).get("subject")
     public = {
         "gpu": {
             "name": g.get("name"), "vbios": g.get("vbios_version"),
@@ -131,6 +143,15 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
             "units_masked": sum(1 for u in units if u.get("masked")),
             "units_stopped_only": sum(1 for u in units
                                       if not u.get("masked") and u.get("stopped_only")),
+            # `--keep-project`: how many compose projects this lease kept running on top of
+            # the profile (their names are private).
+            "kept_projects_extra": len((lease or {}).get("keep_projects") or []),
+            # Containers labelled with the lease's session, removed by its restore.
+            "labelled_containers_removed": len(removed),
+            # `--subject`: what the lease measured; model names and the unit are private.
+            "subject": None if not subject else {
+                "kind": subject.get("kind"), "models": len(subject.get("models") or []),
+                "unloaded": len(unloaded)},
         },
         "baseline": None if not baseline else {
             k: baseline.get(k) for k in ("cpu", "gpu", "fan", "at", "session")},
@@ -140,7 +161,8 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
             "end_category": end_category(lease.get("end_reason"))},
         "harness": {**(identity.git_revision(host, repo) or {"commit": None, "dirty": None}
                        if repo else {"commit": None, "dirty": None}),
-                    "profile_sha256": _sha256_file(profile_path)},
+                    "profile_sha256": _sha256_file(profile_path),
+                    "caller": caller},
     }
     private = {
         "kernel_cmdline": cmdline,
@@ -152,10 +174,46 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
         "command": (lease or {}).get("command"),
         "end_reason": (lease or {}).get("end_reason"),
         "owner_approved": (lease or {}).get("owner_approved"),
+        "kept_projects_extra": list((lease or {}).get("keep_projects") or []),
+        "harness_dir": caller_dir,
+        "labelled_containers_removed": removed,
+        "subject": None if not subject else {k: subject.get(k)
+                                             for k in ("kind", "models", "unit")},
+        "ollama_unloaded": unloaded,
     }
+    why = publish_blockers(public["harness"], caller, caller_now,
+                           (lease or {}).get("bench_harness_start"))
     return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),
             "comparability_key": key(public), "comparability_fields": list(KEY_FIELDS),
+            "publishable": not why, "not_publishable_because": why,
             "public": public, "private": private}
+
+
+def publish_blockers(harness: dict, caller: dict | None, caller_now: dict | None,
+                     bench_start: dict | None = None) -> list[str]:
+    """Why a lease's figures may not be published: this repository (bench.py's) must be
+    committed, the rule sessions follow, at lease start (`bench_start`, when the lease
+    recorded it) and now; and with `--harness`, the caller's repository must have been
+    clean at lease start, still be clean now and still be at the same commit."""
+    why = []
+    if bench_start is not None and bench_start.get("dirty") is not False:
+        why.append("harness had uncommitted changes at lease start"
+                   if bench_start.get("dirty") else "harness revision unknown at lease start")
+    if harness.get("dirty") is not False:
+        why.append("harness had uncommitted changes" if harness.get("dirty")
+                   else "harness revision unknown")
+    if caller is not None:
+        if caller.get("dirty") is not False:
+            why.append("caller's harness had uncommitted changes at lease start"
+                       if caller.get("dirty") else
+                       "caller's harness state unknown at lease start")
+        if caller_now is None or caller_now.get("dirty") is not False:
+            why.append("caller's harness has uncommitted changes at record"
+                       if (caller_now or {}).get("dirty") else
+                       "caller's harness state unknown at record")
+        if caller_now is not None and caller_now.get("commit") != caller.get("commit"):
+            why.append("caller's harness commit changed since lease start")
+    return why
 
 
 # Why a lease ended, as published: a fixed category, never the free text (which may name

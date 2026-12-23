@@ -5,6 +5,7 @@ this module; what code ran is in `identity`, model and binary files in `modelfil
 """
 from __future__ import annotations
 
+import datetime
 import json
 import math
 import os
@@ -280,6 +281,11 @@ def cgroup_usage_s(host: Host, cgroup: str | None) -> float | None:
 
 
 # Containers -------------------------------------------------------------------------------
+# A container with this label, naming the session of the lease that holds bench mode, is
+# that lease's own (`docker run --label benchmark-ready.session=$BENCH_SESSION ...`).
+SESSION_LABEL = "benchmark-ready.session"
+
+
 def containers(host: Host, all_: bool = False) -> list[dict] | None:
     r = host.run(["docker", "ps", "-q", "--no-trunc"] + (["-a"] if all_ else []), timeout=30)
     if not r.ok:
@@ -313,7 +319,36 @@ def container_record(d: dict) -> dict:
         "running": bool(state.get("Running")),
         "health": (state.get("Health") or {}).get("Status"),
         "restart": ((d.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name"),
+        "bench_session": labels.get(SESSION_LABEL),
     }
+
+
+def rfc3339_epoch(text: str | None) -> float | None:
+    """Epoch seconds of an RFC 3339 time as Docker prints it (nanoseconds, `Z` or an
+    offset); None if it is not one."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)",
+                     (text or "").strip())
+    if not m:
+        return None
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    try:
+        base = datetime.datetime.fromisoformat(m.group(1) + zone).timestamp()
+    except ValueError:
+        return None
+    return base + (float("0" + m.group(2)) if m.group(2) else 0.0)
+
+
+def container_started_at(host: Host, cid: str) -> float | None:
+    """When a container last started (epoch seconds), from `docker inspect`; None if
+    unknown."""
+    r = host.run(["docker", "inspect", cid], timeout=30)
+    if not r.ok:
+        return None
+    try:
+        d = json.loads(r.out)[0]
+    except (ValueError, IndexError):
+        return None
+    return rfc3339_epoch((d.get("State") or {}).get("StartedAt"))
 
 
 def container_pids(host: Host, cid: str) -> list[tuple[int, str]] | None:
@@ -370,6 +405,18 @@ def timers(host: Host) -> list[dict] | None:
 
 
 # Ollama -----------------------------------------------------------------------------------
+def ollama_model(name: str) -> str:
+    """A model name as Ollama reports it: the tag defaults to `latest` (`m1` is
+    `m1:latest`; a registry port is not a tag)."""
+    return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
+
+
+def ollama_unload(host: Host, url: str, name: str) -> None:
+    """Ask Ollama to unload one model now (`keep_alive: 0`); raises on failure."""
+    host.http_json(url.rstrip("/") + "/api/generate", timeout=60,
+                   body={"model": name, "keep_alive": 0})
+
+
 def ollama_loaded(host: Host, url: str) -> list[str] | None:
     """Names of models resident in Ollama; None if it cannot be asked."""
     if not url:

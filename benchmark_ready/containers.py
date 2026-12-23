@@ -24,17 +24,26 @@ def health_ok(recorded: str | None, now: str | None) -> bool:
     return HEALTH_RANK.get(now or "", -1) >= HEALTH_RANK["healthy"]
 
 
-def classify(prof: dict, cs: list[dict]) -> dict[str, list[dict]]:
-    """Running containers by what bench mode does with them: keep (kept and live
-    projects), ci, stop, unknown (in no profile list)."""
+def classify(prof: dict, cs: list[dict], keep_extra=(),
+             own_session: str | None = None) -> dict[str, list[dict]]:
+    """Running containers by what bench mode does with them: own (labelled with
+    `own_session`, the lease holding bench mode), keep (kept and live projects, and
+    `keep_extra`, a lease's `--keep-project` names), ci, stop, unknown (in no profile
+    list), other_labelled (labelled with any other session, ended or not: another
+    benchmark's, which bench mode never stops and refuses to start beside)."""
     c = prof["containers"]
-    keep = set(c["keep_projects"]) | set(prof["live"]["projects"])
-    out: dict[str, list[dict]] = {"keep": [], "ci": [], "stop": [], "unknown": []}
+    keep = set(c["keep_projects"]) | set(prof["live"]["projects"]) | set(keep_extra)
+    out: dict[str, list[dict]] = {"own": [], "other_labelled": [], "keep": [], "ci": [],
+                                  "stop": [], "unknown": []}
     for x in cs:
         if not x["running"]:
             continue
         p = x["project"]
-        if p in keep:
+        label = x.get("bench_session")
+        if label is not None:
+            out["own" if own_session and label == own_session
+                else "other_labelled"].append(x)
+        elif p in keep:
             out["keep"].append(x)
         elif p in c["ci_projects"]:
             out["ci"].append(x)
@@ -152,6 +161,49 @@ class Containers:
                 raise QuietError(f"docker stop failed for {x['name']}")
             rec["stopped"] = True
             self.save(st)
+
+    def remove_labelled(self, st: dict, session: str, seen: bool = False) -> dict[str, str]:
+        """`docker rm -f` every container, running or not, labelled with the lease's
+        session: the benchmark's own, never another session's. Each attempt is recorded in
+        `st["lease_restore"]["containers_removed"]` before it is made, and kept whatever
+        its outcome. A running container that will not go leaves the restore incomplete.
+        So does a Docker that cannot list containers once the lease has been `seen` to run
+        one of its own (with live-restore containers outlive dockerd; a busy dockerd can
+        fail a listing); otherwise that is recorded and the restore goes on."""
+        part = st.setdefault("lease_restore", {})
+        r = self.host.run(["docker", "ps", "-a", "--no-trunc", "--filter",
+                           f"label={probe.SESSION_LABEL}={session}",
+                           "--format", "{{.ID}} {{.Names}} {{.State}}"], timeout=30)
+        if not r.ok:
+            why = r.err.strip()[:200]
+            part["containers_list_error"] = why
+            self.save(st)
+            if seen:
+                return {"labelled-containers": f"cannot list (the lease ran one): {why}"}
+            return {"labelled-containers": f"ok (cannot list; the lease never ran one: "
+                                           f"{why})"}
+        done = part.setdefault("containers_removed", [])
+        results: dict[str, str] = {}
+        for line in r.out.splitlines():
+            cid, name, state = (line.split() + [None, None])[:3]
+            if not cid:
+                continue
+            item = {"id": cid, "name": name, "state": state, "removed": False,
+                    "at": utcnow()}
+            done.append(item)
+            self.save(st)
+            rr = self.host.run(["docker", "rm", "-f", cid], timeout=120)
+            key = f"labelled:{cid[:12]}"
+            err = rr.err.strip()[:200]
+            if rr.ok or "no such container" in err.lower():
+                item["removed"] = True
+                results[key] = "ok (removed)" if rr.ok else "ok (already gone)"
+            else:
+                item["error"] = err
+                results[key] = f"rm failed: {err}" if state == "running" else \
+                    f"ok (not running; rm failed: {err})"
+            self.save(st)
+        return results
 
     def restore(self, st: dict) -> dict[str, str]:
         results: dict[str, str] = {}

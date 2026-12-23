@@ -12,10 +12,11 @@ The items themselves live beside this module: containers (`containers`), panel a
 """
 from __future__ import annotations
 
+import contextlib
 import os
 
 from . import lease, probe
-from .cgroups import in_cgroups, is_own_cgroup
+from .cgroups import in_cgroups, is_own_cgroup, labelled_cgroups
 from .containers import Containers, classify
 from .display import Display
 from .errors import QuietError
@@ -37,6 +38,8 @@ class Quiet:
         self.containers = Containers(host, prof, self._save, self.log)
         self.display = Display(host, prof, self.dir, self.log)
         self.helper = RootHelper(host, prof, self.log)
+        self.last_restore: dict | None = None  # what the last restore here removed
+        self._locked = False  # this object holds the state lock (inside on, off, ...)
 
     # State ---------------------------------------------------------------------------------
     def state(self) -> dict | None:
@@ -45,19 +48,48 @@ class Quiet:
     def _save(self, st: dict) -> None:
         write_json_atomic(self.state_path, st)
 
-    def _lock(self) -> lease.StateLock:
+    @contextlib.contextmanager
+    def _lock(self):
         ensure_private_dir(self.dir)
-        return lease.StateLock(os.path.join(self.dir, "state.lock"), self.host)
+        with lease.StateLock(os.path.join(self.dir, "state.lock"), self.host):
+            self._locked = True
+            try:
+                yield
+            finally:
+                self._locked = False
+
+    def note_labelled_seen(self, st: dict | None, session: str | None) -> None:
+        """A listing found a running container labelled with the session of the lease
+        holding bench mode: keep `labelled_seen` in its lease part, saved at once, so a
+        restore that later cannot list containers knows one may still run."""
+        part = self.lease_part(st)
+        if not session or part.get("session") != session or part.get("labelled_seen"):
+            return
+        if self._locked:  # `st` is the locked state itself
+            part["labelled_seen"] = True
+            self._save(st)
+            return
+        with self._lock():
+            cur = self.state()
+            cp = self.lease_part(cur)
+            if cp.get("session") == session and not cp.get("labelled_seen"):
+                cp["labelled_seen"] = True
+                self._save(cur)
+        part["labelled_seen"] = True
 
     def _event(self, st: dict, kind: str, **kw) -> None:
         st.setdefault("events", []).append({"at": utcnow(), "kind": kind, **kw})
 
-    def other_bench(self, own: str | None = None) -> list[dict]:
-        """Benchmark processes (profile `other_bench.comm`) that are not this session's."""
+    def other_bench(self, own: str | None = None, lease_session: str | None = None
+                    ) -> list[dict]:
+        """Benchmark processes (profile `other_bench.comm`) that are not this session's:
+        neither in its units (`own`, the unit marker) nor in the containers labelled with
+        the session of the lease holding bench mode (`lease_session`)."""
         names = set(self.prof["other_bench"]["comm"])
         if not names:
             return []
         me = os.getpid()
+        own_paths = labelled_cgroups(self.host, lease_session)
         # Live services are never "other benchmarks", whatever their process names.
         live = [cg for cg in
                 [probe.unit_cgroup(self.host, u, True) for u in self.prof["live"]["user_units"]]
@@ -66,10 +98,26 @@ class Quiet:
         return [{"pid": pid, "comm": p["comm"]}
                 for pid, p in probe.proc_table(self.host).items()
                 if p["comm"] in names and pid != me and not is_own_cgroup(own, p["cgroup"])
-                and not in_cgroups(p["cgroup"], live)]
+                and not in_cgroups(p["cgroup"], live) and not in_cgroups(p["cgroup"], own_paths)]
+
+    @staticmethod
+    def lease_part(st: dict | None) -> dict:
+        """What a lease added to bench mode (`lease` in the state; empty otherwise): its
+        session (containers labelled with it are its own), `keep_projects_extra`
+        (`--keep-project`) and `subject` (`--subject ollama`: unit, url, models)."""
+        return (st or {}).get("lease") or {}
+
+    def _classify(self, st: dict | None, cs: list[dict]) -> dict[str, list[dict]]:
+        """`classify` with what this bench mode's lease keeps on top of the profile, so
+        quiet on, check, reconcile, the gate and every restore path see the same set."""
+        part = self.lease_part(st)
+        return classify(self.prof, cs, keep_extra=part.get("keep_projects_extra") or (),
+                        own_session=part.get("session"))
 
     # on --------------------------------------------------------------------------------------
-    def on(self, owner: dict) -> dict:
+    def on(self, owner: dict, lease_part: dict | None = None) -> dict:
+        """Enter bench mode for `owner`. A lease passes `lease_part`, which is
+        kept in the state for every later check and restore."""
         with self._lock():
             for f in self.prof["paths"]["foreign_state"]:
                 if os.path.exists(f):
@@ -85,17 +133,25 @@ class Quiet:
                     raise lease.LeaseError(why)
                 raise QuietError("a previous bench session ended without restoring "
                                  "(owner dead); run `quiet off` first")
-            return self._enter(owner)
+            return self._enter(owner, lease_part)
 
-    def _enter(self, owner: dict) -> dict:
+    def _enter(self, owner: dict, lease_part: dict | None = None) -> dict:
         own = f"{self.prof['units']['prefix']}-{owner['session']}"
-        others = self.other_bench(own)
+        others = self.other_bench(own, (lease_part or {}).get("session"))
         if others:  # never another session's processes to kill: wait for them instead
             raise QuietError(f"other benchmark processes running: {others}")
         cs = probe.containers(self.host)
         if cs is None:
             raise QuietError("cannot list containers (docker unavailable)")
-        cls = classify(self.prof, cs)
+        cls = self._classify({"lease": lease_part}, cs)
+        if cls["other_labelled"]:  # whatever containers.unknown says: never stopped
+            left = sorted(cls["other_labelled"], key=lambda x: x["name"])
+            raise QuietError(
+                "running containers labelled for another benchmark session: "
+                + ", ".join(f"{x['name']} ({x['id'][:12]}, session {x['bench_session']})"
+                            for x in left)
+                + "; once that session has ended, clear each with `docker rm -f "
+                + " ".join(x["id"][:12] for x in left) + "`")
         if cls["unknown"] and self.prof["containers"]["unknown"] == "refuse":
             raise QuietError("running containers in no profile list: "
                              + ", ".join(sorted(x["name"] for x in cls["unknown"])))
@@ -109,6 +165,8 @@ class Quiet:
             "display": self.display.record(),
             "events": [],
         }
+        if lease_part:
+            st["lease"] = lease_part
         if pending:
             for k in ("brightness", "volume", "muted"):
                 if pending.get(k) is not None:
@@ -272,8 +330,10 @@ class Quiet:
         for c in st["containers"]:
             if c["stopped"] and c["id"] in running_ids:
                 dev.append(f"container restarted: {c['name']}")
-        cls = classify(self.prof, cs)
-        for x in cls["unknown"] + cls["stop"] + cls["ci"]:
+        cls = self._classify(st, cs)
+        if cls["own"]:
+            self.note_labelled_seen(st, self.lease_part(st).get("session"))
+        for x in cls["unknown"] + cls["stop"] + cls["ci"] + cls["other_labelled"]:
             if x["id"] not in {c["id"] for c in st["containers"]}:
                 dev.append(f"new container running: {x['name']}")
         for u in st["units"]:
@@ -283,7 +343,7 @@ class Quiet:
                 dev.append(f"unit not quiet: {u['unit']} ({s['ActiveState']}, "
                            f"{s['LoadState']})")
         own = f"{self.prof['units']['prefix']}-{st['owner'].get('session')}"
-        for p in self.other_bench(own):
+        for p in self.other_bench(own, self.lease_part(st).get("session")):
             dev.append(f"other benchmark process: {p['comm']} ({p['pid']})")
         return dev
 
@@ -301,7 +361,7 @@ class Quiet:
                     self._event(st, "drift-left", item=c["name"], why="CI job running")
                     continue
                 ctl.stop(c["id"])
-        cls = classify(self.prof, cs)
+        cls = self._classify(st, cs)
         known = {c["id"] for c in st["containers"]}
         new = [x for x in cls["stop"] if x["id"] not in known]
         if new:
@@ -381,6 +441,22 @@ class Quiet:
         rebooted = st.get("boot_id") not in (None, probe.boot_id(self.host))
         results: dict[str, str] = {}
 
+        # The lease's own leftovers go first: its labelled containers.
+        part = self.lease_part(st)
+        if part.get("session"):
+            try:
+                results.update(self.containers.remove_labelled(
+                    st, part["session"], seen=bool(part.get("labelled_seen"))))
+            except Exception as e:  # noqa: BLE001 - one item never stops the rest
+                results["labelled-containers"] = f"error: {e!r}"
+        sub = part.get("subject") or {}
+        if sub.get("kind") == "ollama":
+            # After a reboot no loaded model can be the lease's: leave Ollama alone.
+            results.update({"subject:ollama": "after reboot: not the lease's"} if rebooted
+                           else self._unload_ollama(st, sub))
+        if part:
+            self.last_restore = st.get("lease_restore") or {}
+
         for t in st["toggles"]:
             if t["state"] != "undone":  # pending or applied: reset either way
                 results[f"toggle:{t['kind']}"] = "ok" if self._undo_toggle(st, t) else "failed"
@@ -395,8 +471,10 @@ class Quiet:
         results.update(self.display.restore(st["display"]))
 
         st["restore_results"] = results
+        # A display left pending, or a subject's model left loaded, does not hold bench mode
+        # (both are recorded; the next lease's gate waits for a loaded model).
         failed = {k: v for k, v in results.items()
-                  if not v.startswith("ok") and not k.startswith("display")
+                  if not v.startswith("ok") and not k.startswith(("display", "subject"))
                   and k.split(":", 1)[-1] not in waive}
         st["restored_at"] = utcnow()
         if failed:
@@ -418,6 +496,51 @@ class Quiet:
         os.unlink(self.state_path)
         self.log("off: restored " + ", ".join(sorted(results)) if results else "off: restored")
         return True
+
+    def _unload_ollama(self, st: dict, sub: dict) -> dict[str, str]:
+        """Unload the lease's declared Ollama models that are loaded now, and only those:
+        never an undeclared model, never a restart of the service or a change to its
+        environment. Each is recorded before Ollama is asked."""
+        url = sub.get("url") or self.prof["live"]["ollama_url"]
+        loaded = probe.ollama_loaded(self.host, url)
+        if loaded is None:
+            return {"subject:ollama": "not asked: Ollama cannot be reached"}
+        declared = {probe.ollama_model(n) for n in sub.get("models") or []}
+        done = st.setdefault("lease_restore", {}).setdefault("ollama_unloaded", [])
+        results: dict[str, str] = {}
+        for name in loaded:
+            if probe.ollama_model(name) not in declared:
+                continue
+            item = {"model": name, "unloaded": False, "at": utcnow()}
+            done.append(item)
+            self._save(st)
+            try:
+                probe.ollama_unload(self.host, url, name)
+                item["unloaded"] = True
+                results[f"subject:ollama:{name}"] = "ok (unloaded)"
+            except Exception as e:  # noqa: BLE001 - recorded; one item never stops the rest
+                item["error"] = repr(e)[:200]
+                results[f"subject:ollama:{name}"] = f"unload failed: {e!r}"[:200]
+            self._save(st)
+        return results
+
+    def lease_restore(self, session: str) -> dict | None:
+        """What restore removed for the lease `session`: from this object's last restore,
+        else from the newest history entry of that session (another process restored)."""
+        if self.last_restore is not None:
+            return self.last_restore
+        st = self.state()
+        if st is not None and st["owner"].get("session") == session:
+            return st.get("lease_restore")
+        if not os.path.isdir(self.history):
+            return None
+        names = sorted(n for n in os.listdir(self.history)
+                       if n.endswith(".json") and f"-{session}." in n)
+        for n in reversed(names):
+            h = read_json(os.path.join(self.history, n)) or {}
+            if h.get("owner", {}).get("session") == session:
+                return h.get("lease_restore") or {}
+        return None
 
     # Display left pending ---------------------------------------------------------------------
     def display_pending(self) -> dict | None:
@@ -442,5 +565,6 @@ class Quiet:
                 "units_stopped_only": [u["unit"] for u in st["units"]
                                        if not u["masked"] and u.get("stopped_only")],
                 "toggles": [t for t in st["toggles"] if t["state"] != "undone"],
+                **({"lease": self.lease_part(st)} if self.lease_part(st) else {}),
                 "deviations": self.check(st),
                 "restore_results": st.get("restore_results")}
