@@ -16,6 +16,15 @@ code or the defaults belongs to one project. A project's own services, container
 locks appear only as entries in the machine's host profile (for example as `[live]`
 services that must stay idle, or `[containers]` projects to stop).
 
+## Setting up for your workload
+
+[docs/workloads.md](docs/workloads.md) is the practical guide: first steps on a new
+machine, then, for each kind of benchmark (a single command, a server you send requests
+to, a model in a live Ollama, work in Docker containers, a CPU-only benchmark, GPU work
+outside a lease), the profile settings and `bench with` options to use, how to start its
+processes so they count as the benchmark's own, what most often contaminates a window and
+a minimal script. The rest of this README is the reference.
+
 ## Interface (the contract)
 
 Other projects and scripts depend on what this section lists. It changes only compatibly:
@@ -187,7 +196,8 @@ done
 ```
 
 The script keeps its own results; the window verdicts (`window-$i.json`) and the records
-in the lease folder say whether each measurement may be counted.
+in the lease folder say whether each measurement may be counted. For each kind of
+benchmark, see [docs/workloads.md](docs/workloads.md).
 
 ### Other commands and exit codes
 

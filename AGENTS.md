@@ -5,6 +5,9 @@ What the tools do, setup, the interface, the module map and tests are in
 [benchmark_ready/profile.py](benchmark_ready/profile.py). This file adds only what an agent
 changing the code needs to know.
 
+How to set the tools up for each kind of benchmark is in
+[docs/workloads.md](docs/workloads.md); keep it in step with the commands it describes.
+
 ## Scope
 
 These tools serve every project that benchmarks on the machine, not one product. Keep the
