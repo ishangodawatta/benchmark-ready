@@ -39,6 +39,8 @@ class FakeMachine(Host):
         self.session = "7"
         self.fail_start: set[str] = set()
         self.fail_rm: set[str] = set()
+        self.rm_gone: set[str] = set()
+        self.docker_fails = False  # every docker command fails (the daemon is down)
         self.killed: list[int] = []
         self.on_sleep = None  # hook(t) called on every sleep
         self.helper_calls: list[list[str]] = []
@@ -227,13 +229,19 @@ class FakeMachine(Host):
                 k, _, v = f.removeprefix("label=").partition("=")
                 ids = [i for i in ids if self.containers[i]["labels"].get(k) == v]
             if "--format" in a:  # only the form the code uses
-                assert a[a.index("--format") + 1] == "{{.ID}} {{.Names}}"
-                return Result(0, "".join(f"{i} {self.containers[i]['Name'][1:]}\n"
-                                         for i in ids))
+                assert a[a.index("--format") + 1] == "{{.ID}} {{.Names}} {{.State}}"
+                return Result(0, "".join(
+                    f"{i} {self.containers[i]['Name'][1:]} "
+                    f"{'running' if self.containers[i]['running'] else 'exited'}\n"
+                    for i in ids))
             return Result(0, "\n".join(ids) + ("\n" if ids else ""))
         if a[0] == "rm":
+            if a[-1] in self.rm_gone:  # removed by someone else after it was listed
+                self.containers.pop(a[-1], None)
+                return Result(1, "", f"Error response from daemon: No such container: "
+                                     f"{a[-1]}")
             if a[-1] not in self.containers or a[-1] in self.fail_rm:
-                return Result(1, "", "cannot remove")
+                return Result(1, "", "Error response from daemon: cannot remove container")
             del self.containers[a[-1]]
             return Result(0, a[-1])
         if a[0] == "inspect":
@@ -344,6 +352,8 @@ class FakeMachine(Host):
         self.envs.append((list(argv), env))
         cmd = argv[0]
         if cmd == "docker":
+            if self.docker_fails:
+                return Result(1, "", "Cannot connect to the Docker daemon")
             return self._docker(argv[1:])
         if cmd == "systemctl":
             return self._systemctl(argv[1:])

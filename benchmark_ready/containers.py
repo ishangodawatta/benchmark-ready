@@ -162,30 +162,40 @@ class Containers:
 
     def remove_labelled(self, st: dict, session: str) -> dict[str, str]:
         """`docker rm -f` every container, running or not, labelled with the lease's
-        session: the benchmark's own, never another session's. Each is recorded in
-        `st["lease_restore"]["containers_removed"]` before it is removed."""
+        session: the benchmark's own, never another session's. Each attempt is recorded in
+        `st["lease_restore"]["containers_removed"]` before it is made, and kept whatever
+        its outcome. Only a running container that will not go leaves the restore
+        incomplete; a Docker that cannot list containers runs none, so that is recorded
+        and the restore goes on."""
+        part = st.setdefault("lease_restore", {})
         r = self.host.run(["docker", "ps", "-a", "--no-trunc", "--filter",
                            f"label={probe.SESSION_LABEL}={session}",
-                           "--format", "{{.ID}} {{.Names}}"], timeout=30)
+                           "--format", "{{.ID}} {{.Names}} {{.State}}"], timeout=30)
         if not r.ok:
-            return {"labelled-containers": f"cannot list: {r.err.strip()[:200]}"}
-        done = st.setdefault("lease_restore", {}).setdefault("containers_removed", [])
+            why = r.err.strip()[:200]
+            part["containers_list_error"] = why
+            self.save(st)
+            return {"labelled-containers": f"ok (cannot list, so none is running: {why})"}
+        done = part.setdefault("containers_removed", [])
         results: dict[str, str] = {}
         for line in r.out.splitlines():
-            cid, _, name = line.strip().partition(" ")
+            cid, name, state = (line.split() + [None, None])[:3]
             if not cid:
                 continue
-            item = {"id": cid, "name": name or None, "removed": False, "at": utcnow()}
+            item = {"id": cid, "name": name, "state": state, "removed": False,
+                    "at": utcnow()}
             done.append(item)
             self.save(st)
             rr = self.host.run(["docker", "rm", "-f", cid], timeout=120)
             key = f"labelled:{cid[:12]}"
-            if rr.ok:
+            err = rr.err.strip()[:200]
+            if rr.ok or "no such container" in err.lower():
                 item["removed"] = True
-                results[key] = "ok (removed)"
+                results[key] = "ok (removed)" if rr.ok else "ok (already gone)"
             else:
-                done.remove(item)
-                results[key] = f"rm failed: {rr.err.strip()[:200]}"
+                item["error"] = err
+                results[key] = f"rm failed: {err}" if state == "running" else \
+                    f"ok (not running; rm failed: {err})"
             self.save(st)
         return results
 

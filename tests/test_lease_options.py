@@ -571,3 +571,49 @@ def test_model_names_match_with_the_default_tag():
     assert probe.ollama_model("m1") == probe.ollama_model("m1:latest") == "m1:latest"
     assert probe.ollama_model("m2:7b") == "m2:7b"
     assert probe.ollama_model("host:5000/ns/m3") == "host:5000/ns/m3:latest"
+
+
+
+# Review fixes ----------------------------------------------------------------------------------
+def test_docker_down_at_restore_does_not_hold_bench_mode(m, prof, tmp_path, capsys):
+    """A lease that used no containers: a Docker daemon that is down runs none."""
+    from fakes import make_profile
+    prof = make_profile(str(tmp_path), containers={"stop_projects": [], "ci_projects": [],
+                                                   "unknown": "stop"})
+    m.containers.clear()
+
+    def body(out, seen):
+        m.docker_fails = True
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    assert seen["rc"] == 0 and Quiet(m, prof).state() is None
+    hist = Quiet(m, prof).lease_restore(out["session"])
+    assert "Docker" in hist["containers_list_error"]
+    assert lease_rec(prof, out)["restored"] is True
+
+
+def test_a_listed_running_container_that_will_not_go_still_holds_bench_mode(m, prof,
+                                                                            tmp_path, capsys):
+    def body(out, seen):
+        labelled(m, "c3" * 32, "stuck-running", out["session"])
+        labelled(m, "d4" * 32, "stuck-exited", out["session"], running=False)
+        m.fail_rm.update({"c3" * 32, "d4" * 32})
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    st = Quiet(m, prof).state()
+    assert st["phase"] == "restore-incomplete"
+    res = st["restore_results"]
+    assert res["labelled:" + "c3" * 6].startswith("rm failed")
+    assert res["labelled:" + "d4" * 6].startswith("ok (not running; rm failed")
+    tried = {x["id"]: x for x in st["lease_restore"]["containers_removed"]}
+    assert tried["c3" * 32]["removed"] is False and "cannot remove" in tried["c3" * 32]["error"]
+
+
+def test_rm_of_a_container_already_gone_counts_as_removed(m, prof, tmp_path, capsys):
+    def body(out, seen):
+        labelled(m, "e5" * 32, "gone-meanwhile", out["session"])
+        m.rm_gone.add("e5" * 32)
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    assert Quiet(m, prof).state() is None
+    hist = Quiet(m, prof).lease_restore(out["session"])
+    assert hist["containers_removed"][0]["removed"] is True
+    assert record_of(prof, out, "restore")["private"]["labelled_containers_removed"] == [
+        "gone-meanwhile"]
