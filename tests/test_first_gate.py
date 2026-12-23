@@ -165,8 +165,8 @@ def test_the_command_starts_promptly_and_ready_still_waits(m, prof, tmp_path, ca
     assert seen["status"]["lease"]["first_gate"] == fg, "bench status shows it"
     assert rec["first_gate"] == fg and code == 0
     rc, r = seen["ready"]
-    if kind == "timer" and rc == 0:  # ready waited the timer out within its budget
-        assert r["gate"]["waited_s"] >= 250, r["gate"]
+    if kind == "timer":  # ready waits the timer out within its 5-minute budget
+        assert rc == 0 and r["gate"]["waited_s"] >= 250, (rc, r)
     else:
         assert rc == 75 and any(needle in x for x in r["reasons"]), (kind, r)
 
@@ -305,7 +305,26 @@ def test_the_first_gates_wait_is_capped_by_the_lease_deadline(m, prof, tmp_path,
     code, rec, seen = start(m, prof, tmp_path, capsys, monkeypatch, late_drift)
     assert seen is None and code == leases.NOT_YET
     w = rec["first_gate"]["waited_s"]
-    assert 100 <= w <= 100 + prof["gate"]["poll_s"] + prof["gate"]["sample_s"], w
+    assert 100 - 2 * prof["gate"]["sample_s"] <= w <= 100, w
+    assert m.t <= float(rec["deadline"]), "the first gate ended before the deadline"
+
+
+def test_a_first_gate_stopped_mid_wait_is_recorded(m, prof, tmp_path, capsys, monkeypatch):
+    def stopped_drift(m, prof, mp):
+        _drift(m, prof, mp)
+        n = {"i": 0}
+        plain = m.sleep
+
+        def sleep(s):
+            n["i"] += 1
+            if n["i"] == 3:
+                raise leases.Stopped("SIGTERM")
+            plain(s)
+        mp.setattr(m, "sleep", sleep)
+    code, rec, seen = start(m, prof, tmp_path, capsys, monkeypatch, stopped_drift)
+    assert seen is None
+    fg = rec["first_gate"]
+    assert fg["interrupted"] is True and fg["verdict"] is None and fg["waited_s"] > 0
 
 
 # The other callers of the gate judge everything, as before -----------------------------------

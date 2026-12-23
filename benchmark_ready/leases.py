@@ -506,9 +506,19 @@ def run(host: Host, prof: dict, profile_path: str | None, session: str,
         if cool["result"] == "timeout":
             raise LeaseFailure(NOT_YET, f"cool-down timed out: {cool['reason']}")
         _phase(host, rec, "gate", None, log)
-        g = gate.wait_for(host, prof, q, token, session, GATE_DURATION_S, None,
-                          max_s=_left(host, rec, prof["gate"]["wait_max_s"]),
-                          defer=FIRST_GATE_DEFER, log=log)
+        # Leave room for the last check's own sample, so the wait ends before the deadline.
+        gate_max = max(0.0, _left(host, rec, prof["gate"]["wait_max_s"])
+                       - prof["gate"]["sample_s"])
+        gate_start = host.monotonic()
+        try:
+            g = gate.wait_for(host, prof, q, token, session, GATE_DURATION_S, None,
+                              max_s=gate_max, defer=FIRST_GATE_DEFER, log=log)
+        except BaseException:  # stopped or failed mid-wait: record that it did not finish
+            rec["first_gate"] = {"verdict": None, "reasons": [], "deferred": [],
+                                 "waited_s": round(host.monotonic() - gate_start, 1),
+                                 "at": utcnow(), "interrupted": True}
+            leasefile.save(rec)
+            raise
         rec["first_gate"] = {"verdict": g["verdict"], "reasons": g["reasons"],
                              "deferred": g["deferred"], "waited_s": g["waited_s"],
                              "at": utcnow()}

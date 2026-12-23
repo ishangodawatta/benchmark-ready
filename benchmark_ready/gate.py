@@ -262,4 +262,6 @@ def wait_for(host: Host, prof: dict, quiet: Quiet, token, session, duration_s,
         pause = prof["gate"]["poll_s"]
         if r["wait_until"]:
             pause = max(pause, min(r["wait_until"] - host.now(), max_s))
+        # Never sleep past max_s: the last check comes at max_s, not up to poll_s later.
+        pause = min(pause, max(max_s - (host.monotonic() - start), 0.0))
         host.sleep(pause)

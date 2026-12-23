@@ -64,15 +64,15 @@ bench restore --token T                          # prepare and restore: manual u
   machine is prepared (dead-man timer armed, GPU lock taken, bench mode on, toggles
   applied, prepare record written, the lease's own idle baseline measured, cool-down,
   first gate), then `CMD` runs in the same unit with `BENCH_TOKEN`, `BENCH_SESSION` and
-  `BENCH_LEASE_DIR` exported (see "Environment" below). Preparation's gate checks only
-  faults that need a person, drift of the quiet state, values that cannot be read, an
-  unknown nvidia-powerd state, a live service that restarted and Ollama with nothing
-  loaded; transient conditions (timers, swap, busy processes, a busy GPU) are left to
-  `ready` ("First gate" under "A lease"). The lease holds the GPU lock for its whole
-  life, so `CMD` must not take it again. When `CMD` ends, crashes or reaches `--max`, the machine is
-  restored; `CMD` and everything it started (its process group) are stopped first. Its
-  output is in the lease folder's `command.log` and the unit's journal. An agent launches
-  `with` and polls `bench status`.
+  `BENCH_LEASE_DIR` exported (see "Environment" below). Preparation's gate stops only
+  for faults that need a person, drift of the quiet state, values that cannot be read,
+  an unknown nvidia-powerd state and a live service that restarted, and waits for Ollama
+  to have nothing loaded; transient conditions (timers, swap, busy processes, a busy
+  GPU) are left to `ready` ("First gate" under "A lease"). The lease holds the GPU lock
+  for its whole life, so `CMD` must not take it again. When `CMD` ends, crashes or
+  reaches `--max`, the machine is restored; `CMD` and everything it started (its
+  process group) are stopped first. Its output is in the lease folder's `command.log`
+  and the unit's journal. An agent launches `with` and polls `bench status`.
 - **`ready`**, between iterations: optional swap reset through the root helper (when more
   than `--swap-reset-above` MiB is in use), the baseline's life-cycle, cool-down and the
   gate for an iteration of `--duration` seconds. It is the full quiet check, so call it
@@ -452,10 +452,11 @@ The design behind `with` (and `prepare`), for anyone changing it.
   judges them with the real `--duration` (and can reset swap). An abort still ends the
   lease with exit 4. Drift of the quiet state, a value that cannot be read, an unknown
   nvidia-powerd state, a live service that restarted and Ollama with any model loaded are
-  still waited for, up to `gate.wait_max_s` capped by the
-  lease's deadline, then the lease ends with 75. The result is kept as `first_gate`
-  (`verdict`, `reasons`, `deferred`, `waited_s`, `at`) in `lease.json`, shown by
-  `bench status` and logged. A window opened without `ready` on a machine that is busy
+  still waited for, up to `gate.wait_max_s` capped by the lease's deadline (less one
+  gate sample, so the wait ends first), then the lease ends with 75. The result is kept
+  as `first_gate` (`verdict`, `reasons`, `deferred`, `waited_s`, `at`) in `lease.json`,
+  shown by `bench status` and logged; a wait stopped part-way (`bench restore`, the
+  dead-man) is kept with `verdict` null and `interrupted: true`. A window opened without `ready` on a machine that is busy
   or swapping is judged contaminated at `window close`.
 - **Baselines.** A lease uses only baselines it measured itself (in its folder), replaces
   one past `thermal.baseline_max_age_s`, and never adopts one warmer than its first by more
