@@ -44,7 +44,8 @@ manual bench mode's timer call it by path, through the hidden subcommands `drive
 
 ```
 bench with --max DUR [--owner-approved TEXT] [--idle DUR] [--wait-lease DUR]
-           [--toggle K=V]... [--follow] -- CMD...
+           [--toggle K=V]... [--keep-project NAME]... [--harness DIR]
+           [--subject ollama --ollama-model NAME...] [--follow] -- CMD...
 bench ready  --token T --duration S [--wait DUR] [--swap-reset-above MIB]
 bench window open  --token T [--duration S]      # -> {"window": ID}
 bench window close --token T --window ID         # verdict
@@ -52,7 +53,8 @@ bench exec   --token T [--name N] -- CMD...
 bench record --token T [--public] [--out PATH]
 bench status | probe | identity | recover | swap-reset
 bench prepare --max DUR (--owner-pid PID | --idle DUR) [--owner-approved TEXT]
-              [--wait-lease DUR] [--toggle K=V]...
+              [--wait-lease DUR] [--toggle K=V]... [--keep-project NAME]...
+              [--harness DIR] [--subject ollama --ollama-model NAME...]
 bench restore --token T                          # prepare and restore: manual use only
 ```
 
@@ -100,6 +102,27 @@ never started within 5 minutes, is stale and taken over). `--idle` applies to `w
 waits for another lease or session to end instead of refusing. `--toggle` takes
 `gpu_clock_lock=MIN,MAX` (MHz; one value locks both), `cpu_turbo=on|off` or
 `swappiness=N` (0 to 100); toggles need the root helper and are restored per item.
+
+Options of `with` and `prepare` that describe the benchmark (all optional; without them a
+lease behaves as before; a bad value exits 2 before anything starts):
+
+- `--keep-project NAME` (repeatable) keeps a compose project running for this lease only,
+  on top of the profile's `containers.keep_projects`; the next lease follows the profile
+  again. NAME must be a compose project with a running container when the lease starts.
+  One that the profile stops (`stop_projects`, `ci_projects`) is allowed and logged. The
+  names are kept in the lease and in the quiet state, so the gate, `quiet check`,
+  reconcile and every restore path see the same set.
+- `--harness DIR` names the caller's git repository. Its commit and dirty state at lease
+  start are recorded (`public.harness.caller`; the path only in the private part), and a
+  tree dirty at lease start or at `record` makes the run not publishable (below). DIR must
+  be a git repository with a commit.
+- `--subject ollama` with `--ollama-model NAME` (repeatable, at least one; only with
+  `--subject ollama`) makes the profile's live Ollama (`live.ollama_unit`,
+  `live.ollama_url`, both needed) what the lease measures. See "Subject: Ollama" under "A
+  lease".
+
+A Docker container started with `--label benchmark-ready.session=$BENCH_SESSION` is the
+lease's own (see "Labelled containers" under "A lease").
 
 **Environment.** A lease's units get only `PATH`, `HOME`, `LANG`, `TZ`,
 `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the caller, passed by name. The token
@@ -293,7 +316,8 @@ Modules of the `benchmark_ready` package, by what they own:
   no timer due within the iteration, live services idle (cgroup CPU), no busy or forbidden
   process (exact `comm`; the session's own processes recognised by cgroup), no swapping, no
   foreign GPU process, free VRAM within tolerance of the session reference, Ollama with
-  nothing loaded (when the profile names one), mains power, the expected power profile and,
+  nothing loaded (when the profile names one; inside a lease whose subject is Ollama, only
+  its declared models), mains power, the expected power profile and,
   when `gate.nvidia_powerd` is not `any`, nvidia-powerd in the expected state (see "GPU
   power").
 - **thermal**: the only definition of "cool". Rolling median of the CPU package, GPU within
@@ -374,7 +398,8 @@ The design behind `with` (and `prepare`), for anyone changing it.
   tool call can end and its shell exit without effect.
 - **Own processes.** Everything in a unit named under the marker `<prefix>-<session>`
   (`.service`, or `-*.service` / `-*.scope`) is the benchmark's own: the command, `exec`
-  units, the window sampler and the baseline unit. Anything else, an agent's own shell
+  units, the window sampler and the baseline unit; so are the lease's labelled containers
+  and, in a window, its subject's unit (both below). Anything else, an agent's own shell
   included, is foreign to the gate and the contamination rule. `exec` units are bound to
   the lease unit (`BindsTo=`) and are also stopped explicitly before the restore.
 - **The second line.** The dead-man timer ends a lease once `--max` has passed, its unit
@@ -404,6 +429,32 @@ The design behind `with` (and `prepare`), for anyone changing it.
   the foreign CPU; run from the lease's command they are already own and nothing is
   recorded (`/proc/self/cgroup` tells which). The systemd manager's work to start and stop
   the sampler counts as foreign (milliseconds).
+- **Labelled containers.** A running Docker container with the label
+  `benchmark-ready.session=<S>`, S being the session of the lease that holds bench mode
+  (`$BENCH_SESSION` in its command), is the lease's own: it is exempt from
+  `containers.unknown = "refuse"` and never stopped as unknown by `quiet on` or reconcile,
+  and its cgroup (systemd's `docker-<id>.scope`) counts as own CPU, I/O and GPU in windows
+  and in the gate, as do `other_bench` processes inside it. A label naming any other
+  session, ended or not, makes the container unknown. Every restore (the lease unit,
+  ExecStopPost, the dead-man, `recover`, `quiet off`) first runs `docker rm -f` on each
+  container `docker ps -a --filter label=benchmark-ready.session=<S>` lists, recording
+  each before it is removed; then the quiet state is restored. A container that cannot be
+  listed or removed leaves the restore incomplete (`quiet off --waive labelled-containers`,
+  or `--waive` with the container's first 12 id characters, waives it).
+- **Subject: Ollama.** With `--subject ollama`, preparation still needs Ollama with nothing
+  loaded (the first gate waits as always). From then on, `ready`'s gate allows the
+  declared models and waits for any other; `window open` and `window close` record what
+  `/api/ps` shows (`ollama: {open, close}` in the window's result), and any undeclared
+  model at either end, or an Ollama that cannot be asked, contaminates the window. In a
+  window Ollama's unit is the benchmark's own: its CPU is not judged against
+  `live_cpu_s_max` or `ollama_cpu_s_max` (it leaves `live_cpu_s`), and its GPU processes
+  are not foreign. Names match with Ollama's default tag (`m1` is `m1:latest`). Every
+  restore path unloads the declared models that are loaded, and only those, with a POST of
+  `{"model": NAME, "keep_alive": 0}` to `<ollama_url>/api/generate`, recorded before each
+  request; it never restarts `ollama.service`, changes its environment or unloads an
+  undeclared model. An unload that fails, or an Ollama that cannot be reached, is recorded
+  but does not hold bench mode: the next lease's first gate waits for a model still
+  loaded.
 - **Files.** `<paths.state_dir>/leases/<session>/` (mode 700; with the default state
   directory, `~/.local/state/benchmark-ready/leases/<session>/`): `lease.json`,
   `env.json`, `heartbeat.json`, `units.jsonl`, `ready.json`, `baseline.json`,
@@ -427,13 +478,22 @@ key:
   charge limit.
 - `public.kernel`: release, sha256 of the command line, transparent huge pages, swappiness.
 - `public.bench_mode`: toggles with their originals, counts of stopped containers and
-  masked or stopped units; `public.baseline`; `public.lease` (mode, limits, times, and
-  `end_category`, one of a fixed set such as `command-ok`, `max-duration`, `idle` or
-  `prepare-failed`); `public.harness`: this repository's commit and dirty state, the profile's
-  sha256.
+  masked or stopped units, `kept_projects_extra` (projects kept by `--keep-project`),
+  `labelled_containers_removed` (by the restore) and `subject` (`null`, or the kind with
+  the numbers of declared and unloaded models); `public.baseline`; `public.lease` (mode,
+  limits, times, and `end_category`, one of a fixed set such as `command-ok`,
+  `max-duration`, `idle` or `prepare-failed`); `public.harness`: this repository's commit
+  and dirty state, the profile's sha256 and `caller` (`--harness`: the caller's commit and
+  dirty state at lease start, else `null`).
 - `private`: the kernel command line, the profile's path, container and unit names, the
-  lease folder, the command, the end reason in full and the owner's approval
-  (`--owner-approved`).
+  lease folder, the command, the end reason in full, the owner's approval
+  (`--owner-approved`), the extra kept projects, the caller's repository path
+  (`harness_dir`), the names of the labelled containers removed, the subject (kind, models,
+  unit) and the models unloaded.
+- `publishable` and `not_publishable_because`: whether the figures may be published.
+  Not when this repository had uncommitted changes (or its revision is unknown), the rule
+  sessions follow, nor, with `--harness`, when the caller's tree was dirty at lease start
+  or is dirty when the record is made.
 
 `comparability_key` is the sha256 of the canonical JSON of `[[field, value], ...]` over the
 fixed list `comparability_fields` (`KEY_FIELDS` in
