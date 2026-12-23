@@ -56,6 +56,18 @@ def cgroup_of_unit(host: Host, prof: dict, unit: str) -> str | None:
         probe.unit_cgroup(host, unit, user=not user)
 
 
+SCOPE = re.compile(r"docker-[0-9a-f]{64}\.scope")
+
+
+def container_scope(cg: str) -> str | None:
+    """The container scope (systemd cgroup driver: `docker-<id>.scope`) a cgroup is in."""
+    segs = cg.split("/")
+    for i, seg in enumerate(segs):
+        if SCOPE.fullmatch(seg):
+            return "/".join(segs[:i + 1])
+    return None
+
+
 def labelled_cgroups(host: Host, session: str | None) -> set[str]:
     """The cgroups (systemd's `docker-<id>.scope`) of the running containers labelled with
     the lease's session: the benchmark's own."""

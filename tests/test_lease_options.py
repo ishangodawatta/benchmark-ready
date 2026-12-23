@@ -575,7 +575,6 @@ def test_model_names_match_with_the_default_tag():
     assert probe.ollama_model("host:5000/ns/m3") == "host:5000/ns/m3:latest"
 
 
-
 # Review fixes ----------------------------------------------------------------------------------
 def test_docker_down_at_restore_does_not_hold_bench_mode(m, prof, tmp_path, capsys):
     """A lease that used no containers: a Docker daemon that is down runs none."""
@@ -621,7 +620,6 @@ def test_rm_of_a_container_already_gone_counts_as_removed(m, prof, tmp_path, cap
         "gone-meanwhile"]
 
 
-
 def test_benchs_own_tree_dirty_at_lease_start_blocks_publishing(m, prof, tmp_path, capsys,
                                                                repos):
     m.git_repos[supervise.REPO]["dirty"] = True
@@ -665,3 +663,42 @@ def test_the_caller_dirty_check_covers_the_whole_repository(m, prof, tmp_path, c
     assert pub["publishable"] is False
     status = [c for c in m.calls if c[:1] == ["git"] and repos in c and "status" in c]
     assert status and all("." not in c for c in status)
+
+
+def test_window_close_lists_labelled_containers_after_the_closing_counters(
+        m, prof, tmp_path, capsys, monkeypatch):
+    """Nothing calls Docker between the opening and closing counters; a labelled
+    container started inside the window still counts as own."""
+    from benchmark_ready import contamination
+    marks = {}
+    real_open, real_close = contamination.Window.open, contamination.Window.close
+
+    def mark_open(self):
+        r = real_open(self)
+        marks.setdefault("open", []).append(len(m.calls))
+        return r
+
+    def mark_close(self, *a, **kw):
+        marks.setdefault("close_start", []).append(len(m.calls))
+        r = real_close(self, *a, **kw)
+        marks.setdefault("close", []).append(len(m.calls))
+        return r
+    monkeypatch.setattr(contamination.Window, "open", mark_open)
+    monkeypatch.setattr(contamination.Window, "close", mark_close)
+
+    def body(out, seen):
+        seen["plain"] = window(m, tmp_path, capsys, out["token"])
+
+        def start_own():
+            cg = labelled(m, "f6" * 32, "own-late", out["session"])
+            m.add_proc(7601, "worker", 3000, cg)
+            m.add_cgroup_cpu(cg, 30.0)
+        seen["late"] = window(m, tmp_path, capsys, out["token"], start_own)
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    for i in range(2):
+        inside = m.calls[marks["open"][i]:marks["close"][i]]
+        assert not [c for c in inside if c[0] == "docker"], inside
+    assert seen["plain"][0] == 0
+    rc, r = seen["late"]
+    assert rc == 0, r["reasons"]
+    assert r["counters"]["foreign_cpu_s"] == 0

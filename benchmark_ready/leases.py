@@ -897,7 +897,9 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     if not _self_is_own(host, prof, rec):
         supervise.account_deadman_cpu(rec["dir"])  # this process, all inside the window
     win = _load_window(host, prof, rec, o["live"], o["counters"])
-    win.close(own_paths=cgroups.labelled_cgroups(host, rec["session"]))
+    win.close()
+    # Listed after the closing counters, so no Docker call falls inside the window.
+    win.adopt(cgroups.labelled_cgroups(host, rec["session"]))
     if o.get("sampler"):
         host.run(["systemctl", "--user", "stop", o["sampler"]], timeout=60)
     la, ta = cgroups.cgroup_cpu(host, o["live"]), probe.timers(host)

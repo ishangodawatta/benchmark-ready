@@ -140,23 +140,36 @@ class Window:
                     if self.is_own(p["cgroup"])}
         return self
 
-    def close(self, own_paths=()) -> None:
-        """`own_paths`: own cgroups that appeared within the window (a labelled container
-        started by the benchmark)."""
+    def close(self) -> None:
+        """Read the closing counters. Only files are read here: own cgroups named later
+        (`adopt`, a lease's labelled containers, listed through Docker after this) use
+        the usage and I/O of every container scope, read now."""
         h = self.host
-        self.own_paths |= set(own_paths)
         self.p1, self.sw1, self.d1 = probe.proc_table(h), probe.swap_pages(h), \
             probe.disk_bytes(h)
-        tot1 = probe.cgroup_total_s(h)
+        self.tot1 = probe.cgroup_total_s(h)
         self.dm_d = round(max(0.0, deadman_cpu_s(self.sdir) - self.dm0), 3)
-        live1 = cgroups.cgroup_cpu(h, self.live)
+        self.live1 = cgroups.cgroup_cpu(h, self.live)
+        scopes = {cg for cg in (cgroups.container_scope(p["cgroup"])
+                                for p in self.p1.values()) if cg}
+        read = self.own_cg0 | cgroups.own_cgroups(self.own, self.p1) | self.own_paths | scopes
+        self.usage1 = {cg: probe.cgroup_usage_s(h, cg) for cg in read}
+        self.io1 = {pid: probe.proc_io(h, pid) for pid, p in self.p1.items()
+                    if self.is_own(p["cgroup"]) or cgroups.container_scope(p["cgroup"])}
+        self.adopt()
+
+    def adopt(self, own_paths=()) -> None:
+        """Count `own_paths` (own cgroups that appeared within the window, such as a
+        labelled container the benchmark started) as own, from the closing counters."""
+        self.own_paths |= set(own_paths)
         self.own_cg = self.own_cg0 | cgroups.own_cgroups(self.own, self.p1) | self.own_paths
-        self.own_d = sum(max(0.0, (probe.cgroup_usage_s(h, cg) or 0.0)
+        self.own_d = sum(max(0.0, (self.usage1.get(cg) or 0.0)
                              - (self.own0.get(cg) or 0.0)) for cg in self.own_cg)
+        live1 = self.live1
         live_d = sum(max(0.0, live1[k] - self.live0[k]) for k in self.live
                      if self.live0.get(k) is not None and live1.get(k) is not None)
-        self.foreign_cpu = None if self.tot0 is None or tot1 is None else \
-            round(max(0.0, (tot1 - self.tot0) - self.own_d - live_d - self.dm_d), 3)
+        self.foreign_cpu = None if self.tot0 is None or self.tot1 is None else \
+            round(max(0.0, (self.tot1 - self.tot0) - self.own_d - live_d - self.dm_d), 3)
         # Own I/O per process (/proc/PID/io): the io controller is not delegated to user
         # units, so the units' io.stat does not exist. Own processes that exit within the
         # window are missed, which errs towards contamination.
@@ -164,7 +177,7 @@ class Window:
         for pid, p in self.p1.items():
             if not self.is_own(p["cgroup"]):
                 continue
-            now, then = probe.proc_io(h, pid), self.io0.get(pid) or (0, 0)
+            now, then = self.io1.get(pid), self.io0.get(pid) or (0, 0)
             if now:
                 self.own_r += max(0, now[0] - then[0])
                 self.own_w += max(0, now[1] - then[1])
