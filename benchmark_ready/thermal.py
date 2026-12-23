@@ -173,7 +173,10 @@ class Settle:
         else:
             self.missing_since = None
         self.window.append(s)
-        self.window = [x for x in self.window if s["t"] - x["t"] <= th["settle_window_s"]]
+        # Keep the newest sample at least settle_window_s old, so the window fills on a
+        # real loop, whose period is always a little over interval_s.
+        while len(self.window) > 1 and s["t"] - self.window[1]["t"] >= th["settle_window_s"]:
+            self.window.pop(0)
         reasons = []
         if busy is None:
             reasons.append("cannot read the process table")
@@ -254,15 +257,23 @@ class ForeignWatch:
         self.live_paths = {v for v in cgroups.live_cgroups(host, prof).values() if v}
         self.hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
         self.totals: dict[tuple[str, int], dict] = {}
-        self.p0, self.t0 = probe.proc_table(host), host.monotonic()
+        self.p0: dict | None = None
+        self.t0 = host.monotonic()
+        self.started = False
 
     def check(self) -> list[str] | None:
         """The busy processes since the last check; None if the process table could not
-        be read."""
+        be read. The first check only takes the starting reading: a span of a fraction
+        of a second would make a few clock ticks look busy."""
         p1, t1 = probe.proc_table(self.host), self.host.monotonic()
+        first, self.started = not self.started, True
         p0, dt = self.p0, max(t1 - self.t0, 1e-3)
         self.p0, self.t0 = p1, t1
-        if not p0 or not p1:
+        if not p1:
+            return None
+        if first:
+            return []
+        if not p0:
             return None
         act = cgroups.cpu_activity(p0, p1, self.hz, dt, self.marker, self.live_paths,
                                    count_new=False, own_paths=self.own_paths)

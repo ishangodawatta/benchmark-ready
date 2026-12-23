@@ -288,3 +288,28 @@ def test_a_lease_uses_a_settle_baseline(machine, tmp_path, capsys, monkeypatch):
     b = json.load(open(os.path.join(lease_rec(prof, out)["dir"], "baseline.json")))
     assert b["mode"] == "settle" and b["valid"] and b["session"] == out["session"]
     assert b["span_s"] < prof["thermal"]["baseline_min_s"]
+
+
+@pytest.mark.parametrize("extra", [0.03, 0.15, 1.7])
+def test_settles_when_the_real_period_is_longer_than_interval_s(sprof, extra):
+    """A real loop takes interval_s plus the time to sample, never exactly interval_s."""
+    th = sprof["thermal"]
+    period = th["interval_s"] + extra
+    st = thermal.Settle(sprof)
+    out = [st.feed({"t": i * period, "cpu": 50.0, "gpu": 45.0, "fan": 2000.0}, [])
+           for i in range(80)]
+    first = out.index("settled")
+    span = st.window[-1]["t"] - st.window[0]["t"]
+    assert th["settle_window_s"] <= span < th["settle_window_s"] + period
+    assert first * period < flat_settle_s(th) + th["settle_consecutive"] * period
+
+
+def test_a_baseline_with_slow_sampling_settles(machine, sprof, tmp_path, monkeypatch):
+    th = sprof["thermal"]
+    drive(machine)
+    plain = machine.sleep
+    monkeypatch.setattr(machine, "sleep", lambda s: plain(s + 0.2))
+    rec = thermal.baseline(machine, sprof, str(tmp_path / "b.json"))
+    assert rec["valid"], rec["reasons"]
+    assert rec["settle_s"] < flat_settle_s(th) + 2 * th["interval_s"]
+    assert rec["restarts"] == []
