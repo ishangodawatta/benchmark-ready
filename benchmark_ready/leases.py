@@ -115,6 +115,37 @@ def parse_toggles(items: list[str] | None) -> dict:
 
 
 # Front end: with, prepare ---------------------------------------------------------------------
+def check_keep_projects(host: Host, prof: dict, names: list[str] | None,
+                        log=_stderr) -> tuple[list[str], int, str | None]:
+    """`--keep-project NAME`: each must be a compose project with a running container now
+    (else a usage error). One the profile stops (stop_projects, ci_projects) is allowed for
+    this lease and logged. Returns (the sorted names, exit code, why not)."""
+    names = sorted(set(names or []))
+    if not names:
+        return [], OK, None
+    cs = probe.containers(host)
+    if cs is None:
+        return [], REFUSED, "--keep-project: cannot list containers (docker unavailable)"
+    up = {c["project"] for c in cs if c["running"] and c["project"]}
+    missing = [n for n in names if n not in up]
+    if missing:
+        return [], USAGE, ("--keep-project: not a running compose project: "
+                           + ", ".join(repr(n) for n in missing))
+    c = prof["containers"]
+    for n in names:
+        for key in ("stop_projects", "ci_projects"):
+            if n in c[key]:
+                log(f"--keep-project {n}: in containers.{key}; kept running for this lease")
+    return names, OK, None
+
+
+def quiet_lease(rec: dict) -> dict:
+    """What the lease adds to bench mode, kept in the quiet state so that every check and
+    restore path (ExecStopPost, the dead-man, recover) sees the same set."""
+    return {"session": rec["session"],
+            "keep_projects_extra": list(rec.get("keep_projects") or [])}
+
+
 def _busy(host: Host, prof: dict, q: Quiet) -> tuple[str | None, bool]:
     """Why the machine cannot take a new lease now, and whether waiting can help."""
     st = q.state()
@@ -139,13 +170,16 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
           toggles: dict | None = None, command: list[str] | None = None,
           wait_lease_s: float = 0, follow: bool = False, cwd: str | None = None,
           env: dict | None = None, owner_approved: str | None = None,
-          log=_stderr) -> tuple[int, dict]:
+          keep_projects: list[str] | None = None, log=_stderr) -> tuple[int, dict]:
     owner_approved = (owner_approved or "").strip() or None
     if max_s > MAX_UNATTENDED_S and owner_approved is None:
         return REFUSED, {"error": (
             f"refused: --max {max_s} s is above {MAX_UNATTENDED_S // 3600} h; a longer "
             "lease needs the owner's approval. Ask the owner, then pass --owner-approved "
             "\"<who and when>\"")}
+    keep_projects, code, why = check_keep_projects(host, prof, keep_projects, log)
+    if why is not None:
+        return code, {"error": why}
     q = Quiet(host, prof, log)
     now = host.now()
     session = f"lease-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}-" \
@@ -178,7 +212,7 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
         "max_s": int(max_s), "idle_s": idle_s, "owner_pid": owner_pid,
         "owner_starttime": owner_start, "toggles": toggles or {},
         "command": list(command) if command else None, "cwd": cwd,
-        "owner_approved": owner_approved,
+        "owner_approved": owner_approved, "keep_projects": keep_projects,
         "profile_path": os.path.abspath(profile_path) if profile_path else None,
         "created_at": utcnow(), "created_epoch": now, "deadline": now + max_s,
         "deadline_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + max_s)),
@@ -267,7 +301,8 @@ def _enter(host: Host, prof: dict, q: Quiet, rec: dict, log) -> None:
     waited = 0.0
     while True:
         try:
-            q.on(lease.owner_for_unit(rec["unit"], rec["token"], rec["session"]))
+            q.on(lease.owner_for_unit(rec["unit"], rec["token"], rec["session"]),
+                 lease_part=quiet_lease(rec))
             return
         except lease.LeaseError as e:
             raise LeaseFailure(REFUSED, str(e)) from e

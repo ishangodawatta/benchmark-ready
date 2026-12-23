@@ -24,11 +24,12 @@ def health_ok(recorded: str | None, now: str | None) -> bool:
     return HEALTH_RANK.get(now or "", -1) >= HEALTH_RANK["healthy"]
 
 
-def classify(prof: dict, cs: list[dict]) -> dict[str, list[dict]]:
+def classify(prof: dict, cs: list[dict], keep_extra=()) -> dict[str, list[dict]]:
     """Running containers by what bench mode does with them: keep (kept and live
-    projects), ci, stop, unknown (in no profile list)."""
+    projects, and `keep_extra`, a lease's `--keep-project` names), ci, stop, unknown (in
+    no profile list)."""
     c = prof["containers"]
-    keep = set(c["keep_projects"]) | set(prof["live"]["projects"])
+    keep = set(c["keep_projects"]) | set(prof["live"]["projects"]) | set(keep_extra)
     out: dict[str, list[dict]] = {"keep": [], "ci": [], "stop": [], "unknown": []}
     for x in cs:
         if not x["running"]:

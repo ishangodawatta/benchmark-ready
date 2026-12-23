@@ -28,9 +28,9 @@ COMMANDS = {
     "swap-reset": set(),
     # Leases: the main interface.
     "with": {"--max", "--idle", "--wait-lease", "--toggle", "--follow", "--owner-approved",
-             "command"},
+             "--keep-project", "command"},
     "prepare": {"--max", "--idle", "--wait-lease", "--toggle", "--owner-pid",
-                "--owner-approved"},
+                "--owner-approved", "--keep-project"},
     "restore": {"--token"},
     "ready": {"--token", "--duration", "--wait", "--swap-reset-above"},
     "window": {"action", "--token", "--window", "--duration"},

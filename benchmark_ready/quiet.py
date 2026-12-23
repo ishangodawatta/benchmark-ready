@@ -68,8 +68,22 @@ class Quiet:
                 if p["comm"] in names and pid != me and not is_own_cgroup(own, p["cgroup"])
                 and not in_cgroups(p["cgroup"], live)]
 
+    @staticmethod
+    def lease_part(st: dict | None) -> dict:
+        """What a lease added to bench mode (`lease` in the state; empty otherwise): its
+        session, `keep_projects_extra` (`--keep-project`)."""
+        return (st or {}).get("lease") or {}
+
+    def _classify(self, st: dict | None, cs: list[dict]) -> dict[str, list[dict]]:
+        """`classify` with what this bench mode's lease keeps on top of the profile, so
+        quiet on, check, reconcile, the gate and every restore path see the same set."""
+        part = self.lease_part(st)
+        return classify(self.prof, cs, keep_extra=part.get("keep_projects_extra") or ())
+
     # on --------------------------------------------------------------------------------------
-    def on(self, owner: dict) -> dict:
+    def on(self, owner: dict, lease_part: dict | None = None) -> dict:
+        """Enter bench mode for `owner`. A lease passes `lease_part`, which is
+        kept in the state for every later check and restore."""
         with self._lock():
             for f in self.prof["paths"]["foreign_state"]:
                 if os.path.exists(f):
@@ -85,9 +99,9 @@ class Quiet:
                     raise lease.LeaseError(why)
                 raise QuietError("a previous bench session ended without restoring "
                                  "(owner dead); run `quiet off` first")
-            return self._enter(owner)
+            return self._enter(owner, lease_part)
 
-    def _enter(self, owner: dict) -> dict:
+    def _enter(self, owner: dict, lease_part: dict | None = None) -> dict:
         own = f"{self.prof['units']['prefix']}-{owner['session']}"
         others = self.other_bench(own)
         if others:  # never another session's processes to kill: wait for them instead
@@ -95,7 +109,7 @@ class Quiet:
         cs = probe.containers(self.host)
         if cs is None:
             raise QuietError("cannot list containers (docker unavailable)")
-        cls = classify(self.prof, cs)
+        cls = self._classify({"lease": lease_part}, cs)
         if cls["unknown"] and self.prof["containers"]["unknown"] == "refuse":
             raise QuietError("running containers in no profile list: "
                              + ", ".join(sorted(x["name"] for x in cls["unknown"])))
@@ -109,6 +123,8 @@ class Quiet:
             "display": self.display.record(),
             "events": [],
         }
+        if lease_part:
+            st["lease"] = lease_part
         if pending:
             for k in ("brightness", "volume", "muted"):
                 if pending.get(k) is not None:
@@ -272,7 +288,7 @@ class Quiet:
         for c in st["containers"]:
             if c["stopped"] and c["id"] in running_ids:
                 dev.append(f"container restarted: {c['name']}")
-        cls = classify(self.prof, cs)
+        cls = self._classify(st, cs)
         for x in cls["unknown"] + cls["stop"] + cls["ci"]:
             if x["id"] not in {c["id"] for c in st["containers"]}:
                 dev.append(f"new container running: {x['name']}")
@@ -301,7 +317,7 @@ class Quiet:
                     self._event(st, "drift-left", item=c["name"], why="CI job running")
                     continue
                 ctl.stop(c["id"])
-        cls = classify(self.prof, cs)
+        cls = self._classify(st, cs)
         known = {c["id"] for c in st["containers"]}
         new = [x for x in cls["stop"] if x["id"] not in known]
         if new:
@@ -442,5 +458,6 @@ class Quiet:
                 "units_stopped_only": [u["unit"] for u in st["units"]
                                        if not u["masked"] and u.get("stopped_only")],
                 "toggles": [t for t in st["toggles"] if t["state"] != "undone"],
+                **({"lease": self.lease_part(st)} if self.lease_part(st) else {}),
                 "deviations": self.check(st),
                 "restore_results": st.get("restore_results")}

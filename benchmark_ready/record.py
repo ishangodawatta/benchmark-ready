@@ -131,6 +131,9 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
             "units_masked": sum(1 for u in units if u.get("masked")),
             "units_stopped_only": sum(1 for u in units
                                       if not u.get("masked") and u.get("stopped_only")),
+            # `--keep-project`: how many compose projects this lease kept running on top of
+            # the profile (their names are private).
+            "kept_projects_extra": len((lease or {}).get("keep_projects") or []),
         },
         "baseline": None if not baseline else {
             k: baseline.get(k) for k in ("cpu", "gpu", "fan", "at", "session")},
@@ -152,6 +155,7 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
         "command": (lease or {}).get("command"),
         "end_reason": (lease or {}).get("end_reason"),
         "owner_approved": (lease or {}).get("owner_approved"),
+        "kept_projects_extra": list((lease or {}).get("keep_projects") or []),
     }
     return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),
             "comparability_key": key(public), "comparability_fields": list(KEY_FIELDS),
