@@ -91,7 +91,21 @@ DEFAULTS: dict = {
     },
     "thermal": {
         "interval_s": 5,
+        # How the idle baseline is measured: "fixed" (baseline_min_s of samples, judged
+        # flat over the last two thirds) or "settle" (wait until flat, then a short
+        # reference; baseline_min_s is not used).
+        "baseline_mode": "fixed",
         "baseline_min_s": 600,
+        # "settle": flat means the CPU and GPU slopes over the last settle_window_s are
+        # within baseline_slope_max, settle_consecutive checks in a row; give up after
+        # settle_max_s; then take reference_s of samples as the baseline. A foreign
+        # process (or kernel thread) above settle_proc_cpu_pct_max of one core between
+        # two samples starts settling again (the gate's busy test, gate.max_proc_cpu_pct).
+        "settle_window_s": 120,
+        "settle_consecutive": 3,
+        "settle_max_s": 1800,
+        "reference_s": 60,
+        "settle_proc_cpu_pct_max": 5.0,
         "baseline_slope_max": 0.3,
         # How far the last sixth of a baseline may sit from the rest of its last two thirds
         # (C; widened to three standard errors on a noisy sensor): catches a late rise.
@@ -150,6 +164,7 @@ DEFAULTS: dict = {
 
 
 POWERD_STATES = ("active", "inactive", "any")
+BASELINE_MODES = ("fixed", "settle")
 
 
 class ProfileError(ValueError):
@@ -205,6 +220,22 @@ def load(path: str | None) -> dict:
            if not isinstance(n, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)]
     if bad:
         raise ProfileError(f"lease.pass_env: not variable names: {bad}")
-    if prof["thermal"]["baseline_min_s"] < 600:
+    th = prof["thermal"]
+    if th["baseline_mode"] not in BASELINE_MODES:
+        raise ProfileError("thermal.baseline_mode must be one of "
+                           + ", ".join(f'"{m}"' for m in BASELINE_MODES))
+    if th["baseline_mode"] == "fixed" and th["baseline_min_s"] < 600:
         raise ProfileError("thermal.baseline_min_s must be at least 600")
+    if th["baseline_mode"] == "settle":
+        # Three samples at least for a slope and for the reference's level test.
+        for k in ("settle_window_s", "reference_s"):
+            if th[k] < 3 * th["interval_s"]:
+                raise ProfileError(f"thermal.{k} must be at least three intervals "
+                                   f"({3 * th['interval_s']} s)")
+        if th["settle_consecutive"] < 1:
+            raise ProfileError("thermal.settle_consecutive must be at least 1")
+        if th["settle_max_s"] < th["settle_window_s"]:
+            raise ProfileError("thermal.settle_max_s must be at least settle_window_s")
+        if th["settle_proc_cpu_pct_max"] <= 0:
+            raise ProfileError("thermal.settle_proc_cpu_pct_max must be above 0")
     return prof

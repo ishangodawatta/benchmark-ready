@@ -154,7 +154,7 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
                 "unloaded": len(unloaded)},
         },
         "baseline": None if not baseline else {
-            k: baseline.get(k) for k in ("cpu", "gpu", "fan", "at", "session")},
+            k: baseline.get(k) for k in ("cpu", "gpu", "fan", "at", "session", "mode")},
         "lease": None if not lease else {
             **{k: lease.get(k) for k in ("session", "mode", "max_s", "idle_s", "created_at",
                                          "deadline_at", "running_at", "ended_at")},

@@ -268,7 +268,7 @@ class Driver:
             rec = None
             for attempt in range(3 if force else 2):
                 self.log(f"baseline needed ({why})")
-                heartbeat(self.sdir, th["baseline_min_s"] * 2 + 600, "baseline")
+                heartbeat(self.sdir, thermal.baseline_budget_s(self.prof) * 2 + 600, "baseline")
                 rec = thermal.baseline(self.host, self.prof, path, log=self.log,
                                        session=self.session)
                 if rec["valid"]:
@@ -290,7 +290,8 @@ class Driver:
                                    f"margin in {th['warmer_max_s']} s")
             self.log(f"baseline rejected ({warm}); measuring again in "
                      f"{th['warmer_retry_s']} s")
-            heartbeat(self.sdir, th["warmer_retry_s"] + th["baseline_min_s"] * 2 + 600,
+            heartbeat(self.sdir,
+                      th["warmer_retry_s"] + thermal.baseline_budget_s(self.prof) * 2 + 600,
                       "waiting for the room to cool")
             self.host.sleep(th["warmer_retry_s"])
             why = "retry after a warmer baseline"
