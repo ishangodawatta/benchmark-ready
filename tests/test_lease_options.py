@@ -150,3 +150,94 @@ def test_restore_paths_see_the_extra_kept_projects(m, prof, tmp_path, capsys):
     m.units[out["unit"]]["active"] = False  # rebooted: the unit is gone
     assert bench(m, tmp_path, capsys, "recover")[0] == 0
     assert Quiet(m, prof).state() is None and running(m, "photos") == [True, True]
+
+
+# --harness -------------------------------------------------------------------------------------
+@pytest.fixture
+def repos(m, tmp_path):
+    """bench.py's own repository is clean; the caller's is at `caller`."""
+    caller = str(tmp_path / "caller-repo")
+    m.git_repos = {supervise.REPO: {"commit": "b" * 40, "dirty": False},
+                   caller: {"commit": "c" * 40, "dirty": False}}
+    return caller
+
+
+def public_record(m, tmp_path, capsys, out):
+    rc, pub = bench(m, tmp_path, capsys, "record", "--token", out["token"], "--public")
+    assert rc == 0, pub
+    return pub
+
+
+def test_harness_records_the_callers_commit_and_a_clean_run_is_publishable(m, prof, tmp_path,
+                                                                           capsys, repos):
+    def body(out, seen):
+        seen["pub"] = public_record(m, tmp_path, capsys, out)
+    out, seen = run_with(m, prof, tmp_path, capsys, body, "--harness", repos)
+    pub = seen["pub"]
+    assert pub["public"]["harness"]["caller"] == {"commit": "c" * 40, "dirty": False}
+    assert pub["public"]["harness"]["commit"] == "b" * 40, "bench.py's own, as before"
+    assert pub["publishable"] is True and pub["not_publishable_because"] == []
+    assert repos not in json.dumps(pub), "the path is private"
+    assert lease_rec(prof, out)["harness_dir"] == repos
+    for kind in ("prepare", "restore"):
+        r = record_of(prof, out, kind)
+        assert r["public"]["harness"]["caller"] == {"commit": "c" * 40, "dirty": False}
+        assert r["private"]["harness_dir"] == repos
+        assert repos not in json.dumps(r["public"])
+
+
+def test_a_caller_tree_dirty_at_lease_start_is_never_publishable(m, prof, tmp_path, capsys,
+                                                                 repos):
+    m.git_repos[repos]["dirty"] = True
+
+    def body(out, seen):
+        m.git_repos[repos]["dirty"] = False  # committed afterwards: too late
+        seen["pub"] = public_record(m, tmp_path, capsys, out)
+    out, seen = run_with(m, prof, tmp_path, capsys, body, "--harness", repos)
+    pub = seen["pub"]
+    assert pub["public"]["harness"]["caller"]["dirty"] is True
+    assert pub["publishable"] is False
+    assert any("lease start" in w for w in pub["not_publishable_because"])
+    assert record_of(prof, out, "restore")["publishable"] is False
+
+
+def test_a_caller_tree_dirty_at_record_is_not_publishable(m, prof, tmp_path, capsys, repos):
+    def body(out, seen):
+        seen["before"] = public_record(m, tmp_path, capsys, out)
+        m.git_repos[repos]["dirty"] = True
+        seen["after"] = public_record(m, tmp_path, capsys, out)
+    out, seen = run_with(m, prof, tmp_path, capsys, body, "--harness", repos)
+    assert seen["before"]["publishable"] is True
+    after = seen["after"]
+    assert after["publishable"] is False
+    assert after["public"]["harness"]["caller"]["dirty"] is False, "as at lease start"
+    assert any("at record" in w for w in after["not_publishable_because"])
+    assert not any("lease start" in w for w in after["not_publishable_because"])
+
+
+def test_benchs_own_dirty_tree_still_blocks_publishing(m, prof, tmp_path, capsys, repos):
+    m.git_repos[supervise.REPO]["dirty"] = True
+
+    def body(out, seen):
+        seen["pub"] = public_record(m, tmp_path, capsys, out)
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    pub = seen["pub"]
+    assert pub["public"]["harness"]["caller"] is None
+    assert pub["publishable"] is False
+    assert pub["not_publishable_because"] == ["harness had uncommitted changes"]
+
+
+def test_harness_must_be_a_git_repository(m, prof, tmp_path, capsys, repos):
+    other = str(tmp_path / "not-a-repo")
+    for argv in (["with", "--max", "1h", "--harness", other, "--", "x"],
+                 ["prepare", "--max", "1h", "--idle", "10m", "--harness", other]):
+        rc, out = bench(m, tmp_path, capsys, *argv)
+        assert rc == 2 and "--harness" in out["error"], out
+    assert not m.started_units and not leasefile.all_leases(prof)
+
+
+def test_harness_is_taken_as_an_absolute_path(m, prof, tmp_path, capsys, repos, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rc, out = start_with(m, tmp_path, capsys, "--harness", "caller-repo")
+    assert rc == 0, out
+    assert lease_rec(prof, out)["harness_dir"] == repos

@@ -171,6 +171,9 @@ def _lease_opts(p: argparse.ArgumentParser) -> None:
     p.add_argument("--keep-project", action="append", default=[], metavar="NAME",
                    help="keep this running compose project running for this lease only, "
                    "on top of the profile's containers.keep_projects (repeatable)")
+    p.add_argument("--harness", metavar="DIR",
+                   help="the caller's git repository: its commit and dirty state are "
+                   "recorded, and a dirty tree makes the run not publishable")
 
 
 LEASE_CMDS = ("with", "prepare", "restore", "ready", "window", "exec", "record", "status",
@@ -373,7 +376,8 @@ def _lease_cmd(host, prof, args, out) -> int:
                                        idle_s=idle_s, toggles=toggles, command=cmd,
                                        wait_lease_s=wait_s, follow=args.follow,
                                        cwd=os.getcwd(), owner_approved=args.owner_approved,
-                                       keep_projects=args.keep_project, log=_log)
+                                       keep_projects=args.keep_project,
+                                       harness=args.harness, log=_log)
             else:
                 if args.owner_pid is None and idle_s is None:
                     return usage("prepare needs --owner-pid PID or --idle DUR (an owner)")
@@ -381,7 +385,8 @@ def _lease_cmd(host, prof, args, out) -> int:
                                        max_s=max_s, idle_s=idle_s, owner_pid=args.owner_pid,
                                        toggles=toggles, wait_lease_s=wait_s,
                                        cwd=os.getcwd(), owner_approved=args.owner_approved,
-                                       keep_projects=args.keep_project, log=_log)
+                                       keep_projects=args.keep_project,
+                                       harness=args.harness, log=_log)
         elif args.cmd == "restore":
             rc, res = leases.restore(host, prof, args.token, log=_log)
         elif args.cmd == "ready":

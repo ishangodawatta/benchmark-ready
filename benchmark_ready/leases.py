@@ -28,7 +28,18 @@ import signal
 import threading
 import time
 
-from . import cgroups, energy, gate, lease, leasefile, probe, record, supervise, thermal
+from . import (
+    cgroups,
+    energy,
+    gate,
+    identity,
+    lease,
+    leasefile,
+    probe,
+    record,
+    supervise,
+    thermal,
+)
 from .contamination import Window, gpu_window, judge
 from .errors import QuietError, SessionAbort
 from .hostio import Host
@@ -139,6 +150,19 @@ def check_keep_projects(host: Host, prof: dict, names: list[str] | None,
     return names, OK, None
 
 
+def check_harness(host: Host, harness: str | None) -> tuple[str | None, dict | None,
+                                                            str | None]:
+    """`--harness DIR`: the caller's git repository. Returns (absolute path, its commit and
+    dirty state now, None) or (None, None, why not)."""
+    if harness is None:
+        return None, None, None
+    d = os.path.abspath(harness)
+    rev = identity.git_revision(host, d)
+    if rev is None:
+        return None, None, f"--harness {d}: not a git repository with a commit"
+    return d, rev, None
+
+
 def quiet_lease(rec: dict) -> dict:
     """What the lease adds to bench mode, kept in the quiet state so that every check and
     restore path (ExecStopPost, the dead-man, recover) sees the same set."""
@@ -170,7 +194,8 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
           toggles: dict | None = None, command: list[str] | None = None,
           wait_lease_s: float = 0, follow: bool = False, cwd: str | None = None,
           env: dict | None = None, owner_approved: str | None = None,
-          keep_projects: list[str] | None = None, log=_stderr) -> tuple[int, dict]:
+          keep_projects: list[str] | None = None, harness: str | None = None,
+          log=_stderr) -> tuple[int, dict]:
     owner_approved = (owner_approved or "").strip() or None
     if max_s > MAX_UNATTENDED_S and owner_approved is None:
         return REFUSED, {"error": (
@@ -180,6 +205,9 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
     keep_projects, code, why = check_keep_projects(host, prof, keep_projects, log)
     if why is not None:
         return code, {"error": why}
+    harness_dir, harness_start, why = check_harness(host, harness)
+    if why is not None:
+        return USAGE, {"error": why}
     q = Quiet(host, prof, log)
     now = host.now()
     session = f"lease-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}-" \
@@ -213,6 +241,7 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
         "owner_starttime": owner_start, "toggles": toggles or {},
         "command": list(command) if command else None, "cwd": cwd,
         "owner_approved": owner_approved, "keep_projects": keep_projects,
+        "harness_dir": harness_dir, "harness_start": harness_start,
         "profile_path": os.path.abspath(profile_path) if profile_path else None,
         "created_at": utcnow(), "created_epoch": now, "deadline": now + max_s,
         "deadline_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + max_s)),

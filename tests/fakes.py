@@ -55,6 +55,9 @@ class FakeMachine(Host):
         self.spawn_hook = None
         self.group_stops: list[list[str]] = []
         self.on_group_stop = None
+        # git repositories by directory: {"commit": ..., "dirty": bool}. None: every
+        # directory answers as a clean repository with an empty commit.
+        self.git_repos: dict[str, dict] | None = None
         self.write("/proc/sys/kernel/random/boot_id", BOOT + "\n")
         self.set_cpu(total=1000, idle=990)
         for top in ("/system.slice", "/user.slice", "/init.scope"):
@@ -398,7 +401,16 @@ class FakeMachine(Host):
                 return Result(0, self.ldd_out.get(argv[-1], ""))
             return Result(0, self.ldd_out)
         if cmd == "git":
-            return Result(0, "")
+            if self.git_repos is None:
+                return Result(0, "")
+            repo = self.git_repos.get(argv[argv.index("-C") + 1]) if "-C" in argv else None
+            if repo is None:
+                return Result(128, "", "fatal: not a git repository")
+            if "rev-parse" in argv:
+                return Result(0, repo["commit"] + "\n")
+            if "status" in argv:
+                return Result(0, " M changed.py\n" if repo["dirty"] else "")
+            return Result(1, "", f"fake git: {argv}")
         return Result(127, "", f"fake: unknown command {shlex.join(argv)}")
 
 

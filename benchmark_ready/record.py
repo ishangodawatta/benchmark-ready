@@ -87,6 +87,12 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
                  if t["kind"] == "gpu_clock_lock" and t["state"] == "applied"), None)
     cmdline = probe.first_line(host, "/proc/cmdline")
     units = st.get("units", [])
+    # `--harness DIR`: the caller's repository, as at lease start (public) and now.
+    caller_dir = (lease or {}).get("harness_dir")
+    caller_start = (lease or {}).get("harness_start") or {}
+    caller = None if not caller_dir else {"commit": caller_start.get("commit"),
+                                          "dirty": caller_start.get("dirty")}
+    caller_now = identity.git_revision(host, caller_dir) if caller_dir else None
     public = {
         "gpu": {
             "name": g.get("name"), "vbios": g.get("vbios_version"),
@@ -143,7 +149,8 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
             "end_category": end_category(lease.get("end_reason"))},
         "harness": {**(identity.git_revision(host, repo) or {"commit": None, "dirty": None}
                        if repo else {"commit": None, "dirty": None}),
-                    "profile_sha256": _sha256_file(profile_path)},
+                    "profile_sha256": _sha256_file(profile_path),
+                    "caller": caller},
     }
     private = {
         "kernel_cmdline": cmdline,
@@ -156,10 +163,33 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
         "end_reason": (lease or {}).get("end_reason"),
         "owner_approved": (lease or {}).get("owner_approved"),
         "kept_projects_extra": list((lease or {}).get("keep_projects") or []),
+        "harness_dir": caller_dir,
     }
+    why = publish_blockers(public["harness"], caller, caller_now)
     return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),
             "comparability_key": key(public), "comparability_fields": list(KEY_FIELDS),
+            "publishable": not why, "not_publishable_because": why,
             "public": public, "private": private}
+
+
+def publish_blockers(harness: dict, caller: dict | None, caller_now: dict | None) -> list[str]:
+    """Why a lease's figures may not be published: this repository (bench.py's) must be
+    committed, the rule sessions follow; and with `--harness`, the caller's repository
+    must have been clean at lease start and still be clean now."""
+    why = []
+    if harness.get("dirty") is not False:
+        why.append("harness had uncommitted changes" if harness.get("dirty")
+                   else "harness revision unknown")
+    if caller is not None:
+        if caller.get("dirty") is not False:
+            why.append("caller's harness had uncommitted changes at lease start"
+                       if caller.get("dirty") else
+                       "caller's harness state unknown at lease start")
+        if caller_now is None or caller_now.get("dirty") is not False:
+            why.append("caller's harness has uncommitted changes at record"
+                       if (caller_now or {}).get("dirty") else
+                       "caller's harness state unknown at record")
+    return why
 
 
 # Why a lease ended, as published: a fixed category, never the free text (which may name
