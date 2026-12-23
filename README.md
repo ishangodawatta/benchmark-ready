@@ -104,7 +104,9 @@ waits for another lease or session to end instead of refusing. `--toggle` takes
 `swappiness=N` (0 to 100); toggles need the root helper and are restored per item.
 
 Options of `with` and `prepare` that describe the benchmark (all optional; without them a
-lease behaves as before; a bad value exits 2 before anything starts):
+lease behaves as before). They are checked before anything starts: a bad value exits 2,
+and `--keep-project` exits 3 when Docker cannot list containers, as that is no usage
+error.
 
 - `--keep-project NAME` (repeatable) keeps a compose project running for this lease only,
   on top of the profile's `containers.keep_projects`; the next lease follows the profile
@@ -114,8 +116,9 @@ lease behaves as before; a bad value exits 2 before anything starts):
   reconcile and every restore path see the same set.
 - `--harness DIR` names the caller's git repository. Its commit and dirty state at lease
   start are recorded (`public.harness.caller`; the path only in the private part), and a
-  tree dirty at lease start or at `record` makes the run not publishable (below). DIR must
-  be a git repository with a commit.
+  tree dirty at lease start or at `record`, or a different commit at `record`, makes the
+  run not publishable (below). Dirty means anywhere in that repository, as the commit is
+  the whole repository's HEAD. DIR must be a git repository with a commit.
 - `--subject ollama` with `--ollama-model NAME` (repeatable, at least one; only with
   `--subject ollama`) makes the profile's live Ollama (`live.ollama_unit`,
   `live.ollama_url`, both needed) what the lease measures. See "Subject: Ollama" under "A
@@ -433,14 +436,24 @@ The design behind `with` (and `prepare`), for anyone changing it.
   `benchmark-ready.session=<S>`, S being the session of the lease that holds bench mode
   (`$BENCH_SESSION` in its command), is the lease's own: it is exempt from
   `containers.unknown = "refuse"` and never stopped as unknown by `quiet on` or reconcile,
-  and its cgroup (systemd's `docker-<id>.scope`) counts as own CPU, I/O and GPU in windows
-  and in the gate, as do `other_bench` processes inside it. A label naming any other
-  session, ended or not, makes the container unknown. Every restore (the lease unit,
-  ExecStopPost, the dead-man, `recover`, `quiet off`) first runs `docker rm -f` on each
-  container `docker ps -a --filter label=benchmark-ready.session=<S>` lists, recording
-  each before it is removed; then the quiet state is restored. A container that cannot be
-  listed or removed leaves the restore incomplete (`quiet off --waive labelled-containers`,
-  or `--waive` with the container's first 12 id characters, waives it).
+  and its cgroup counts as own CPU, I/O and GPU in windows and in the gate, as do
+  `other_bench` processes inside it. The cgroup is taken to be `docker-<id>.scope`, which
+  assumes Docker's systemd cgroup driver (the default with cgroup v2). A running container
+  labelled with any other session, ended or not, is another benchmark's: `quiet on` is
+  refused whilst it runs, naming it, whatever `containers.unknown` says (it is never
+  stopped and started again), and inside a lease it is a new container (drift).
+  Windows count a labelled container as own only whilst it runs: one that exits or is
+  removed inside a window (`docker run --rm`, say) takes its cgroup with it and its CPU
+  counts as foreign. Keep a labelled container running until `window close`, stop or
+  remove it after, and do not use `--rm` for one that ends inside a window. When bench
+  mode belongs to the lease (its quiet state names the lease's session), every restore of
+  it (the lease unit, ExecStopPost, the dead-man, `recover`, `quiet off`) first runs
+  `docker rm -f` on each container `docker ps -a --filter
+  label=benchmark-ready.session=<S>` lists, recording each attempt before it is made;
+  then the quiet state is restored. A container already gone counts as removed. Only a
+  running container that will not go leaves the restore incomplete (`quiet off --waive`
+  with its first 12 id characters waives it); an exited one that will not go, or a Docker
+  that cannot list containers (and so runs none), is recorded and the restore goes on.
 - **Subject: Ollama.** With `--subject ollama`, preparation still needs Ollama with nothing
   loaded (the first gate waits as always). From then on, `ready`'s gate allows the
   declared models and waits for any other; `window open` and `window close` record what
@@ -452,9 +465,13 @@ The design behind `with` (and `prepare`), for anyone changing it.
   restore path unloads the declared models that are loaded, and only those, with a POST of
   `{"model": NAME, "keep_alive": 0}` to `<ollama_url>/api/generate`, recorded before each
   request; it never restarts `ollama.service`, changes its environment or unloads an
-  undeclared model. An unload that fails, or an Ollama that cannot be reached, is recorded
-  but does not hold bench mode: the next lease's first gate waits for a model still
-  loaded.
+  undeclared model. After a reboot no loaded model can be the lease's, so none is
+  unloaded (recorded as `after reboot: not the lease's`). An unload that fails, or an
+  Ollama that cannot be reached, is recorded but does not hold bench mode: the next lease's
+  first gate waits for a model still loaded. A declared model left loaded between windows
+  keeps GPU memory and may keep the GPU's idle warmer than the lease's baseline, which
+  slows cool-down; if `ready` cools down slowly, unload the model between arms (and load it
+  again in the warm-up).
 - **Files.** `<paths.state_dir>/leases/<session>/` (mode 700; with the default state
   directory, `~/.local/state/benchmark-ready/leases/<session>/`): `lease.json`,
   `env.json`, `heartbeat.json`, `units.jsonl`, `ready.json`, `baseline.json`,
@@ -492,8 +509,9 @@ key:
   unit) and the models unloaded.
 - `publishable` and `not_publishable_because`: whether the figures may be published.
   Not when this repository had uncommitted changes (or its revision is unknown), the rule
-  sessions follow, nor, with `--harness`, when the caller's tree was dirty at lease start
-  or is dirty when the record is made.
+  sessions follow, at lease start or when the record is made; nor, with `--harness`, when
+  the caller's tree was dirty at lease start, is dirty when the record is made or is at
+  another commit than at lease start.
 
 `comparability_key` is the sha256 of the canonical JSON of `[[field, value], ...]` over the
 fixed list `comparability_fields` (`KEY_FIELDS` in
