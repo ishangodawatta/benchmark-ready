@@ -842,6 +842,8 @@ def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
     # The lease's labelled containers are its own, like its units; so is its subject's unit
     # (Ollama), which is then not a live service whose CPU is judged.
     own_paths = cgroups.labelled_cgroups(host, rec["session"])
+    if own_paths:
+        q.note_labelled_seen(q.state(), rec["session"])
     allowed = _ollama_allowed(rec)
     ollama_open = None
     if allowed is not None:
@@ -899,7 +901,10 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     win = _load_window(host, prof, rec, o["live"], o["counters"])
     win.close()
     # Listed after the closing counters, so no Docker call falls inside the window.
-    win.adopt(cgroups.labelled_cgroups(host, rec["session"]))
+    labelled = cgroups.labelled_cgroups(host, rec["session"])
+    if labelled:
+        q.note_labelled_seen(q.state(), rec["session"])
+    win.adopt(labelled)
     if o.get("sampler"):
         host.run(["systemctl", "--user", "stop", o["sampler"]], timeout=60)
     la, ta = cgroups.cgroup_cpu(host, o["live"]), probe.timers(host)

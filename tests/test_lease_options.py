@@ -249,8 +249,9 @@ def test_harness_is_taken_as_an_absolute_path(m, prof, tmp_path, capsys, repos, 
 LABEL = "benchmark-ready.session"
 
 
-def labelled(m, cid, name, session, running=True, project=None):
-    m.add_container(cid, name, project, "app", running=running, labels={LABEL: session})
+def labelled(m, cid, name, session, running=True, project=None, started=None):
+    m.add_container(cid, name, project, "app", running=running, labels={LABEL: session},
+                    started=started)
     cg = f"/system.slice/docker-{cid}.scope"
     return cg
 
@@ -729,9 +730,68 @@ def test_a_container_labelled_for_another_session_refuses_quiet_on(m, tmp_path, 
     from fakes import make_profile
     prof = make_profile(str(tmp_path), containers={"unknown": unknown})
     labelled(m, "a7" * 32, "other-sessions", "lease-other-0000")
-    with pytest.raises(QuietError, match="other-sessions"):
+    with pytest.raises(QuietError, match="other-sessions") as e:
         Quiet(m, prof).on(lease.owner_for_unit("bench-lease-a.service", "tok", "lease-a"),
                           lease_part={"session": "lease-a", "keep_projects_extra": []})
+    msg = str(e.value)
+    assert "lease-other-0000" in msg and "a7" * 6 in msg
+    assert f"docker rm -f {'a7' * 6}" in msg and "once" in msg and "ended" in msg
     assert m.containers["a7" * 32]["running"]
     assert not any(c[:2] == ["docker", "stop"] and c[-1] == "a7" * 32 for c in m.calls)
     assert Quiet(m, prof).state() is None
+
+
+@pytest.mark.parametrize("where", ["check", "gate", "window"])
+def test_seeing_an_own_labelled_container_is_saved_in_the_quiet_state(m, prof, tmp_path,
+                                                                      capsys, where):
+    def body(out, seen):
+        tok, s = out["token"], out["session"]
+        seen["before"] = Quiet(m, prof).state()["lease"].get("labelled_seen")
+        labelled(m, "b8" * 32, "own-seen", s)
+        if where == "check":
+            Quiet(m, prof).check()
+        elif where == "gate":
+            gate.check(m, prof, Quiet(m, prof), tok, s, 60)
+        else:
+            window(m, tmp_path, capsys, tok)
+        seen["after"] = Quiet(m, prof).state()["lease"].get("labelled_seen")
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    assert seen["before"] is None and seen["after"] is True
+
+
+def bare(m, tmp_path):
+    """A machine with no containers in any profile list, so a Docker that fails at restore
+    touches only the labelled containers."""
+    from fakes import make_profile
+    m.containers.clear()
+    return make_profile(str(tmp_path), containers={"stop_projects": [], "ci_projects": [],
+                                                   "unknown": "stop"})
+
+
+def test_cannot_list_holds_bench_mode_once_an_own_container_was_seen(m, tmp_path, capsys):
+    """With live-restore containers run whilst dockerd is down, and a busy dockerd can fail
+    a listing: a lease known to have had a container of its own must not let go."""
+    prof = bare(m, tmp_path)
+
+    def body(out, seen):
+        labelled(m, "c9" * 32, "own-live", out["session"])
+        Quiet(m, prof).check()
+        m.docker_fails = True
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    st = Quiet(m, prof).state()
+    assert st is not None and st["phase"] == "restore-incomplete"
+    assert st["restore_results"]["labelled-containers"].startswith("cannot list")
+    assert lease_rec(prof, out)["restored"] is False
+    rc, _ = bench(m, tmp_path, capsys, "quiet", "off", "--token", out["token"],
+                  "--waive", "labelled-containers")
+    assert rc == 0 and Quiet(m, prof).state() is None
+
+
+def test_cannot_list_without_an_own_container_seen_does_not_hold(m, tmp_path, capsys):
+    prof = bare(m, tmp_path)
+
+    def body(out, seen):
+        Quiet(m, prof).check()  # lists, finds none of its own
+        m.docker_fails = True
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    assert Quiet(m, prof).state() is None and lease_rec(prof, out)["restored"] is True

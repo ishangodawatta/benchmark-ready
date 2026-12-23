@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import time
 
 from benchmark_ready.hostio import Host, Result
 
@@ -203,11 +204,13 @@ class FakeMachine(Host):
     # Containers -----------------------------------------------------------------------------
     def add_container(self, cid: str, name: str, project: str | None, service: str,
                       running=True, health=None, depends_on=(), procs=(),
-                      labels=None) -> None:
+                      labels=None, started: float | None = None) -> None:
+        """`started`: when it started (epoch; default now on the fake clock)."""
         self.containers[cid] = {"Id": cid, "Name": "/" + name, "running": running,
                                 "health": health, "project": project, "service": service,
                                 "depends_on": list(depends_on), "procs": list(procs),
-                                "labels": dict(labels or {})}
+                                "labels": dict(labels or {}),
+                                "started": self.t if started is None else started}
 
     def _inspect(self, c: dict) -> dict:
         labels = {**c.get("labels", {}), "com.docker.compose.service": c["service"]}
@@ -216,7 +219,10 @@ class FakeMachine(Host):
         if c["depends_on"]:
             labels["com.docker.compose.depends_on"] = ",".join(
                 f"{d}:service_started:false" for d in c["depends_on"])
-        st = {"Running": c["running"]}
+        st = {"Running": c["running"],
+              # As Docker prints it: RFC 3339 with nanoseconds.
+              "StartedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(c["started"]))
+              + f".{int(round((c['started'] % 1) * 1e9)):09d}Z"}
         if c["health"]:
             st["Health"] = {"Status": c["health"]}
         return {"Id": c["Id"], "Name": c["Name"], "Config": {"Labels": labels}, "State": st,

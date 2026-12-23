@@ -104,6 +104,8 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     lease_session = Quiet.lease_part(st).get("session")
     own_paths = labelled_cgroups(host, session) if session and session == lease_session \
         else set()
+    if own_paths:
+        quiet.note_labelled_seen(st, session)
     live = live_cgroups(host, prof)
     ounit = prof["live"]["ollama_unit"]
     if ollama_allowed is not None and ounit and ounit not in live:

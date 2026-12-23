@@ -162,13 +162,14 @@ class Containers:
             rec["stopped"] = True
             self.save(st)
 
-    def remove_labelled(self, st: dict, session: str) -> dict[str, str]:
+    def remove_labelled(self, st: dict, session: str, seen: bool = False) -> dict[str, str]:
         """`docker rm -f` every container, running or not, labelled with the lease's
         session: the benchmark's own, never another session's. Each attempt is recorded in
         `st["lease_restore"]["containers_removed"]` before it is made, and kept whatever
-        its outcome. Only a running container that will not go leaves the restore
-        incomplete; a Docker that cannot list containers runs none, so that is recorded
-        and the restore goes on."""
+        its outcome. A running container that will not go leaves the restore incomplete.
+        So does a Docker that cannot list containers once the lease has been `seen` to run
+        one of its own (with live-restore containers outlive dockerd; a busy dockerd can
+        fail a listing); otherwise that is recorded and the restore goes on."""
         part = st.setdefault("lease_restore", {})
         r = self.host.run(["docker", "ps", "-a", "--no-trunc", "--filter",
                            f"label={probe.SESSION_LABEL}={session}",
@@ -177,7 +178,10 @@ class Containers:
             why = r.err.strip()[:200]
             part["containers_list_error"] = why
             self.save(st)
-            return {"labelled-containers": f"ok (cannot list, so none is running: {why})"}
+            if seen:
+                return {"labelled-containers": f"cannot list (the lease ran one): {why}"}
+            return {"labelled-containers": f"ok (cannot list; the lease never ran one: "
+                                           f"{why})"}
         done = part.setdefault("containers_removed", [])
         results: dict[str, str] = {}
         for line in r.out.splitlines():

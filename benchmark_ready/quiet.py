@@ -12,6 +12,7 @@ The items themselves live beside this module: containers (`containers`), panel a
 """
 from __future__ import annotations
 
+import contextlib
 import os
 
 from . import lease, probe
@@ -38,6 +39,7 @@ class Quiet:
         self.display = Display(host, prof, self.dir, self.log)
         self.helper = RootHelper(host, prof, self.log)
         self.last_restore: dict | None = None  # what the last restore here removed
+        self._locked = False  # this object holds the state lock (inside on, off, ...)
 
     # State ---------------------------------------------------------------------------------
     def state(self) -> dict | None:
@@ -46,9 +48,34 @@ class Quiet:
     def _save(self, st: dict) -> None:
         write_json_atomic(self.state_path, st)
 
-    def _lock(self) -> lease.StateLock:
+    @contextlib.contextmanager
+    def _lock(self):
         ensure_private_dir(self.dir)
-        return lease.StateLock(os.path.join(self.dir, "state.lock"), self.host)
+        with lease.StateLock(os.path.join(self.dir, "state.lock"), self.host):
+            self._locked = True
+            try:
+                yield
+            finally:
+                self._locked = False
+
+    def note_labelled_seen(self, st: dict | None, session: str | None) -> None:
+        """A listing found a running container labelled with the session of the lease
+        holding bench mode: keep `labelled_seen` in its lease part, saved at once, so a
+        restore that later cannot list containers knows one may still run."""
+        part = self.lease_part(st)
+        if not session or part.get("session") != session or part.get("labelled_seen"):
+            return
+        if self._locked:  # `st` is the locked state itself
+            part["labelled_seen"] = True
+            self._save(st)
+            return
+        with self._lock():
+            cur = self.state()
+            cp = self.lease_part(cur)
+            if cp.get("session") == session and not cp.get("labelled_seen"):
+                cp["labelled_seen"] = True
+                self._save(cur)
+        part["labelled_seen"] = True
 
     def _event(self, st: dict, kind: str, **kw) -> None:
         st.setdefault("events", []).append({"at": utcnow(), "kind": kind, **kw})
@@ -118,8 +145,13 @@ class Quiet:
             raise QuietError("cannot list containers (docker unavailable)")
         cls = self._classify({"lease": lease_part}, cs)
         if cls["other_labelled"]:  # whatever containers.unknown says: never stopped
-            raise QuietError("running containers labelled for another benchmark session: "
-                             + ", ".join(sorted(x["name"] for x in cls["other_labelled"])))
+            left = sorted(cls["other_labelled"], key=lambda x: x["name"])
+            raise QuietError(
+                "running containers labelled for another benchmark session: "
+                + ", ".join(f"{x['name']} ({x['id'][:12]}, session {x['bench_session']})"
+                            for x in left)
+                + "; once that session has ended, clear each with `docker rm -f "
+                + " ".join(x["id"][:12] for x in left) + "`")
         if cls["unknown"] and self.prof["containers"]["unknown"] == "refuse":
             raise QuietError("running containers in no profile list: "
                              + ", ".join(sorted(x["name"] for x in cls["unknown"])))
@@ -299,6 +331,8 @@ class Quiet:
             if c["stopped"] and c["id"] in running_ids:
                 dev.append(f"container restarted: {c['name']}")
         cls = self._classify(st, cs)
+        if cls["own"]:
+            self.note_labelled_seen(st, self.lease_part(st).get("session"))
         for x in cls["unknown"] + cls["stop"] + cls["ci"] + cls["other_labelled"]:
             if x["id"] not in {c["id"] for c in st["containers"]}:
                 dev.append(f"new container running: {x['name']}")
@@ -411,7 +445,8 @@ class Quiet:
         part = self.lease_part(st)
         if part.get("session"):
             try:
-                results.update(self.containers.remove_labelled(st, part["session"]))
+                results.update(self.containers.remove_labelled(
+                    st, part["session"], seen=bool(part.get("labelled_seen"))))
             except Exception as e:  # noqa: BLE001 - one item never stops the rest
                 results["labelled-containers"] = f"error: {e!r}"
         sub = part.get("subject") or {}
