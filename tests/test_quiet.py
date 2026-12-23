@@ -597,3 +597,19 @@ def test_status_and_counts_include_stopped_only_units(machine, tmp_path):
     assert Quiet.unit_counts(st) == {"units_masked": 1, "units_stopped_only": 1}
     assert any(m.startswith("on:") and "1 units masked, 1 stopped only" in m for m in logs)
     assert q.off(token="tok1")
+
+
+def test_off_unmasks_every_unit_before_starting_any(machine, tmp_path):
+    """A timer listed before its service: systemd refuses to start the timer while the
+    service it triggers is still masked, so restore unmasks them all first."""
+    prof = make_profile(str(tmp_path), units={"mask_runtime": ["pull.timer", "pull.service"]})
+    machine.unit("pull.timer", active=True)["triggers"] = "pull.service"
+    machine.unit("pull.service")
+    q = Quiet(machine, prof)
+    q.on(owner())
+    assert machine.units["pull.service"]["runtime_mask"]
+    assert not machine.units["pull.timer"]["active"]
+    assert q.off(token="tok1")
+    assert machine.units["pull.timer"]["active"]
+    assert not machine.units["pull.service"]["runtime_mask"]
+    assert not machine.units["pull.service"]["active"], "was not active: left stopped"

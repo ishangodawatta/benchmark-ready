@@ -340,6 +340,8 @@ class Quiet:
             return self._restore_locked(st, reason=reason, waive=set(waive or []))
 
     def _restore_units(self, st: dict, rebooted: bool) -> dict[str, str]:
+        """Unmask every unit first, then start those that were active: systemd refuses to
+        start a timer whose service is still masked, whatever order the profile lists."""
         results: dict[str, str] = {}
         for u in st["units"]:
             key = f"unit:{u['unit']}"
@@ -349,6 +351,14 @@ class Quiet:
                     results[key] = f"unmask failed: {r.err.strip()[:200]}"
                     continue
                 u["masked"] = False
+            except Exception as e:  # noqa: BLE001 - one item never stops the rest
+                results[key] = f"error: {e!r}"
+            self._save(st)
+        for u in st["units"]:
+            key = f"unit:{u['unit']}"
+            if key in results:
+                continue
+            try:
                 if u["was_active"] and rebooted:
                     results[key] = "ok (after reboot: left to its session or D-Bus activation)"
                 elif u["was_active"]:

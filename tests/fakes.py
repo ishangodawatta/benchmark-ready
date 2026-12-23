@@ -281,6 +281,9 @@ class FakeMachine(Host):
             u = self.units[a[-1]]
             if u["runtime_mask"]:
                 return Result(1, "", "unit is masked")
+            t = self.units.get(u.get("triggers") or "")
+            if t is not None and t["runtime_mask"]:  # as systemd refuses a timer
+                return Result(1, "", "unit to trigger not loaded")
             u["active"] = True
             return Result(0)
         if verb == "stop":
