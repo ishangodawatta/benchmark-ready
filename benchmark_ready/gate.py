@@ -21,6 +21,7 @@ from .cgroups import (
     cpu_activity,
     in_cgroups,
     is_own_cgroup,
+    labelled_cgroups,
     live_cgroups,
     own_marker,
 )
@@ -95,6 +96,10 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
 
     # Process and cgroup CPU over the sample window.
     marker = own_marker(prof, session) if session else None
+    # Containers labelled with the session of the lease that holds bench mode are its own.
+    lease_session = Quiet.lease_part(st).get("session")
+    own_paths = labelled_cgroups(host, session) if session and session == lease_session \
+        else set()
     live = live_cgroups(host, prof)
     live_paths = {v for v in live.values() if v}
     hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -107,12 +112,13 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     dt = max(host.monotonic() - t0, 1e-3)
 
     def is_own(cg: str) -> bool:
-        return is_own_cgroup(marker, cg)
+        return is_own_cgroup(marker, cg) or in_cgroups(cg, own_paths)
 
     def is_live(cg: str) -> bool:
         return in_cgroups(cg, live_paths)
 
-    act = cpu_activity(p0, p1, hz, dt, marker, live_paths, count_new=False)
+    act = cpu_activity(p0, p1, hz, dt, marker, live_paths, count_new=False,
+                       own_paths=own_paths)
     own_ticks = act["own_ticks"]
     # The gate judges kernel threads too: before a measurement nothing should make them busy.
     busy = [f"{x['comm']}({x['pid']}) {x['pct']:.0f}%" for x in act["foreign"]

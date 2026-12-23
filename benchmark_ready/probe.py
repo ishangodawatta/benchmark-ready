@@ -280,6 +280,11 @@ def cgroup_usage_s(host: Host, cgroup: str | None) -> float | None:
 
 
 # Containers -------------------------------------------------------------------------------
+# A container with this label, naming the session of the lease that holds bench mode, is
+# that lease's own (`docker run --label benchmark-ready.session=$BENCH_SESSION ...`).
+SESSION_LABEL = "benchmark-ready.session"
+
+
 def containers(host: Host, all_: bool = False) -> list[dict] | None:
     r = host.run(["docker", "ps", "-q", "--no-trunc"] + (["-a"] if all_ else []), timeout=30)
     if not r.ok:
@@ -313,6 +318,7 @@ def container_record(d: dict) -> dict:
         "running": bool(state.get("Running")),
         "health": (state.get("Health") or {}).get("Status"),
         "restart": ((d.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name"),
+        "bench_session": labels.get(SESSION_LABEL),
     }
 
 

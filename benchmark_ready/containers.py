@@ -24,18 +24,24 @@ def health_ok(recorded: str | None, now: str | None) -> bool:
     return HEALTH_RANK.get(now or "", -1) >= HEALTH_RANK["healthy"]
 
 
-def classify(prof: dict, cs: list[dict], keep_extra=()) -> dict[str, list[dict]]:
-    """Running containers by what bench mode does with them: keep (kept and live
-    projects, and `keep_extra`, a lease's `--keep-project` names), ci, stop, unknown (in
-    no profile list)."""
+def classify(prof: dict, cs: list[dict], keep_extra=(),
+             own_session: str | None = None) -> dict[str, list[dict]]:
+    """Running containers by what bench mode does with them: own (labelled with
+    `own_session`, the lease holding bench mode), keep (kept and live projects, and
+    `keep_extra`, a lease's `--keep-project` names), ci, stop, unknown (in no profile
+    list). A container labelled with any other session, ended or not, is unknown."""
     c = prof["containers"]
     keep = set(c["keep_projects"]) | set(prof["live"]["projects"]) | set(keep_extra)
-    out: dict[str, list[dict]] = {"keep": [], "ci": [], "stop": [], "unknown": []}
+    out: dict[str, list[dict]] = {"own": [], "keep": [], "ci": [], "stop": [],
+                                  "unknown": []}
     for x in cs:
         if not x["running"]:
             continue
         p = x["project"]
-        if p in keep:
+        label = x.get("bench_session")
+        if label is not None:
+            out["own" if own_session and label == own_session else "unknown"].append(x)
+        elif p in keep:
             out["keep"].append(x)
         elif p in c["ci_projects"]:
             out["ci"].append(x)
@@ -153,6 +159,35 @@ class Containers:
                 raise QuietError(f"docker stop failed for {x['name']}")
             rec["stopped"] = True
             self.save(st)
+
+    def remove_labelled(self, st: dict, session: str) -> dict[str, str]:
+        """`docker rm -f` every container, running or not, labelled with the lease's
+        session: the benchmark's own, never another session's. Each is recorded in
+        `st["lease_restore"]["containers_removed"]` before it is removed."""
+        r = self.host.run(["docker", "ps", "-a", "--no-trunc", "--filter",
+                           f"label={probe.SESSION_LABEL}={session}",
+                           "--format", "{{.ID}} {{.Names}}"], timeout=30)
+        if not r.ok:
+            return {"labelled-containers": f"cannot list: {r.err.strip()[:200]}"}
+        done = st.setdefault("lease_restore", {}).setdefault("containers_removed", [])
+        results: dict[str, str] = {}
+        for line in r.out.splitlines():
+            cid, _, name = line.strip().partition(" ")
+            if not cid:
+                continue
+            item = {"id": cid, "name": name or None, "removed": False, "at": utcnow()}
+            done.append(item)
+            self.save(st)
+            rr = self.host.run(["docker", "rm", "-f", cid], timeout=120)
+            key = f"labelled:{cid[:12]}"
+            if rr.ok:
+                item["removed"] = True
+                results[key] = "ok (removed)"
+            else:
+                done.remove(item)
+                results[key] = f"rm failed: {rr.err.strip()[:200]}"
+            self.save(st)
+        return results
 
     def restore(self, st: dict) -> dict[str, str]:
         results: dict[str, str] = {}

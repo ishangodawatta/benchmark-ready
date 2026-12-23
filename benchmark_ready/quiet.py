@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 
 from . import lease, probe
-from .cgroups import in_cgroups, is_own_cgroup
+from .cgroups import in_cgroups, is_own_cgroup, labelled_cgroups
 from .containers import Containers, classify
 from .display import Display
 from .errors import QuietError
@@ -37,6 +37,7 @@ class Quiet:
         self.containers = Containers(host, prof, self._save, self.log)
         self.display = Display(host, prof, self.dir, self.log)
         self.helper = RootHelper(host, prof, self.log)
+        self.last_restore: dict | None = None  # what the last restore here removed
 
     # State ---------------------------------------------------------------------------------
     def state(self) -> dict | None:
@@ -52,12 +53,16 @@ class Quiet:
     def _event(self, st: dict, kind: str, **kw) -> None:
         st.setdefault("events", []).append({"at": utcnow(), "kind": kind, **kw})
 
-    def other_bench(self, own: str | None = None) -> list[dict]:
-        """Benchmark processes (profile `other_bench.comm`) that are not this session's."""
+    def other_bench(self, own: str | None = None, lease_session: str | None = None
+                    ) -> list[dict]:
+        """Benchmark processes (profile `other_bench.comm`) that are not this session's:
+        neither in its units (`own`, the unit marker) nor in the containers labelled with
+        the session of the lease holding bench mode (`lease_session`)."""
         names = set(self.prof["other_bench"]["comm"])
         if not names:
             return []
         me = os.getpid()
+        own_paths = labelled_cgroups(self.host, lease_session)
         # Live services are never "other benchmarks", whatever their process names.
         live = [cg for cg in
                 [probe.unit_cgroup(self.host, u, True) for u in self.prof["live"]["user_units"]]
@@ -66,19 +71,21 @@ class Quiet:
         return [{"pid": pid, "comm": p["comm"]}
                 for pid, p in probe.proc_table(self.host).items()
                 if p["comm"] in names and pid != me and not is_own_cgroup(own, p["cgroup"])
-                and not in_cgroups(p["cgroup"], live)]
+                and not in_cgroups(p["cgroup"], live) and not in_cgroups(p["cgroup"], own_paths)]
 
     @staticmethod
     def lease_part(st: dict | None) -> dict:
         """What a lease added to bench mode (`lease` in the state; empty otherwise): its
-        session, `keep_projects_extra` (`--keep-project`)."""
+        session (containers labelled with it are its own), `keep_projects_extra`
+        (`--keep-project`)."""
         return (st or {}).get("lease") or {}
 
     def _classify(self, st: dict | None, cs: list[dict]) -> dict[str, list[dict]]:
         """`classify` with what this bench mode's lease keeps on top of the profile, so
         quiet on, check, reconcile, the gate and every restore path see the same set."""
         part = self.lease_part(st)
-        return classify(self.prof, cs, keep_extra=part.get("keep_projects_extra") or ())
+        return classify(self.prof, cs, keep_extra=part.get("keep_projects_extra") or (),
+                        own_session=part.get("session"))
 
     # on --------------------------------------------------------------------------------------
     def on(self, owner: dict, lease_part: dict | None = None) -> dict:
@@ -103,7 +110,7 @@ class Quiet:
 
     def _enter(self, owner: dict, lease_part: dict | None = None) -> dict:
         own = f"{self.prof['units']['prefix']}-{owner['session']}"
-        others = self.other_bench(own)
+        others = self.other_bench(own, (lease_part or {}).get("session"))
         if others:  # never another session's processes to kill: wait for them instead
             raise QuietError(f"other benchmark processes running: {others}")
         cs = probe.containers(self.host)
@@ -299,7 +306,7 @@ class Quiet:
                 dev.append(f"unit not quiet: {u['unit']} ({s['ActiveState']}, "
                            f"{s['LoadState']})")
         own = f"{self.prof['units']['prefix']}-{st['owner'].get('session')}"
-        for p in self.other_bench(own):
+        for p in self.other_bench(own, self.lease_part(st).get("session")):
             dev.append(f"other benchmark process: {p['comm']} ({p['pid']})")
         return dev
 
@@ -397,6 +404,15 @@ class Quiet:
         rebooted = st.get("boot_id") not in (None, probe.boot_id(self.host))
         results: dict[str, str] = {}
 
+        # The lease's own leftovers go first: its labelled containers.
+        part = self.lease_part(st)
+        if part.get("session"):
+            try:
+                results.update(self.containers.remove_labelled(st, part["session"]))
+            except Exception as e:  # noqa: BLE001 - one item never stops the rest
+                results["labelled-containers"] = f"error: {e!r}"
+            self.last_restore = st.get("lease_restore") or {}
+
         for t in st["toggles"]:
             if t["state"] != "undone":  # pending or applied: reset either way
                 results[f"toggle:{t['kind']}"] = "ok" if self._undo_toggle(st, t) else "failed"
@@ -434,6 +450,24 @@ class Quiet:
         os.unlink(self.state_path)
         self.log("off: restored " + ", ".join(sorted(results)) if results else "off: restored")
         return True
+
+    def lease_restore(self, session: str) -> dict | None:
+        """What restore removed for the lease `session`: from this object's last restore,
+        else from the newest history entry of that session (another process restored)."""
+        if self.last_restore is not None:
+            return self.last_restore
+        st = self.state()
+        if st is not None and st["owner"].get("session") == session:
+            return st.get("lease_restore")
+        if not os.path.isdir(self.history):
+            return None
+        names = sorted(n for n in os.listdir(self.history)
+                       if n.endswith(".json") and f"-{session}." in n)
+        for n in reversed(names):
+            h = read_json(os.path.join(self.history, n)) or {}
+            if h.get("owner", {}).get("session") == session:
+                return h.get("lease_restore") or {}
+        return None
 
     # Display left pending ---------------------------------------------------------------------
     def display_pending(self) -> dict | None:

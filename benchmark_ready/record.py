@@ -74,9 +74,10 @@ def _sha256_file(path: str | None) -> str | None:
 
 def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | None = None,
           baseline: dict | None = None, profile_path: str | None = None,
-          repo: str | None = None) -> dict:
+          repo: str | None = None, restore: dict | None = None) -> dict:
     """The record now. `state` is the quiet state (toggles, stopped items), `lease` the
-    lease file, `baseline` the lease's baseline in use."""
+    lease file, `baseline` the lease's baseline in use, `restore` what the restore removed
+    for the lease (`lease_restore` in the quiet state)."""
     g = probe.gpu(host, GPU_RECORD_FIELDS)
     power = identity.gpu_power(host)
     plat = probe.platform(host)
@@ -93,6 +94,8 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
     caller = None if not caller_dir else {"commit": caller_start.get("commit"),
                                           "dirty": caller_start.get("dirty")}
     caller_now = identity.git_revision(host, caller_dir) if caller_dir else None
+    removed = [c.get("name") or c.get("id")
+               for c in (restore or {}).get("containers_removed") or [] if c.get("removed")]
     public = {
         "gpu": {
             "name": g.get("name"), "vbios": g.get("vbios_version"),
@@ -140,6 +143,8 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
             # `--keep-project`: how many compose projects this lease kept running on top of
             # the profile (their names are private).
             "kept_projects_extra": len((lease or {}).get("keep_projects") or []),
+            # Containers labelled with the lease's session, removed by its restore.
+            "labelled_containers_removed": len(removed),
         },
         "baseline": None if not baseline else {
             k: baseline.get(k) for k in ("cpu", "gpu", "fan", "at", "session")},
@@ -164,6 +169,7 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
         "owner_approved": (lease or {}).get("owner_approved"),
         "kept_projects_extra": list((lease or {}).get("keep_projects") or []),
         "harness_dir": caller_dir,
+        "labelled_containers_removed": removed,
     }
     why = publish_blockers(public["harness"], caller, caller_now)
     return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),

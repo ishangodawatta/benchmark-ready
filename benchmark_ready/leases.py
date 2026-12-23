@@ -150,8 +150,8 @@ def check_keep_projects(host: Host, prof: dict, names: list[str] | None,
     return names, OK, None
 
 
-def check_harness(host: Host, harness: str | None) -> tuple[str | None, dict | None,
-                                                            str | None]:
+def check_harness(host: Host,
+                  harness: str | None) -> tuple[str | None, dict | None, str | None]:
     """`--harness DIR`: the caller's git repository. Returns (absolute path, its commit and
     dirty state now, None) or (None, None, why not)."""
     if harness is None:
@@ -756,12 +756,14 @@ def _dump_window(win: Window) -> dict:
     return {"p0": {str(k): v for k, v in win.p0.items()}, "sw0": win.sw0, "d0": win.d0,
             "own_cg0": sorted(win.own_cg0), "tot0": win.tot0, "dm0": win.dm0,
             "own0": win.own0, "live0": win.live0,
-            "io0": {str(k): list(v) if v else None for k, v in win.io0.items()}}
+            "io0": {str(k): list(v) if v else None for k, v in win.io0.items()},
+            "own_paths": sorted(win.own_paths)}
 
 
 def _load_window(host: Host, prof: dict, rec: dict, live: dict, d: dict) -> Window:
     """The Window as `open` left it, in this process: the same class, the same counters."""
-    win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live)
+    win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live,
+                 own_paths=d.get("own_paths") or ())
     win.p0 = {int(k): v for k, v in d["p0"].items()}
     win.sw0, win.d0, win.tot0, win.dm0 = d["sw0"], d["d0"], d["tot0"], d["dm0"]
     win.own_cg0 = set(d["own_cg0"])
@@ -800,7 +802,10 @@ def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
     live = cgroups.live_cgroups(host, prof)
     snap = probe.snapshot(host, prof)
     tb, lb = probe.timers(host), cgroups.cgroup_cpu(host, live)
-    win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live).open()
+    # The lease's labelled containers are its own, like its units.
+    own_paths = cgroups.labelled_cgroups(host, rec["session"])
+    win = Window(host, prof, rec["session"], rec["unit"], rec["dir"], live,
+                 own_paths=own_paths).open()
     cpu0 = supervise.own_cpu_s()
     unit = f"{leasefile.marker(prof, rec['session'])}-win-{wid}.service"
     r = supervise.launch_child(host, prof, rec, unit, "sampler",
@@ -843,7 +848,7 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     if not _self_is_own(host, prof, rec):
         supervise.account_deadman_cpu(rec["dir"])  # this process, all inside the window
     win = _load_window(host, prof, rec, o["live"], o["counters"])
-    win.close()
+    win.close(own_paths=cgroups.labelled_cgroups(host, rec["session"]))
     if o.get("sampler"):
         host.run(["systemctl", "--user", "stop", o["sampler"]], timeout=60)
     la, ta = cgroups.cgroup_cpu(host, o["live"]), probe.timers(host)
@@ -853,7 +858,7 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     en["gpu_j_sampled"] = energy.sampled_gpu_j(smp, o["e0"]["t"], e1["t"])
     win.p1.pop(os.getpid(), None)  # this process: its CPU is accounted above
     judged = win.judged(measure_s)
-    gpu = gpu_window(smp, win.p1, win.own, win.live_paths)
+    gpu = gpu_window(smp, win.p1, win.own, win.live_paths, win.own_paths)
     judged["throttle"] = probe.throttle_judged(gpu["bits"])
     counters = win.record(judged, gpu, None)
     reasons = judge(prof, o["lb"], la, q.check(), o["tb"], ta,

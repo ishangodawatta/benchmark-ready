@@ -36,6 +36,7 @@ class FakeMachine(Host):
         self.docker_down = 0  # `docker info` fails this many more times
         self.session = "7"
         self.fail_start: set[str] = set()
+        self.fail_rm: set[str] = set()
         self.killed: list[int] = []
         self.on_sleep = None  # hook(t) called on every sleep
         self.helper_calls: list[list[str]] = []
@@ -190,13 +191,15 @@ class FakeMachine(Host):
 
     # Containers -----------------------------------------------------------------------------
     def add_container(self, cid: str, name: str, project: str | None, service: str,
-                      running=True, health=None, depends_on=(), procs=()) -> None:
+                      running=True, health=None, depends_on=(), procs=(),
+                      labels=None) -> None:
         self.containers[cid] = {"Id": cid, "Name": "/" + name, "running": running,
                                 "health": health, "project": project, "service": service,
-                                "depends_on": list(depends_on), "procs": list(procs)}
+                                "depends_on": list(depends_on), "procs": list(procs),
+                                "labels": dict(labels or {})}
 
     def _inspect(self, c: dict) -> dict:
-        labels = {"com.docker.compose.service": c["service"]}
+        labels = {**c.get("labels", {}), "com.docker.compose.service": c["service"]}
         if c["project"]:
             labels["com.docker.compose.project"] = c["project"]
         if c["depends_on"]:
@@ -211,7 +214,19 @@ class FakeMachine(Host):
     def _docker(self, a: list[str]) -> Result:
         if a[0] == "ps":
             ids = [i for i, c in self.containers.items() if c["running"] or "-a" in a]
+            for f in (a[i + 1] for i, x in enumerate(a) if x == "--filter"):
+                k, _, v = f.removeprefix("label=").partition("=")
+                ids = [i for i in ids if self.containers[i]["labels"].get(k) == v]
+            if "--format" in a:  # only the form the code uses
+                assert a[a.index("--format") + 1] == "{{.ID}} {{.Names}}"
+                return Result(0, "".join(f"{i} {self.containers[i]['Name'][1:]}\n"
+                                         for i in ids))
             return Result(0, "\n".join(ids) + ("\n" if ids else ""))
+        if a[0] == "rm":
+            if a[-1] not in self.containers or a[-1] in self.fail_rm:
+                return Result(1, "", "cannot remove")
+            del self.containers[a[-1]]
+            return Result(0, a[-1])
         if a[0] == "inspect":
             try:
                 return Result(0, json.dumps([self._inspect(self.containers[i]) for i in a[1:]]))

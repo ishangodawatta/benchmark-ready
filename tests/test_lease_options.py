@@ -241,3 +241,160 @@ def test_harness_is_taken_as_an_absolute_path(m, prof, tmp_path, capsys, repos, 
     rc, out = start_with(m, tmp_path, capsys, "--harness", "caller-repo")
     assert rc == 0, out
     assert lease_rec(prof, out)["harness_dir"] == repos
+
+
+# Containers labelled with the lease's session -----------------------------------------------
+LABEL = "benchmark-ready.session"
+
+
+def labelled(m, cid, name, session, running=True, project=None):
+    m.add_container(cid, name, project, "app", running=running, labels={LABEL: session})
+    cg = f"/system.slice/docker-{cid}.scope"
+    return cg
+
+
+def window(m, tmp_path, capsys, tok, during=None, seconds=60):
+    rc, o = bench(m, tmp_path, capsys, "window", "open", "--token", tok)
+    assert rc == 0, o
+    m.t += seconds
+    if during:
+        during()
+    return bench(m, tmp_path, capsys, "window", "close", "--token", tok, "--window",
+                 o["window"])
+
+
+def test_a_container_labelled_with_the_lease_is_its_own(m, prof, tmp_path, capsys):
+    def body(out, seen):
+        tok, s = out["token"], out["session"]
+        cg = labelled(m, "1" * 64, "bench-test-db", s)
+        seen["check"] = Quiet(m, prof).check()
+        seen["reconcile"] = Quiet(m, prof).reconcile(tok)
+
+        def busy():  # the benchmark's own container, busy during the window
+            m.add_proc(7301, "postgres", 3000, cg)
+            m.add_cgroup_cpu(cg, 30.0)
+        seen["window"] = window(m, tmp_path, capsys, tok, busy)
+        seen["gate"] = gate.check(m, prof, Quiet(m, prof), tok, s, 60)
+        m.gpu_apps = [(7301, "postgres", 100)]
+        seen["gate_gpu"] = gate.check(m, prof, Quiet(m, prof), tok, s, 60)
+        m.gpu_apps = []
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    assert seen["check"] == [] and seen["reconcile"] == []
+    rc, r = seen["window"]
+    assert rc == 0, r["reasons"]
+    assert r["counters"]["foreign_cpu_s"] == 0
+    assert f"/system.slice/docker-{'1' * 64}.scope" in r["counters"]["own_cgroups"]
+    assert not any("postgres" in x for x in seen["gate"]["reasons"]), seen["gate"]["reasons"]
+    assert not any("GPU process" in x for x in seen["gate_gpu"]["reasons"])
+
+
+@pytest.mark.parametrize("other", ["lease-other-0000", "ended"])
+def test_a_container_labelled_with_another_session_is_unknown(m, prof, tmp_path, capsys,
+                                                              other):
+    def body(out, seen):
+        tok, s = out["token"], out["session"]
+        if other == "ended":  # this lease's session string, one character off
+            name = s[:-1] + ("0" if s[-1] != "0" else "1")
+        else:
+            name = other
+        cg = labelled(m, "2" * 64, "someone-else", name)
+        seen["check"] = Quiet(m, prof).check()
+        seen["open"] = bench(m, tmp_path, capsys, "window", "open", "--token", tok)
+        m.containers.pop("2" * 64)
+        rc, o = bench(m, tmp_path, capsys, "window", "open", "--token", tok)
+        m.t += 60
+        labelled(m, "2" * 64, "someone-else", name)
+        m.add_proc(7302, "worker", 3000, cg)
+        m.add_cgroup_cpu(cg, 30.0)
+        seen["close"] = bench(m, tmp_path, capsys, "window", "close", "--token", tok,
+                              "--window", o["window"])
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    assert seen["check"] == ["new container running: someone-else"]
+    assert seen["open"][0] == 75
+    rc, r = seen["close"]
+    assert rc == 1 and any("someone-else" in x for x in r["reasons"])
+    assert any("foreign CPU" in x for x in r["reasons"])
+    assert "2" * 64 in m.containers, "another session's container is never removed"
+    assert not any(c[:2] == ["docker", "rm"] for c in m.calls)
+
+
+def test_quiet_on_exempts_only_the_leases_own_labelled_containers(m, prof):
+    labelled(m, "3" * 64, "own-1", "lease-a")
+    q = Quiet(m, prof)
+    st = q.on(lease.owner_for_unit("bench-lease-a.service", "tok", "lease-a"),
+              lease_part={"session": "lease-a", "keep_projects_extra": []})
+    assert m.containers["3" * 64]["running"], "not stopped"
+    assert not any(c["id"] == "3" * 64 for c in st["containers"])
+    q.off(token="tok")
+    assert "3" * 64 not in m.containers, "lease-a's restore removed it"
+    labelled(m, "3" * 64, "own-1", "lease-a")  # say lease-a's command left one late
+    from benchmark_ready.errors import QuietError
+    with pytest.raises(QuietError, match="own-1"):
+        Quiet(m, prof).on(lease.owner_for_unit("bench-lease-b.service", "tok2", "lease-b"),
+                          lease_part={"session": "lease-b", "keep_projects_extra": []})
+    with pytest.raises(QuietError, match="own-1"):  # bench mode without a lease
+        Quiet(m, prof).on(lease.owner_for_unit("bench-s.service", "tok3", "lease-a"))
+
+
+def test_restore_removes_the_leases_labelled_containers_first(m, prof, tmp_path, capsys):
+    def body(out, seen):
+        s = out["session"]
+        labelled(m, "4" * 64, "own-running", s)
+        labelled(m, "5" * 64, "own-exited", s, running=False)
+        labelled(m, "6" * 64, "not-ours", "lease-other-0000", running=False)
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    assert seen["rc"] == 0 and Quiet(m, prof).state() is None
+    assert "4" * 64 not in m.containers and "5" * 64 not in m.containers
+    assert "6" * 64 in m.containers
+    rms = [i for i, c in enumerate(m.calls) if c[:3] == ["docker", "rm", "-f"]]
+    assert sorted(m.calls[i][-1] for i in rms) == ["4" * 64, "5" * 64]
+    ps = next(c for c in m.calls if c[:2] == ["docker", "ps"] and "--filter" in c)
+    assert f"label={LABEL}={out['session']}" in ps and "-a" in ps
+    starts = [i for i, c in enumerate(m.calls) if c[:2] == ["docker", "start"]]
+    assert starts and max(rms) < min(starts), "removed before the quiet state is restored"
+    r = record_of(prof, out, "restore")
+    assert r["public"]["bench_mode"]["labelled_containers_removed"] == 2
+    assert sorted(r["private"]["labelled_containers_removed"]) == ["own-exited",
+                                                                    "own-running"]
+    assert "own-running" not in json.dumps(r["public"])
+
+
+def test_a_labelled_container_that_will_not_go_leaves_the_restore_incomplete(m, prof,
+                                                                             tmp_path, capsys):
+    def body(out, seen):
+        labelled(m, "7" * 64, "stuck", out["session"])
+        m.fail_rm.add("7" * 64)
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    st = Quiet(m, prof).state()
+    assert st is not None and st["phase"] == "restore-incomplete"
+    assert st["restore_results"]["labelled:" + "7" * 12].startswith("rm failed")
+    m.fail_rm.clear()
+    assert bench(m, tmp_path, capsys, "quiet", "off", "--token", out["token"])[0] == 0
+    assert Quiet(m, prof).state() is None and "7" * 64 not in m.containers
+
+
+def test_recover_removes_the_labelled_containers_of_a_lost_lease(m, prof, tmp_path, capsys):
+    rc, out = start_with(m, tmp_path, capsys)
+    rec = lease_rec(prof, out)
+    Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]),
+                      lease_part=leases.quiet_lease(rec))
+    labelled(m, "8" * 64, "left-behind", out["session"])
+    m.units[out["unit"]]["active"] = False  # rebooted
+    assert bench(m, tmp_path, capsys, "recover")[0] == 0
+    assert "8" * 64 not in m.containers and Quiet(m, prof).state() is None
+    r = record_of(prof, out, "restore")
+    assert r["private"]["labelled_containers_removed"] == ["left-behind"]
+
+
+def test_a_benchmark_process_in_the_leases_own_container_is_not_another_benchmark(
+        m, prof, tmp_path, capsys):
+    def body(out, seen):
+        own = labelled(m, "a1" * 32, "own-bench", out["session"])
+        m.add_proc(7401, "llama-bench", 10, own)
+        seen["own"] = Quiet(m, prof).check()
+        other = labelled(m, "b2" * 32, "other-bench", "lease-other-0000", running=False)
+        m.add_proc(7402, "llama-bench", 10, other)
+        seen["other"] = Quiet(m, prof).check()
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    assert seen["own"] == []
+    assert seen["other"] == ["other benchmark process: llama-bench (7402)"]
