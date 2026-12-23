@@ -202,10 +202,14 @@ Whoever benchmarks on the machine, person, agent or script, follows these every 
    file in the profile's `paths.gpu_lock`; a session holds it with `flock` for its whole
    run. `flock -n LOCK true` fails whilst someone holds it. A lease (`bench with`) holds it
    for you; a benchmark outside a lease holds the same lock for its whole run (`flock LOCK
-   command`).
-2. **Wait for any Docker build to finish** (`docker build`, `docker compose build`, buildx
-   or a build inside a container). Builds load CPU, memory and disk for long stretches and
-   would make the gate wait or iterations re-queue.
+   command`). An accuracy-only run (one that reports no timing, energy or throughput
+   figures) needs only that lock, not a lease, and may make no timing claims at all: its
+   machine was not quiet, gated or recorded.
+2. **Wait whilst a lease is held before any heavy CPU work** (`bin/bench status` shows the
+   current lease). That covers any Docker build (`docker build`, `docker compose build`,
+   buildx or a build inside a container) and equally test suites run with `docker run`,
+   compiles and other long CPU-bound jobs. They load CPU, memory and disk for long
+   stretches and would make the gate wait or iterations re-queue.
 3. **Run `bin/bench ready`** (under a lease; 0 ready, 75 not yet) or `bin/bench gate`
    (exit 0 pass, 75 wait, 2 abort) before measuring. Measure only on a pass, inside a
    `window open` / `window close` pair when the figures are to count.
