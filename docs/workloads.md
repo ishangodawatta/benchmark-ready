@@ -15,18 +15,41 @@ BENCH=/path/to/benchmark-ready/bin/bench
 
 ## First steps on a new machine
 
+The tools currently need, on every machine:
+
+- **Docker**, whose containers can be listed by the user: bench mode is refused without
+  it ("cannot list containers (docker unavailable)"), even when no container runs.
+- **An NVIDIA GPU with `nvidia-smi`**: the gate aborts when the GPU temperature cannot be
+  read, and a baseline with missing GPU samples is invalid.
+- **A systemd user manager** (`systemctl --user`): leases, their units and the dead-man
+  timer are user units. On a machine reached only over SSH, enable lingering for the user
+  (`loginctl enable-linger`), so the manager keeps running between logins.
+
+Then:
+
 1. Write the host profile: copy [hosts/example.toml](../hosts/example.toml) to
    `~/.config/benchmark-ready/<short hostname>.toml` (`hostname -s`) and describe the
-   machine (README, [Setup](../README.md#setup)). Unknown keys are an error. List every
-   compose project that may be running under `containers.stop_projects`, `ci_projects`,
-   `keep_projects` or `live.projects`: with the default `containers.unknown = "refuse"`
-   any other running container stops a lease from starting.
+   machine (README, [Setup](../README.md#setup)). Unknown keys are an error.
+   - Empty every example list the machine does not have, especially
+     `units.expect_masked` (the gate aborts on a listed unit that is not masked) and the
+     `[live]` Ollama keys `ollama_url` and `ollama_unit` (an Ollama that cannot be asked
+     holds the lease's first gate).
+   - List every compose project that may be running under `containers.stop_projects`,
+     `ci_projects`, `keep_projects` or `live.projects`: with the default
+     `containers.unknown = "refuse"` any other running container stops a lease from
+     starting.
+   - A machine that does not report mains power sets `gate.require_ac = false`; one
+     without a power profile (power-profiles-daemon) sets `gate.power_profile = ""`, which
+     turns that check off.
 2. Check it with the read-only commands: `"$BENCH" probe`, `"$BENCH" identity` and
-   `"$BENCH" quiet status`. In the `probe` output, `cpu_package_c` and
-   `gpu.temperature_gpu` must be numbers: a temperature that cannot be read is null, and
-   a lease then ends with exit 4 (no valid baseline, or the gate aborts). Check that
-   `platform.ac_online` and `platform.power_profile` match `gate.require_ac` and
-   `gate.power_profile`.
+   `"$BENCH" quiet status`. In the `probe` output:
+   - `cpu_package_c` and `gpu.temperature_gpu` must be numbers: a temperature that cannot
+     be read is null, and a lease then ends with exit 4 (no valid baseline, or the gate
+     aborts);
+   - `containers_running` must be a list (null means Docker cannot be asked);
+   - `ollama_loaded` must not be null when `live.ollama_url` is set;
+   - `platform.ac_online` and `platform.power_profile` must match `gate.require_ac` and
+     `gate.power_profile`.
 3. Optional: install the root helper (README,
    [Installing the root helper](../README.md#installing-the-root-helper)). It is needed
    for `--toggle`, `ready --swap-reset-above` and CPU package energy; without it those
@@ -75,17 +98,21 @@ without it).
 ### `ready` before every window
 
 The first gate does not wait for a quiet machine: transient conditions (a timer due soon,
-swap activity, a busy process or live service, low CPU idle, a busy or foreign GPU
-process) are left to `ready` (README, [A lease](../README.md#a-lease), "First gate").
-Your script must therefore call `ready` before each window, the first one included.
-`ready` exits 0 when the machine is ready, 75 when it is not yet (call it again), 4 when a
-person is needed and 5 when the lease is lost. A window opened without `ready` on a busy
+swap activity, a busy or forbidden process, a busy live service, low CPU idle, a busy or
+foreign GPU process, free VRAM) are left to `ready` (README,
+[A lease](../README.md#a-lease), "First gate"). Your script must therefore call `ready`
+before each window, the first one included.
+`ready` exits 0 when the machine is ready, 75 when it is not yet, 4 when a person is
+needed and 5 when the lease is lost. A 75 can come back at once (whilst a warmer baseline
+waits to be measured again, for up to `thermal.warmer_retry_s`, or when a swap reset is
+refused), so pause before calling it again. A window opened without `ready` on a busy
 or swapping machine is judged contaminated.
 
 ### The measurement loop
 
 Every script in this guide uses this loop; only the functions at the top change. Save it
-as `bench-loop.sh` in your project's repository and run it as
+as `bench-loop.sh` in your project's repository, make it executable (`chmod +x
+bench-loop.sh`, or the lease's command fails with 127) and commit it, then run it as
 `"$BENCH" with --max 2h --harness . -- ./bench-loop.sh`.
 
 ```sh
@@ -93,8 +120,9 @@ as `bench-loop.sh` in your project's repository and run it as
 set -eu
 # The lease's command gets only a few environment variables: set these here.
 BENCH=/path/to/benchmark-ready/bin/bench
-OUT=/path/to/results/run-1   # outside the harness repository (see Publishing)
+OUT=/path/to/results/$BENCH_SESSION   # new for each lease, outside the harness repository
 REPEATS=5
+MAX_TRIES=15                 # windows opened, clean or not, before giving up
 DURATION=120                 # the longest one measurement takes, in seconds
 
 setup() { :; }                               # start servers or containers
@@ -105,31 +133,38 @@ after_window() { :; }                        # after window close, before the ne
 mkdir -p "$OUT"
 setup
 i=0
+tries=0
 while [ "$i" -lt "$REPEATS" ]; do
   rc=0
-  "$BENCH" ready --token "$BENCH_TOKEN" --duration "$DURATION" > "$OUT/ready.json" || rc=$?
+  # --swap-reset-above needs the root helper; leave it out without one.
+  "$BENCH" ready --token "$BENCH_TOKEN" --duration "$DURATION" \
+    --swap-reset-above 256 > "$OUT/ready.json" || rc=$?
   case $rc in
     0) ;;
-    75) continue ;;          # not yet: baseline, cool-down or gate
-    *) exit "$rc" ;;         # 4 needs a person, 5 lease lost
+    75) sleep 30; continue ;;   # not yet: baseline, cool-down, gate or swap
+    *) exit "$rc" ;;            # 3 refused, 4 needs a person, 5 lease lost
   esac
   warmup
   out=$("$BENCH" window open --token "$BENCH_TOKEN" --duration "$DURATION") || continue
   w=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["window"])')
-  measure_once "$OUT/result-$i.json"
-  if "$BENCH" window close --token "$BENCH_TOKEN" --window "$w" > "$OUT/window-$i.json"; then
-    i=$((i + 1))             # clean: keep it
-  fi                         # contaminated (exit 1): measure again
+  tries=$((tries + 1))
+  measure_once "$OUT/result-$w.json"
+  if "$BENCH" window close --token "$BENCH_TOKEN" --window "$w" > "$OUT/window-$w.json"; then
+    i=$((i + 1))                # clean: count it
+  fi                            # contaminated (exit 1): kept on disk, measured again
   after_window
+  [ "$tries" -lt "$MAX_TRIES" ] || [ "$i" -ge "$REPEATS" ] || exit 1
 done
 "$BENCH" record --token "$BENCH_TOKEN" --public --out "$OUT/record-public.json"
 ```
 
 `window open` exits 75 when an instant check fails (drift, a timer due within
 `--duration`); the loop then calls `ready` again. `window close` exits 0 for a clean
-window and 1 for a contaminated one, with `reasons`. A contaminated measurement is kept
-on disk but must not be counted; cap the retries if your measurement is long.
-`record --out` refuses an existing file (exit 2), so use a new `OUT` for each run.
+window and 1 for a contaminated one, with `reasons`. Files are named by window id, so a
+contaminated measurement stays on disk beside its verdict, but must not be counted.
+`record --out` refuses an existing file (exit 2); `OUT` uses the lease's session, so each
+run writes to a new folder without editing the script (an edit would make the harness
+dirty).
 
 ### The benchmark's own processes
 
@@ -152,17 +187,20 @@ the restore.
 The lease's units get only `PATH`, `HOME`, `LANG`, `TZ`, `XDG_RUNTIME_DIR` and
 `DBUS_SESSION_BUS_ADDRESS` from the caller, plus the names listed in the profile's
 `lease.pass_env` (README, "Environment"). Set anything else in the script, or put it on
-the command line with `env NAME=value`. If you choose the profile with `BENCH_PROFILE`
-rather than the default path, list `BENCH_PROFILE` in `lease.pass_env`, or the script's
-own `bench` calls will look for the default profile.
+the command line with `env NAME=value`. `bin/bench` finds the profile through
+`BENCH_PROFILE`, else `XDG_CONFIG_HOME` (default `~/.config`), and neither reaches the
+lease: if you choose the profile with `BENCH_PROFILE`, or set a non-default
+`XDG_CONFIG_HOME`, list `BENCH_PROFILE` in `lease.pass_env` (and set it), or the
+script's own `bench` calls will look for the profile at the default path.
 
 ### Publishing
 
-Figures count only from clean windows (`"clean": true` in `window-N.json`) of a run whose
-record says `"publishable": true`. The record (`bench record`, README,
+Figures count only from clean windows (`"clean": true` in `window-<id>.json`) of a run
+whose record says `"publishable": true`. The record (`bench record`, README,
 [The machine-state record](../README.md#the-machine-state-record)) is not publishable when
-this repository has uncommitted changes, or, with `--harness DIR`, when your repository
-was dirty at lease start, is dirty when the record is made, or is at another commit. So:
+benchmark-ready itself is not a git clone or has uncommitted changes, or, with
+`--harness DIR`, when your repository was dirty at lease start, is dirty when the record
+is made, or is at another commit. So:
 
 - commit your script and its inputs, and pass `--harness` with your repository;
 - write results outside that repository, or to a path its `.gitignore` covers (the check
@@ -211,8 +249,8 @@ A server that you start and measure through requests: `llama-server` or any HTTP
   [GPU power and nvidia-powerd](../README.md#gpu-power-and-nvidia-powerd)). Variables the
   server needs from the caller (API keys) go in `lease.pass_env`.
 - **Options.** `--max`, `--harness`; `--toggle gpu_clock_lock=MIN,MAX` for repeatable GPU
-  clocks (root helper). If the server's model load pushes other pages to swap, use
-  `ready --swap-reset-above MIB` so swap is emptied before the next window.
+  clocks (root helper). If the server's model load pushes other pages to swap, keep
+  `ready --swap-reset-above MIB` (in the loop) so swap is emptied before the next window.
 - **Own processes.** Start the server with `"$BENCH" exec --token "$BENCH_TOKEN" --name
   NAME -- CMD...`. It runs as the unit `<prefix>-<session>-exec-NAME.service`, bound to
   the lease and stopped before the restore; `exec` exits 3 if that unit already runs.
@@ -221,6 +259,10 @@ A server that you start and measure through requests: `llama-server` or any HTTP
 - **Likely contamination.** GPU throttle reasons (HW slowdown, thermal slowdown, HW power
   brake; the SW power cap is only recorded), a foreign GPU process, swap pages brought
   back after the model load, and the server's first requests if the warm-up is skipped.
+- **Slow cool-down.** A loaded model keeps GPU memory and may keep the GPU's idle warmer
+  than the lease's baseline, which was measured before the server started, so `ready`
+  can cool down slowly. If it does, stop the server in `after_window` (`systemctl --user
+  stop` with the `unit` that `exec` printed) and start it again in `warmup`.
 - **Script.** In the loop above:
 
 ```sh
@@ -229,15 +271,19 @@ setup() {
   "$BENCH" exec --token "$BENCH_TOKEN" --name server -- \
     env LD_LIBRARY_PATH=/path/to/build/lib \
     /path/to/build/bin/llama-server -m /path/to/model.gguf --port 8080 -c 4096 -ngl 99
-  until curl -sf http://127.0.0.1:8080/health > /dev/null; do sleep 2; done
+  n=0   # wait up to about 5 minutes for the model to load
+  until curl -sf http://127.0.0.1:8080/health > /dev/null; do
+    n=$((n + 1)); [ "$n" -lt 150 ] || exit 1; sleep 2
+  done
 }
 warmup() { ./client --url http://127.0.0.1:8080 --requests 2 > /dev/null; }
 measure_once() { ./client --url http://127.0.0.1:8080 --requests 20 > "$1"; }
 ```
 
-The deprecated `llama-server` workload (README, "workloads") records more of the server's
-identity (binary and library hashes, build options); under a lease, record what you need
-in your own results.
+The deprecated `llama-server` workload (README, [Components](../README.md#components),
+the `workloads` bullet, and [Adding a workload](../README.md#adding-a-workload)) records
+more of the server's identity (binary and library hashes, build options); under a lease,
+record what you need in your own results.
 
 ## A model in the live Ollama
 
@@ -247,8 +293,8 @@ runs rather than in a server you start.
 - **Profile.** `live.ollama_unit` and `live.ollama_url` must both be set; `--subject
   ollama` exits 2 without them.
 - **Options.** `--subject ollama --ollama-model NAME` (repeatable; names match with
-  Ollama's default tag, so `m1` is `m1:latest`). See README, [A lease](../README.md#a-lease),
-  "Subject: Ollama".
+  Ollama's default tag, so `m1` is `m1:latest`). See README,
+  [A lease](../README.md#a-lease), "Subject: Ollama".
 - **Own processes.** In a window, Ollama's unit is the benchmark's own: its CPU and GPU
   are not judged. That means requests from anything else to the same Ollama during a
   window are counted as yours; make sure nothing else uses it during the lease.
@@ -334,7 +380,7 @@ A benchmark that uses only the CPU.
   and is named. Kernel threads
   are recorded but not judged in a window. Timers due within `--duration`.
 - **Energy.** With the root helper, each window's `energy` gives `cpu_package_j` and
-  `cpu_package_w` (README, "energy").
+  `cpu_package_w` (README, [Components](../README.md#components), the `energy` bullet).
 - **Script.** In the loop above, run as
   `"$BENCH" with --max 2h --harness . --toggle cpu_turbo=off -- ./bench-loop.sh`:
 
@@ -350,17 +396,20 @@ evaluation, does not need a lease; it needs only the GPU lock (README,
 [Recommended practice on a shared machine](../README.md#recommended-practice-on-a-shared-machine)).
 Its machine was not quiet, gated or recorded, so it may make no timing claims at all.
 
-- Check that no lease holds the machine: `"$BENCH" quiet status` says
-  `"bench_mode": "off"` and `"$BENCH" status` shows no current `lease`.
+- Check that no lease holds the machine (both commands only read):
+  `"$BENCH" quiet status` says `"bench_mode": "off"` and `"$BENCH" status` shows no
+  current `lease`.
 - Hold the lock in the profile's `paths.gpu_lock` with `flock` for the whole run. `flock`
-  waits whilst someone holds it; `flock -n` fails at once instead. A lease that starts
-  whilst you hold the lock waits for it, up to `gate.wait_max_s`, then ends refused.
+  waits whilst someone holds it; `flock -n` fails at once instead. A lease started whilst
+  you hold the lock is refused at once with exit 3, unless it was given `--wait-lease
+  DUR`, when it waits up to that long.
 - Do not use the lock and a lease together: a lease already holds it, so a script under
   `bench with` must not take it again.
 
 ```sh
 BENCH=/path/to/benchmark-ready/bin/bench
 LOCK=$HOME/.local/state/benchmark-ready/gpu-bench.lock   # paths.gpu_lock
+mkdir -p "$(dirname "$LOCK")"
 "$BENCH" quiet status
 "$BENCH" status
 flock "$LOCK" ./eval-accuracy --model /path/to/model.gguf --out /path/to/accuracy.json
