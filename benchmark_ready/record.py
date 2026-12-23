@@ -93,7 +93,7 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
     caller_start = (lease or {}).get("harness_start") or {}
     caller = None if not caller_dir else {"commit": caller_start.get("commit"),
                                           "dirty": caller_start.get("dirty")}
-    caller_now = identity.git_revision(host, caller_dir) if caller_dir else None
+    caller_now = identity.git_revision(host, caller_dir, whole=True) if caller_dir else None
     removed = [c.get("name") or c.get("id")
                for c in (restore or {}).get("containers_removed") or [] if c.get("removed")]
     unloaded = [x.get("model") for x in (restore or {}).get("ollama_unloaded") or []
@@ -181,18 +181,24 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
                                              for k in ("kind", "models", "unit")},
         "ollama_unloaded": unloaded,
     }
-    why = publish_blockers(public["harness"], caller, caller_now)
+    why = publish_blockers(public["harness"], caller, caller_now,
+                           (lease or {}).get("bench_harness_start"))
     return {"schema_version": SCHEMA_VERSION, "kind": kind, "at": host.now(),
             "comparability_key": key(public), "comparability_fields": list(KEY_FIELDS),
             "publishable": not why, "not_publishable_because": why,
             "public": public, "private": private}
 
 
-def publish_blockers(harness: dict, caller: dict | None, caller_now: dict | None) -> list[str]:
+def publish_blockers(harness: dict, caller: dict | None, caller_now: dict | None,
+                     bench_start: dict | None = None) -> list[str]:
     """Why a lease's figures may not be published: this repository (bench.py's) must be
-    committed, the rule sessions follow; and with `--harness`, the caller's repository
-    must have been clean at lease start and still be clean now."""
+    committed, the rule sessions follow, at lease start (`bench_start`, when the lease
+    recorded it) and now; and with `--harness`, the caller's repository must have been
+    clean at lease start, still be clean now and still be at the same commit."""
     why = []
+    if bench_start is not None and bench_start.get("dirty") is not False:
+        why.append("harness had uncommitted changes at lease start"
+                   if bench_start.get("dirty") else "harness revision unknown at lease start")
     if harness.get("dirty") is not False:
         why.append("harness had uncommitted changes" if harness.get("dirty")
                    else "harness revision unknown")
@@ -205,6 +211,8 @@ def publish_blockers(harness: dict, caller: dict | None, caller_now: dict | None
             why.append("caller's harness has uncommitted changes at record"
                        if (caller_now or {}).get("dirty") else
                        "caller's harness state unknown at record")
+        if caller_now is not None and caller_now.get("commit") != caller.get("commit"):
+            why.append("caller's harness commit changed since lease start")
     return why
 
 

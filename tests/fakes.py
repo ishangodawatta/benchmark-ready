@@ -442,8 +442,9 @@ class FakeMachine(Host):
                 return Result(128, "", "fatal: not a git repository")
             if "rev-parse" in argv:
                 return Result(0, repo["commit"] + "\n")
-            if "status" in argv:
-                return Result(0, " M changed.py\n" if repo["dirty"] else "")
+            if "status" in argv:  # `-- .` limits it to the directory's own subtree
+                dirty = repo["dirty"] or ("." not in argv and repo.get("dirty_elsewhere"))
+                return Result(0, " M changed.py\n" if dirty else "")
             return Result(1, "", f"fake git: {argv}")
         return Result(127, "", f"fake: unknown command {shlex.join(argv)}")
 

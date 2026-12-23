@@ -224,7 +224,9 @@ def test_benchs_own_dirty_tree_still_blocks_publishing(m, prof, tmp_path, capsys
     pub = seen["pub"]
     assert pub["public"]["harness"]["caller"] is None
     assert pub["publishable"] is False
-    assert pub["not_publishable_because"] == ["harness had uncommitted changes"]
+    assert pub["not_publishable_because"] == [
+        "harness had uncommitted changes at lease start",
+        "harness had uncommitted changes"]
 
 
 def test_harness_must_be_a_git_repository(m, prof, tmp_path, capsys, repos):
@@ -617,3 +619,49 @@ def test_rm_of_a_container_already_gone_counts_as_removed(m, prof, tmp_path, cap
     assert hist["containers_removed"][0]["removed"] is True
     assert record_of(prof, out, "restore")["private"]["labelled_containers_removed"] == [
         "gone-meanwhile"]
+
+
+
+def test_benchs_own_tree_dirty_at_lease_start_blocks_publishing(m, prof, tmp_path, capsys,
+                                                               repos):
+    m.git_repos[supervise.REPO]["dirty"] = True
+    rc, out = start_with(m, tmp_path, capsys)
+    m.git_repos[supervise.REPO]["dirty"] = False  # committed afterwards: too late
+    assert lease_rec(prof, out)["bench_harness_start"] == {"commit": "b" * 40,
+                                                           "dirty": True}
+
+    def body(out_, seen):
+        seen["pub"] = public_record(m, tmp_path, capsys, out_)
+    m.spawn_hook = lambda argv, env: body(out, seen) or 0
+    seen = {}
+    unit_main(m, prof, tmp_path, out)
+    assert seen["pub"]["publishable"] is False
+    assert seen["pub"]["not_publishable_because"] == [
+        "harness had uncommitted changes at lease start"]
+
+
+def test_a_caller_commit_that_changed_since_lease_start_is_not_publishable(
+        m, prof, tmp_path, capsys, repos):
+    def body(out, seen):
+        m.git_repos[repos]["commit"] = "d" * 40  # a new commit, clean tree
+        seen["pub"] = public_record(m, tmp_path, capsys, out)
+    out, seen = run_with(m, prof, tmp_path, capsys, body, "--harness", repos)
+    pub = seen["pub"]
+    assert pub["publishable"] is False
+    assert pub["not_publishable_because"] == ["caller's harness commit changed since lease "
+                                              "start"]
+    assert pub["public"]["harness"]["caller"]["commit"] == "c" * 40
+
+
+def test_the_caller_dirty_check_covers_the_whole_repository(m, prof, tmp_path, capsys,
+                                                           repos):
+    m.git_repos[repos]["dirty_elsewhere"] = True  # a change outside DIR's own subtree
+
+    def body(out, seen):
+        seen["pub"] = public_record(m, tmp_path, capsys, out)
+    out, seen = run_with(m, prof, tmp_path, capsys, body, "--harness", repos)
+    pub = seen["pub"]
+    assert pub["public"]["harness"]["caller"]["dirty"] is True
+    assert pub["publishable"] is False
+    status = [c for c in m.calls if c[:1] == ["git"] and repos in c and "status" in c]
+    assert status and all("." not in c for c in status)

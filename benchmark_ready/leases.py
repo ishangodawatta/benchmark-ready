@@ -157,7 +157,7 @@ def check_harness(host: Host,
     if harness is None:
         return None, None, None
     d = os.path.abspath(harness)
-    rev = identity.git_revision(host, d)
+    rev = identity.git_revision(host, d, whole=True)
     if rev is None:
         return None, None, f"--harness {d}: not a git repository with a commit"
     return d, rev, None
@@ -279,6 +279,8 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
         "command": list(command) if command else None, "cwd": cwd,
         "owner_approved": owner_approved, "keep_projects": keep_projects,
         "harness_dir": harness_dir, "harness_start": harness_start, "subject": subj,
+        # This repository (bench.py's) as the lease starts: publishing needs it committed.
+        "bench_harness_start": identity.git_revision(host, supervise.REPO),
         "profile_path": os.path.abspath(profile_path) if profile_path else None,
         "created_at": utcnow(), "created_epoch": now, "deadline": now + max_s,
         "deadline_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + max_s)),
