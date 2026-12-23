@@ -1,8 +1,9 @@
 # Allows one user to run the bench root helper's verbs, and nothing else, without a
 # password. Replace USER, then install (the file name must not contain a dot, or sudo
-# ignores it) and check it:
-#   sudo install -o root -g root -m 0440 root/sudoers.example /etc/sudoers.d/bench-root-helper
-#   sudo visudo -cf /etc/sudoers.d/bench-root-helper
+# ignores it, and must sort after any file that gives USER a rule needing a password,
+# since the last matching rule wins) and check it:
+#   sudo install -o root -g root -m 0440 root/sudoers.example /etc/sudoers.d/zz-bench-root-helper
+#   sudo visudo -cf /etc/sudoers.d/zz-bench-root-helper
 # The helper must be a root-owned copy outside any user-writable directory (README.md,
 # "Installing the root helper").
 USER ALL=(root) NOPASSWD: /usr/local/sbin/bench-root-helper gpu-lock-clocks *, \

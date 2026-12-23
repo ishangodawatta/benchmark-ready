@@ -633,15 +633,21 @@ Review [root/bench-root-helper](root/bench-root-helper) first, then from this re
 ```
 sudo install -o root -g root -m 0755 root/bench-root-helper /usr/local/sbin/bench-root-helper
 sed "s/^USER /$USER /" root/sudoers.example > /tmp/bench-root-helper.sudoers
-sudo install -o root -g root -m 0440 /tmp/bench-root-helper.sudoers /etc/sudoers.d/bench-root-helper
+sudo install -o root -g root -m 0440 /tmp/bench-root-helper.sudoers /etc/sudoers.d/zz-bench-root-helper
 rm /tmp/bench-root-helper.sudoers
-sudo visudo -cf /etc/sudoers.d/bench-root-helper
+sudo visudo -cf /etc/sudoers.d/zz-bench-root-helper
+sudo -k
 sudo -n /usr/local/sbin/bench-root-helper status
 ```
 
+sudo reads `/etc/sudoers.d/` in name order and the last matching rule wins, so the
+rule's file must sort after any file that gives the same user a rule needing a password
+(such as `/etc/sudoers.d/<user>` with `ALL=(ALL) ALL`); hence `zz-`. `sudo -k` drops the
+cached password first, which would otherwise hide a rule that is overridden.
+
 Then set `helper = "/usr/local/sbin/bench-root-helper"` under `[root]` in the host profile.
 After changing the helper in the repository, install it again with the first command.
-Undo: `sudo rm /etc/sudoers.d/bench-root-helper /usr/local/sbin/bench-root-helper` and
+Undo: `sudo rm /etc/sudoers.d/zz-bench-root-helper /usr/local/sbin/bench-root-helper` and
 clear `[root] helper`.
 
 ### Moving from the older helper names
