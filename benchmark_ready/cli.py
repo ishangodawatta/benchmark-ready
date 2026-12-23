@@ -15,7 +15,7 @@ import time
 
 # Restore paths (quiet, deadman, deadman-manual, recover) must not depend on the session or
 # workload code: driver and aggregate are imported only by the commands that need them.
-from . import gate, identity, lease, leasefile, probe, profile, supervise, thermal
+from . import cgroups, gate, identity, lease, leasefile, probe, profile, supervise, thermal
 from .errors import LeakError, SessionAbort
 from .hostio import Host
 from .quiet import Quiet, QuietError
@@ -53,7 +53,7 @@ def build() -> argparse.ArgumentParser:
     q.add_argument("action", choices=["on", "off", "status", "check", "reconcile"])
     q.add_argument("--token", help="the session's lease token")
     q.add_argument("--session", help="off: a lease's session (its token is read from the "
-                   "lease folder)")
+                   "lease folder); accepted only from inside that lease's own units")
     q.add_argument("--owner-pid", type=int,
                    help="manual on: the process that owns bench mode (default: parent)")
     q.add_argument("--force", action="store_true", help="off: end another owner's bench mode")
@@ -300,6 +300,14 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
         st = q.state()
         rec = leasefile.find(prof, args.token) if args.token else \
             leasefile.load(prof, args.session) if args.session else None
+        if args.session and not args.token:
+            # The session is not a secret (unit names carry it), so it is taken only from
+            # the lease's own units (its ExecStopPost). A guard against mistakes, not a
+            # security boundary: a same-user process can name a unit under the marker.
+            if not cgroups.self_is_own(host, leasefile.marker(prof, args.session)):
+                _log("quiet off --session is only for the lease's own units; "
+                     "use --token, or bench restore")
+                return 3
         if args.session and rec is None:
             _log(f"no lease {args.session}; nothing done")
             return 1
