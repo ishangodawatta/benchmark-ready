@@ -66,7 +66,11 @@ MAX_UNATTENDED_S = 2 * 3600
 START_WAIT_S = 60  # `with` and `prepare` return after this unless the lease is ready sooner
 READY_BUDGET_S = 180  # `ready` without --wait
 POLL_S = 5
-GATE_DURATION_S = 600  # the first gate's look-ahead for timers
+GATE_DURATION_S = 600  # the first gate's look-ahead (its timers are left to ready)
+# What the first gate leaves to `bench ready`, which the benchmark calls before every window
+# and which judges them with the real duration (and can reset swap). The first gate still
+# waits for drift, unreadable values and Ollama with nothing loaded, and aborts as before.
+FIRST_GATE_DEFER = gate.DEFERRABLE
 WINDOW_ID = re.compile(r"w-\d{4,}")
 
 
@@ -502,7 +506,25 @@ def run(host: Host, prof: dict, profile_path: str | None, session: str,
         if cool["result"] == "timeout":
             raise LeaseFailure(NOT_YET, f"cool-down timed out: {cool['reason']}")
         _phase(host, rec, "gate", None, log)
-        g = gate.wait_for(host, prof, q, token, session, GATE_DURATION_S, None, log=log)
+        # Leave room for the last check's own sample, so the wait ends before the deadline.
+        gate_max = max(0.0, _left(host, rec, prof["gate"]["wait_max_s"])
+                       - prof["gate"]["sample_s"])
+        gate_start = host.monotonic()
+        try:
+            g = gate.wait_for(host, prof, q, token, session, GATE_DURATION_S, None,
+                              max_s=gate_max, defer=FIRST_GATE_DEFER, log=log)
+        except BaseException:  # stopped or failed mid-wait: record that it did not finish
+            rec["first_gate"] = {"verdict": None, "reasons": [], "deferred": [],
+                                 "waited_s": round(host.monotonic() - gate_start, 1),
+                                 "at": utcnow(), "interrupted": True}
+            leasefile.save(rec)
+            raise
+        rec["first_gate"] = {"verdict": g["verdict"], "reasons": g["reasons"],
+                             "deferred": g["deferred"], "waited_s": g["waited_s"],
+                             "at": utcnow()}
+        leasefile.save(rec)
+        if g["deferred"]:
+            log("first gate: left to ready: " + "; ".join(g["deferred"][:4]))
         if g["verdict"] == gate.ABORT:
             raise LeaseFailure(PERSON, "gate: " + "; ".join(g["reasons"]))
         if g["verdict"] == gate.WAIT:

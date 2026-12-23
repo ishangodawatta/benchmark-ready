@@ -166,7 +166,7 @@ def summary(host: Host, rec: dict) -> dict:
     out = {k: rec.get(k) for k in ("session", "unit", "mode", "phase", "progress",
                                    "phase_at", "created_at", "deadline_at", "running_at",
                                    "ended_at", "end_reason", "result", "cmd_rc", "restored",
-                                   "idle_s", "owner_pid", "dir")}
+                                   "idle_s", "owner_pid", "dir", "first_gate")}
     out["unit_active"] = unit_active(host, rec.get("unit"))
     # Not ended, yet no unit runs it: its front end died, or the unit never started.
     out["stale"] = not rec.get("ended_at") and not out["unit_active"]

@@ -47,6 +47,12 @@ anything here on a real machine.
   lease's session and read the token and `lease.pass_env` values from the lease folder.
   Policy (such as the two-hour unattended limit) is code, not profile keys: the profile
   describes the machine only.
+- `gate.check`'s default (`defer` empty) is the complete check used by the session
+  driver, `bench gate` and `ready`; keep it complete. Only a lease's first gate defers,
+  and only the transient kinds in `gate.DEFERRABLE`; never defer an abort, drift, a value
+  that cannot be read or Ollama's loaded models (README.md, "First gate"). Ollama empty
+  at lease start is what restore's unloading of declared models and callers' swap resets
+  rely on.
 - The window commands reuse `contamination.Window`, `sampler.Sampler`, `energy` and
   `judge` unchanged and in the driver's order; change them only together with the driver.
 - Every change to the machine is recorded before it is made and restored per item. A value
