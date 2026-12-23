@@ -75,15 +75,32 @@ def test_shell_example_parses(name, block):
 
 def test_bench_calls_use_existing_commands_and_options():
     subs = parsers()
-    seen = 0
+    seen = dict.fromkeys(DOCS, 0)
     for name, block in blocks() + inline_code():
         for cmd, opts in calls(block):
-            seen += 1
+            seen[name] += 1
             assert cmd in subs, f"{name}: no bench subcommand {cmd!r}"
             known = {o for a in subs[cmd]._actions for o in a.option_strings}
             bad = [o for o in opts if o not in known]
             assert not bad, f"{name}: bench {cmd} has no option {bad}"
-    assert seen >= 20  # the examples do call bench
+    assert all(n > 0 for n in seen.values()), seen  # each document does call bench
+
+
+def anchor(heading: str) -> str:
+    """GitHub's anchor for a heading: lower case, punctuation dropped, spaces to dashes."""
+    text = re.sub(r"[^\w\- ]", "", heading.strip().lower())
+    return text.replace(" ", "-")
+
+
+def test_links_to_readme_sections_exist():
+    with open(os.path.join(TOP, "README.md"), encoding="utf-8") as f:
+        readme = re.sub(r"^```.*?^```", "", f.read(), flags=re.S | re.M)
+    anchors = {anchor(h) for h in re.findall(r"^#+ (.+)$", readme, re.M)}
+    with open(os.path.join(TOP, DOCS[1]), encoding="utf-8") as f:
+        links = re.findall(r"\]\(\.\./README\.md#([^)]+)\)", f.read())
+    assert links
+    missing = sorted(set(links) - anchors)
+    assert not missing, f"no README heading for {missing}"
 
 
 def test_calls_parser_reads_a_call():
