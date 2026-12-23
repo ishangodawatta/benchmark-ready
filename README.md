@@ -440,20 +440,32 @@ The design behind `with` (and `prepare`), for anyone changing it.
   `other_bench` processes inside it. The cgroup is taken to be `docker-<id>.scope`, which
   assumes Docker's systemd cgroup driver (the default with cgroup v2). A running container
   labelled with any other session, ended or not, is another benchmark's: `quiet on` is
-  refused whilst it runs, naming it, whatever `containers.unknown` says (it is never
-  stopped and started again), and inside a lease it is a new container (drift).
+  refused whilst it runs, naming it and its session, whatever `containers.unknown` says
+  (it is never stopped and started again); once that session has ended, clear it with
+  `docker rm -f <id>`, as the message says. Inside a lease it is a new container (drift).
   Windows count a labelled container as own only whilst it runs: one that exits or is
   removed inside a window (`docker run --rm`, say) takes its cgroup with it and its CPU
   counts as foreign. Keep a labelled container running until `window close`, stop or
-  remove it after, and do not use `--rm` for one that ends inside a window. When bench
+  remove it after, and do not use `--rm` for one that ends inside a window. A labelled
+  container found only at `window close` is own if Docker says it started after the
+  window opened (`State.StartedAt`, read after the closing counters); one already running
+  at the open but missed by its listing has no opening reading, so its CPU stays foreign
+  and the window is contaminated (`own labelled container not measured at window open`).
+  The first time the gate, `window open` or `close`, `quiet check` or reconcile finds one
+  of the lease's labelled containers running, the quiet state's lease part records
+  `labelled_seen`. When bench
   mode belongs to the lease (its quiet state names the lease's session), every restore of
   it (the lease unit, ExecStopPost, the dead-man, `recover`, `quiet off`) first runs
   `docker rm -f` on each container `docker ps -a --filter
   label=benchmark-ready.session=<S>` lists, recording each attempt before it is made;
   then the quiet state is restored. A container already gone counts as removed. Only a
   running container that will not go leaves the restore incomplete (`quiet off --waive`
-  with its first 12 id characters waives it); an exited one that will not go, or a Docker
-  that cannot list containers (and so runs none), is recorded and the restore goes on.
+  with its first 12 id characters waives it); an exited one that will not go is recorded
+  and the restore goes on. A Docker that cannot list containers also leaves the restore
+  incomplete once `labelled_seen` is set (with live-restore, containers run whilst dockerd
+  is down, and a busy dockerd can fail a listing; `--waive labelled-containers` waives
+  it); for a lease that never ran a labelled container it is recorded and the restore
+  goes on.
 - **Subject: Ollama.** With `--subject ollama`, preparation still needs Ollama with nothing
   loaded (the first gate waits as always). From then on, `ready`'s gate allows the
   declared models and waits for any other; `window open` and `window close` record what
