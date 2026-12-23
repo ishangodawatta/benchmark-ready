@@ -3,7 +3,9 @@ restored whatever happens to the driver.
 
 `launch` starts the driver as a transient systemd --user service whose ExecStopPost runs
 `quiet off` with the session's token, so restore happens after any exit of the driver:
-normal end, exception, SIGINT, SIGHUP, SIGTERM or SIGKILL. The driver also arms a dead-man
+normal end, exception, SIGINT, SIGHUP, SIGTERM or SIGKILL of the driver. A SIGKILL of the
+whole unit (`systemctl kill`, default `--kill-whom=all`) kills ExecStopPost too; the
+dead-man restores then. The driver also arms a dead-man
 timer (a separate transient unit) that restores if the driver stops renewing its
 per-iteration deadline or disappears; manual bench mode (`quiet on --max`) arms one that
 restores after the maximum duration or once the owner process has gone. `recover` covers a
@@ -247,8 +249,9 @@ def read_env_file(rec: dict) -> dict[str, str]:
 def launch_lease(host: Host, prof: dict, profile_path: str | None, rec: dict,
                  names: list[str]) -> None:
     """Start the lease's own unit: `lease-run` prepares, then runs the command (`with`) or
-    keeps the lease (`prepare`). ExecStopPost restores after any end, SIGKILL included,
-    and RuntimeMaxSec is the hard cap."""
+    keeps the lease (`prepare`). ExecStopPost restores after any end, a SIGKILL of the
+    main process included; after a SIGKILL of the whole unit (which kills ExecStopPost
+    too) the dead-man restores. RuntimeMaxSec is the hard cap."""
     py = _py(profile_path)
     stop_post = shlex.join(py + ["quiet", "off", "--session", rec["session"], "--reason",
                                  "stop-post"])

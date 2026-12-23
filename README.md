@@ -361,7 +361,10 @@ The design behind `with` (and `prepare`), for anyone changing it.
 - **Its own unit.** The front end writes the lease file and starts
   `<prefix>-<session>.service` (session `lease-<UTC time>-<4 hex>`) with
   `RuntimeMaxSec=<--max>` and `ExecStopPost=bench.py quiet off --session S`, so the machine
-  is restored after any end of the unit, SIGKILL included. The unit runs the hidden
+  is restored after any end of the unit, a SIGKILL of its main process included. A kill of
+  the whole unit (`systemctl kill -s KILL`, whose default `--kill-whom=all` also kills
+  the ExecStopPost process) is restored by the dead-man timer instead, within about 65 s
+  (the next "second line" bullet). The unit runs the hidden
   `lease-run`, which arms the every-minute dead-man timer before anything can wait, so a
   killed preparation is still restored. The caller's shell is not the owner: an agent's
   tool call can end and its shell exit without effect.
@@ -373,6 +376,13 @@ The design behind `with` (and `prepare`), for anyone changing it.
 - **The second line.** The dead-man timer ends a lease once `--max` has passed, its unit
   has gone, no token call came within `--idle`, or the owner process of a manual lease
   has gone. Boot recovery ends any lease whose unit did not survive the reboot.
+  Restore paths by how a lease ends: a normal end, `--max` or `systemctl stop` restores
+  at once (in `lease-run`, then ExecStopPost); a whole-unit kill, or an ExecStopPost that
+  fails or passes `TimeoutStopSec`, is restored by the dead-man within about 65 s of the
+  unit going (whilst ExecStopPost runs, the dead-man's own stop waits for it); a reboot
+  by boot recovery. One case has no automatic restore before a reboot: the lease unit
+  killed whole and its dead-man timer stopped as well. Then run `bench restore --token T`
+  or `bench quiet off`.
 - **Baselines.** A lease uses only baselines it measured itself (in its folder), replaces
   one past `thermal.baseline_max_age_s`, and never adopts one warmer than its first by more
   than `thermal.margin_c`: that is measured again after `thermal.warmer_retry_s`, for up
@@ -463,7 +473,8 @@ committed harness (`git status` clean at the start), which out-of-tree code woul
 Plans and sessions (`run`, `resume`, `stop`, `aggregate`, `sessions`) keep working but are
 deprecated: a project now runs its own benchmark under `with`. `run` starts the driver as `systemd-run --user --unit=<prefix>-<session>.service` with
 `ExecStopPost=… quiet off --token …`, so the machine is restored after any exit of the
-driver, SIGKILL included. The driver also arms `<prefix>-<session>-deadman.timer`, which
+driver, a SIGKILL of the driver included (a kill of the whole unit is left to the
+dead-man, as for a lease). The driver also arms `<prefix>-<session>-deadman.timer`, which
 every minute restores if the driver is gone and stops it if it misses its per-iteration
 deadline. A reboot is covered by the recovery user unit. A manual `quiet on` needs
 `--max DURATION` and arms the same kind of timer, which restores once the duration passes or
