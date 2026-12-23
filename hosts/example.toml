@@ -68,7 +68,17 @@ cpu_label = "Package id 0"
 fan_hwmon = ""                               # hwmon name with fanN_input, if any
 
 [thermal]
+# "fixed": baseline_min_s (at least 600) of idle samples, flat over the last two thirds.
+# "settle": wait until flat over settle_window_s, settle_consecutive checks in a row (at
+# most settle_max_s), then a reference_s reference; a foreign process above
+# settle_proc_cpu_pct_max of one core starts settling again. baseline_min_s is not used.
+baseline_mode = "fixed"
 baseline_min_s = 600
+settle_window_s = 120
+settle_consecutive = 3
+settle_max_s = 1800
+reference_s = 60
+settle_proc_cpu_pct_max = 5.0
 baseline_slope_max = 0.3
 baseline_step_max_c = 0.75     # the last sixth may not sit further from the rest (C)
 margin_c = 3.0
