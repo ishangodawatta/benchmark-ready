@@ -80,8 +80,8 @@ directory `with` was called from and gets `BENCH_TOKEN`, `BENCH_SESSION` and
 journal; `"$BENCH" status` shows the lease's phase (README,
 [Leases: the main commands](../README.md#leases-the-main-commands)).
 
-Before your command starts, the lease turns bench mode on, applies the toggles, measures
-its own idle baseline, cools down and runs a first gate. Budget `--max` for that:
+Before your command starts, the lease turns bench mode on, applies the toggles, gates
+once, measures its own idle baseline, cools down and runs a first gate. Budget `--max` for that:
 
 - `thermal.baseline_mode = "fixed"` (the default) measures for `thermal.baseline_min_s`,
   at least 600 s, so preparation takes over ten minutes.

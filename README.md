@@ -472,7 +472,9 @@ The design behind `with` (and `prepare`), for anyone changing it.
   gate sample, so the wait ends first), then the lease ends with 75. The result is kept
   as `first_gate` (`verdict`, `reasons`, `deferred`, `waited_s`, `at`) in `lease.json`,
   shown by `bench status` and logged; a wait stopped part-way (`bench restore`, the
-  dead-man) is kept with `verdict` null and `interrupted: true`. A window opened without `ready` on a machine that is busy
+  dead-man) is kept with `verdict` null and `interrupted: true`. The same gate also runs
+  once before the lease's baseline, kept as `baseline_gate`, so an abort or a wait is
+  found before the baseline and cool-down rather than after them. A window opened without `ready` on a machine that is busy
   or swapping is judged contaminated at `window close`.
 - **Baselines.** A lease uses only baselines it measured itself (in its folder), replaces
   one past `thermal.baseline_max_age_s`, and never adopts one warmer than its first by more
