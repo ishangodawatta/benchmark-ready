@@ -17,6 +17,7 @@ from . import plan as plan_mod
 from .contamination import Window, gpu_window, judge
 from .errors import SessionAbort
 from .hostio import Host
+from .profile import has_gpu
 from .journal import CLEAN, Journal, Schedule, initial_order
 from .quiet import Quiet, QuietError
 from .sampler import Sampler
@@ -181,8 +182,8 @@ class Driver:
     def _manifest(self) -> None:
         st = self.q.state() or {}
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        g = probe.gpu(self.host)
-        self.vram_ref = g.get("memory_free")
+        g = probe.gpu(self.host) if has_gpu(self.prof) else None
+        self.vram_ref = (g or {}).get("memory_free")
         rec = {
             "at": utcnow(), "session": self.session, "plan_sha256": self.plan["_sha256"],
             "seed": self.plan["session"]["seed"], "design": self.plan["session"]["design"],
@@ -190,7 +191,7 @@ class Driver:
             "software": identity.software(self.host, self.prof, repo),
             "platform": probe.platform(self.host), "gpu": g,
             # The power limits and Dynamic Boost state the session ran with.
-            "gpu_power": identity.gpu_power(self.host),
+            "gpu_power": identity.gpu_power(self.host, self.prof),
             "vram_free_reference_mib": self.vram_ref,
             "quiet": {"containers_stopped": len([c for c in st.get("containers", [])
                                                  if c["stopped"]]),

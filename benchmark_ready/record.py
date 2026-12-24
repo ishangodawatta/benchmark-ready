@@ -20,6 +20,7 @@ import os
 
 from . import identity, probe
 from .errors import LeakError
+from .profile import has_gpu
 from .store import write_json_atomic
 
 SCHEMA_VERSION = 1
@@ -78,8 +79,10 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
     """The record now. `state` is the quiet state (toggles, stopped items), `lease` the
     lease file, `baseline` the lease's baseline in use, `restore` what the restore removed
     for the lease (`lease_restore` in the quiet state)."""
-    g = probe.gpu(host, GPU_RECORD_FIELDS)
-    power = identity.gpu_power(host)
+    # A machine whose profile has no GPU reads nothing about one: every gpu field is null.
+    gpu = has_gpu(prof)
+    g = probe.gpu(host, GPU_RECORD_FIELDS) if gpu else {}
+    power = identity.gpu_power(host, prof)
     plat = probe.platform(host)
     st = state or {}
     toggles = [{k: t.get(k) for k in ("kind", "value", "original", "state")}
@@ -102,7 +105,8 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
     public = {
         "gpu": {
             "name": g.get("name"), "vbios": g.get("vbios_version"),
-            "driver": g.get("driver_version"), "cuda": identity.cuda_version(host),
+            "driver": g.get("driver_version"),
+            "cuda": identity.cuda_version(host) if gpu else None,
             "power_limit": power.get("power_limit"),
             "enforced_power_limit": power.get("enforced_power_limit"),
             "power_default_limit": power.get("power_default_limit"),

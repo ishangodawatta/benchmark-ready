@@ -43,6 +43,7 @@ from . import (
 from .contamination import Window, gpu_window, judge
 from .errors import QuietError, SessionAbort
 from .hostio import Host
+from .profile import has_docker, has_gpu
 from .quiet import Quiet
 from .sampler import Sampler
 from .store import (
@@ -139,6 +140,9 @@ def check_keep_projects(host: Host, prof: dict, names: list[str] | None,
     names = sorted(set(names or []))
     if not names:
         return [], OK, None
+    if not has_docker(prof):
+        return [], USAGE, ("--keep-project: the profile has no Docker "
+                           "(containers.docker = false)")
     cs = probe.containers(host)
     if cs is None:
         return [], REFUSED, "--keep-project: cannot list containers (docker unavailable)"
@@ -241,6 +245,9 @@ def start(host: Host, prof: dict, profile_path: str | None, *, mode: str, max_s:
             f"refused: --max {max_s} s is above {MAX_UNATTENDED_S // 3600} h; a longer "
             "lease needs the owner's approval. Ask the owner, then pass --owner-approved "
             "\"<who and when>\"")}
+    if (toggles or {}).get("gpu_clock_lock") is not None and not has_gpu(prof):
+        return USAGE, {"error": "--toggle gpu_clock_lock: the profile has no GPU "
+                                "(sensors.gpu = \"none\")"}
     keep_projects, code, why = check_keep_projects(host, prof, keep_projects, log)
     if why is not None:
         return code, {"error": why}
@@ -882,7 +889,7 @@ def window_open(host: Host, prof: dict, token: str, duration_s: float = 0.0,
     live = cgroups.live_cgroups(host, prof)
     # The lease's labelled containers are its own, like its units; so is its subject's unit
     # (Ollama), which is then not a live service whose CPU is judged.
-    own_paths = cgroups.labelled_cgroups(host, rec["session"])
+    own_paths = cgroups.labelled_cgroups(host, prof, rec["session"])
     if own_paths:
         q.note_labelled_seen(q.state(), rec["session"])
     allowed = _ollama_allowed(rec)
@@ -944,7 +951,7 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     win = _load_window(host, prof, rec, o["live"], o["counters"])
     win.close()
     # Listed after the closing counters, so no Docker call falls inside the window.
-    labelled = cgroups.labelled_cgroups(host, rec["session"])
+    labelled = cgroups.labelled_cgroups(host, prof, rec["session"])
     if labelled:
         q.note_labelled_seen(q.state(), rec["session"])
     # A container with no opening reading is own only if it started within the window;
@@ -977,7 +984,7 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     reasons = judge(prof, o["lb"], la, q.check(), o["tb"], ta, ollama_close,
                     sorted(set(gpu["foreign"])), judged, ollama_allowed=allowed,
                     ollama_before=o.get("ollama_open"))
-    if not o.get("sampler"):
+    if not o.get("sampler") and has_gpu(prof):
         reasons.append("window sampler did not start (no GPU samples)")
     if unmeasured:
         reasons.append("own labelled container not measured at window open")

@@ -21,6 +21,7 @@ from .containers import Containers, classify
 from .display import Display
 from .errors import QuietError
 from .hostio import Host
+from .profile import has_docker, has_gpu
 from .roothelper import SESSION_TOGGLES, TOGGLES, RootHelper
 from .store import ensure_private_dir, read_json, utcnow, write_json_atomic, write_json_new
 
@@ -89,7 +90,7 @@ class Quiet:
         if not names:
             return []
         me = os.getpid()
-        own_paths = labelled_cgroups(self.host, lease_session)
+        own_paths = labelled_cgroups(self.host, self.prof, lease_session)
         # Live services are never "other benchmarks", whatever their process names.
         live = [cg for cg in
                 [probe.unit_cgroup(self.host, u, True) for u in self.prof["live"]["user_units"]]
@@ -99,6 +100,11 @@ class Quiet:
                 for pid, p in probe.proc_table(self.host).items()
                 if p["comm"] in names and pid != me and not is_own_cgroup(own, p["cgroup"])
                 and not in_cgroups(p["cgroup"], live) and not in_cgroups(p["cgroup"], own_paths)]
+
+    def _containers(self) -> list[dict] | None:
+        """The containers now (None: Docker cannot list them); none, without running
+        docker, on a machine whose profile has no Docker (`containers.docker = false`)."""
+        return probe.containers(self.host) if has_docker(self.prof) else []
 
     @staticmethod
     def lease_part(st: dict | None) -> dict:
@@ -140,7 +146,7 @@ class Quiet:
         others = self.other_bench(own, (lease_part or {}).get("session"))
         if others:  # never another session's processes to kill: wait for them instead
             raise QuietError(f"other benchmark processes running: {others}")
-        cs = probe.containers(self.host)
+        cs = self._containers()
         if cs is None:
             raise QuietError("cannot list containers (docker unavailable)")
         cls = self._classify({"lease": lease_part}, cs)
@@ -286,6 +292,8 @@ class Quiet:
                     continue
                 if kind not in TOGGLES:
                     raise QuietError(f"unknown toggle {kind}")
+                if kind == "gpu_clock_lock" and not has_gpu(self.prof):
+                    raise QuietError('gpu_clock_lock needs a GPU (sensors.gpu is "none")')
                 # On record before the helper runs: if anything dies from here on, restore
                 # resets it (the reset is idempotent).
                 rec = {"kind": kind, "value": value, "state": "pending",
@@ -323,7 +331,7 @@ class Quiet:
         if not st:
             return ["bench mode is off"]
         dev = []
-        cs = probe.containers(self.host)
+        cs = self._containers()
         if cs is None:
             return ["cannot list containers"]
         running_ids = {c["id"] for c in cs if c["running"]}
@@ -352,7 +360,7 @@ class Quiet:
         if not dev:
             return []
         self._event(st, "drift", found=dev)
-        cs = probe.containers(self.host) or []
+        cs = self._containers() or []
         running_ids = {c["id"] for c in cs if c["running"]}
         ctl = self.containers
         for c in st["containers"]:

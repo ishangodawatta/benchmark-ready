@@ -31,6 +31,7 @@ import time
 from . import lease, leasefile, probe, record
 from .errors import SessionAbort
 from .hostio import Host
+from .profile import has_docker
 from .quiet import Quiet
 from .store import ensure_private_dir, read_json, utcnow, write_json_atomic
 
@@ -419,7 +420,7 @@ def recover(host: Host, prof: dict, log=print) -> int:
         log("recover: bench mode is off")
     else:
         deadline = host.monotonic() + rp["docker_wait_s"]
-        while not host.run(["docker", "info"], timeout=20).ok:
+        while has_docker(prof) and not host.run(["docker", "info"], timeout=20).ok:
             if host.monotonic() >= deadline:
                 log("recover: docker still unavailable; restoring what can be")
                 break

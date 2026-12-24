@@ -16,6 +16,7 @@ import os
 
 from . import probe
 from .hostio import Host
+from .profile import has_gpu
 from .cgroups import (
     cgroup_cpu,
     cpu_activity,
@@ -123,8 +124,7 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     marker = own_marker(prof, session) if session else None
     # Containers labelled with the session of the lease that holds bench mode are its own.
     lease_session = Quiet.lease_part(st).get("session")
-    own_paths = labelled_cgroups(host, session) if session and session == lease_session \
-        else set()
+    own_paths = labelled_cgroups(host, prof, session) if session == lease_session else set()
     if own_paths:
         quiet.note_labelled_seen(st, session)
     live = live_cgroups(host, prof)
@@ -190,28 +190,30 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     elif swap > g["max_swap_pages"]:
         add(WAIT, "swap", f"swapping ({swap} pages in {dt:.0f}s)")
 
-    # GPU: only live or own compute processes, idle, the expected free memory.
-    gp = probe.gpu(host)
-    apps = probe.gpu_apps(host)
-    if apps is None:
-        add(WAIT, UNREADABLE, "cannot list GPU processes")
-    else:
-        for a in apps:
-            cg = p1.get(a["pid"], {}).get("cgroup", "")
-            if not (is_own(cg) or is_live(cg)):
-                add(WAIT, "gpu_foreign", f"other GPU process {a['name']}({a['pid']})")
-    if gp.get("utilization_gpu") is None:
-        add(WAIT, UNREADABLE, "cannot read GPU utilisation")
-    elif gp["utilization_gpu"] > 5 and not any(
-            is_own(p1.get(a["pid"], {}).get("cgroup", "")) for a in apps or []):
-        add(WAIT, "gpu_busy", f"GPU {gp['utilization_gpu']:.0f}% busy")
-    free = gp.get("memory_free")
-    if vram_ref_mib is not None:
-        if free is None:
-            add(WAIT, UNREADABLE, "cannot read free VRAM")
-        elif abs(free - vram_ref_mib) > g["vram_tolerance_mib"]:
-            add(WAIT, "vram", f"free VRAM {free:.0f} MiB, reference {vram_ref_mib:.0f} "
-                              f"(tolerance {g['vram_tolerance_mib']})")
+    # GPU: only live or own compute processes, idle, the expected free memory. Nothing is
+    # read on a machine whose profile has no GPU (sensors.gpu = "none"): all null.
+    gp = apps = None
+    if has_gpu(prof):
+        gp, apps = probe.gpu(host), probe.gpu_apps(host)
+        if apps is None:
+            add(WAIT, UNREADABLE, "cannot list GPU processes")
+        else:
+            for a in apps:
+                cg = p1.get(a["pid"], {}).get("cgroup", "")
+                if not (is_own(cg) or is_live(cg)):
+                    add(WAIT, "gpu_foreign", f"other GPU process {a['name']}({a['pid']})")
+        if gp.get("utilization_gpu") is None:
+            add(WAIT, UNREADABLE, "cannot read GPU utilisation")
+        elif gp["utilization_gpu"] > 5 and not any(
+                is_own(p1.get(a["pid"], {}).get("cgroup", "")) for a in apps or []):
+            add(WAIT, "gpu_busy", f"GPU {gp['utilization_gpu']:.0f}% busy")
+        free = gp.get("memory_free")
+        if vram_ref_mib is not None:
+            if free is None:
+                add(WAIT, UNREADABLE, "cannot read free VRAM")
+            elif abs(free - vram_ref_mib) > g["vram_tolerance_mib"]:
+                add(WAIT, "vram", f"free VRAM {free:.0f} MiB, reference {vram_ref_mib:.0f} "
+                                  f"(tolerance {g['vram_tolerance_mib']})")
 
     # Live Ollama must have nothing loaded (a lease's subject: only its declared models).
     if prof["live"]["ollama_url"]:
@@ -230,7 +232,7 @@ def check(host: Host, prof: dict, quiet: Quiet, token: str | None, session: str 
     cpu_c = probe.cpu_package_c(host, prof)
     if cpu_c is None:
         add(ABORT, UNREADABLE, "CPU package temperature unreadable")
-    if gp.get("temperature_gpu") is None:
+    if gp is not None and gp.get("temperature_gpu") is None:
         add(ABORT, UNREADABLE, "GPU temperature unreadable")
 
     verdict = ABORT if any(s == ABORT for s, _ in reasons) else WAIT if reasons else PASS

@@ -10,6 +10,7 @@ import re
 import shlex
 
 from .. import modelfiles, probe
+from ..profile import has_gpu
 from ..store import read_json, write_json_atomic
 from .base import Workload, WorkloadError, register
 
@@ -334,7 +335,8 @@ class LlamaServer(Workload):
         out["first_request"] = self._req(1)
         out["reload_first_token_s"] = self.host.monotonic() - t0
         out["prompt_n"] = self.prompt_n
-        out["gpu_after_load"] = probe.gpu(self.host, ["memory.used", "memory.free"])
+        out["gpu_after_load"] = probe.gpu(self.host, ["memory.used", "memory.free"]) \
+            if has_gpu(self.prof) else None
         self._pid = self._query_pid()
         out["server_pid"] = self._pid
         return out

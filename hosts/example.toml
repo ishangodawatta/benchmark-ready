@@ -17,6 +17,7 @@ mask_runtime = ["calendar-sync.service", "contacts-sync.service"]
 expect_masked = ["file-indexer.service"]
 
 [containers]
+docker = true                                       # false: no Docker; no project lists
 stop_projects = ["photo-library", "media-server"]   # compose projects stopped and restored by id
 ci_projects = ["ci"]                                # runners: stopped only when idle
 keep_projects = []
@@ -66,6 +67,7 @@ poll_s = 30
 cpu_hwmon = "coretemp"
 cpu_label = "Package id 0"
 fan_hwmon = ""                               # hwmon name with fanN_input, if any
+gpu = "nvidia"                               # "none": no GPU; the CPU only is judged
 
 [thermal]
 # "fixed": baseline_min_s (at least 600) of idle samples, flat over the last two thirds.

@@ -12,6 +12,7 @@ import os
 import re
 
 from .hostio import Host
+from .profile import has_docker, has_gpu
 
 GPU_FIELDS = [
     "name", "driver_version", "temperature.gpu", "power.draw", "power.limit",
@@ -535,16 +536,18 @@ def volume(host: Host) -> dict | None:
 
 # Snapshot ---------------------------------------------------------------------------------
 def snapshot(host: Host, prof: dict) -> dict:
-    """The machine state at one moment. Missing values are null."""
-    g = gpu(host)
-    cs = containers(host)
+    """The machine state at one moment. Missing values are null; so is everything about a
+    GPU or Docker that the profile says the machine does not have."""
+    gpu_ = has_gpu(prof)
+    g = gpu(host) if gpu_ else None
+    cs = containers(host) if has_docker(prof) else None
     return {
         "at": host.now(),
         "boot_id": boot_id(host),
         "cpu_package_c": cpu_package_c(host, prof),
         "fans_rpm": fans_rpm(host, prof),
         "gpu": g,
-        "gpu_apps": gpu_apps(host),
+        "gpu_apps": gpu_apps(host) if gpu_ else None,
         "core_mhz": core_freqs_mhz(host),
         "loadavg": loadavg(host),
         **meminfo(host),

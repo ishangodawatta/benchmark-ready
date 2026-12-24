@@ -54,15 +54,15 @@ LIVE_SCHEMA = {
     "paths": ["foreign_state", "gpu_lock", "results_dir", "state_dir"],
     "units": ["expect_masked", "mask_runtime", "prefix"],
     "containers": ["ci_listener", "ci_poll_s", "ci_projects", "ci_wait_max_s", "ci_worker",
-                   "health_wait_s", "keep_projects", "stop_projects", "stop_timeout_s",
-                   "unknown"],
+                   "docker", "health_wait_s", "keep_projects", "stop_projects",
+                   "stop_timeout_s", "unknown"],
     "live": ["idle_cpu_pct", "ollama_unit", "ollama_url", "projects", "system_units",
              "user_units"],
     "display": ["backlight", "brightness", "volume"],
     "other_bench": ["action", "comm"],
     "gate": ["forbidden_comm", "max_proc_cpu_pct", "min_idle_pct", "poll_s", "power_profile",
              "require_ac", "sample_s", "timer_margin_s", "vram_tolerance_mib", "wait_max_s"],
-    "sensors": ["cpu_hwmon", "cpu_label", "fan_hwmon"],
+    "sensors": ["cpu_hwmon", "cpu_label", "fan_hwmon", "gpu"],
     "thermal": ["baseline_min_s", "baseline_mode", "baseline_slope_max", "consecutive",
                 "fan_margin_rpm", "gpu_slope_min", "margin_c", "min_gap_s", "reference_s",
                 "settle_consecutive", "settle_max_s", "settle_proc_cpu_pct_max",
@@ -152,6 +152,13 @@ def test_live_schema_keys_load(tmp_path):
     p.write_text(to_toml(data))
     prof = profile.load(str(p))
     assert prof["gate"]["nvidia_powerd"] == "any", "new keys default so old profiles load"
+
+
+def test_docker_and_gpu_default_to_present():
+    """A profile that says nothing about Docker or the GPU keeps the earlier behaviour."""
+    prof = profile.load(None)
+    assert prof["containers"]["docker"] is True and profile.has_docker(prof)
+    assert prof["sensors"]["gpu"] == "nvidia" and profile.has_gpu(prof)
 
 
 def test_every_default_key_loads(tmp_path):

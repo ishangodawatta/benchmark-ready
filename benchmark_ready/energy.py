@@ -16,6 +16,7 @@ import re
 
 from . import probe
 from .hostio import Host
+from .profile import has_gpu
 from .quiet import Quiet
 
 ZONE = re.compile(r"intel-rapl(:[0-9]+){1,2}")
@@ -45,7 +46,10 @@ def read_gpu_mj(host: Host) -> float | None:
 
 
 def reading(host: Host, q: Quiet) -> dict:
-    return {"cpu": read_cpu(q), "gpu_mj": read_gpu_mj(host), "t": host.monotonic()}
+    """CPU and GPU energy counters now; the GPU's is null (not read) on a machine whose
+    profile has no GPU."""
+    gpu_mj = read_gpu_mj(host) if has_gpu(q.prof) else None
+    return {"cpu": read_cpu(q), "gpu_mj": gpu_mj, "t": host.monotonic()}
 
 
 def delta_uj(before: int, after: int, max_uj: int) -> int | None:

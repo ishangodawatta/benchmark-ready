@@ -117,12 +117,13 @@ released when the lease ends (one whose lease ended, or whose unit never started
 minutes, is stale and taken over). `--idle` applies to `with` too. `--wait-lease` waits
 for another lease or session to end instead of refusing. `--toggle` takes
 `gpu_clock_lock=MIN,MAX` (MHz; one value locks both), `cpu_turbo=on|off` or `swappiness=N`
-(0 to 100); toggles need the root helper and are restored per item.
+(0 to 100); toggles need the root helper and are restored per item. `gpu_clock_lock` on a
+machine whose profile has no GPU exits 2.
 
 Options of `with` and `prepare` that describe the benchmark (all optional; without them a
 lease behaves as before). They are checked before anything starts: a bad value exits 2,
 and `--keep-project` exits 3 when Docker cannot list containers, as that is no usage
-error.
+error (and 2 when the profile says the machine has no Docker).
 
 - `--keep-project NAME` (repeatable) keeps a compose project running for this lease only,
   on top of the profile's `containers.keep_projects`; the next lease follows the profile
@@ -288,6 +289,23 @@ python3 -I bench.py --profile PROFILE <command>        # what bin/bench runs
 Defaults when the profile does not set them: state in `~/.local/state/benchmark-ready`,
 results in `~/bench-results` and transient systemd units named `bench-*`.
 
+By default the profile describes a machine with Docker and an NVIDIA GPU read through
+`nvidia-smi`. A machine without them says so, and the tools then never run `docker` or
+`nvidia-smi`, in a lease, its restore, boot recovery or the read-only commands (except
+that a GPU clock lock recorded before the profile was changed is still reset on restore):
+
+- `containers.docker = false`: no container is listed, stopped or removed, boot recovery
+  does not wait for Docker, and `probe` shows `containers_running` as null. Every project
+  list (`containers.stop_projects`, `ci_projects`, `keep_projects` and `live.projects`)
+  must then be empty, or the profile is refused; so is `--keep-project`.
+- `sensors.gpu = "none"`: no GPU value is read and every GPU field (in `probe`,
+  `identity`, the gate, baselines, samples and the machine-state record) is null, never
+  zero. The baseline and the cool-down judge the CPU package (and the fans) only; the
+  gate's GPU checks (foreign or busy GPU process, free VRAM, GPU temperature) and a
+  window's GPU checks are skipped, and a window sampler that did not start does not
+  contaminate a window. `gate.nvidia_powerd` must then be `"any"`. The GPU lock is still
+  taken, so a lease still excludes other benchmarks that honour it.
+
 ## Components
 
 Modules of the `benchmark_ready` package, by what they own:
@@ -349,7 +367,8 @@ Modules of the `benchmark_ready` package, by what they own:
   `ready` count every reason. An abort, drift, a value that cannot be read and Ollama's
   loaded models are never deferred.
 - **thermal**: the only definition of "cool". Rolling median of the CPU package, GPU within
-  margin and not still falling fast, fans within margin, K consecutive passes and a minimum
+  margin and not still falling fast (no GPU rule when `sensors.gpu = "none"`), fans within
+  margin, K consecutive passes and a minimum
   gap. A missing value is never cool; a timeout re-baselines and re-queues the iteration.
   The late-rise allowance of a baseline (the last sixth against the rest) widens with sensor
   noise: on a sensor with +-3 C of noise a +3 C rise in the last 100-150 s can pass, which
@@ -565,7 +584,7 @@ key:
 
 - `public.gpu`: name, VBIOS, driver, CUDA, power limits (current, enforced, default,
   minimum, maximum), nvidia-powerd state, persistence mode, clock lock, clock-event
-  reasons.
+  reasons. All null when the profile has no GPU (`sensors.gpu = "none"`).
 - `public.cpu`: model, microcode, governor, EPP, intel_pstate status, `no_turbo`, minimum
   and maximum frequencies (hardware and scaling).
 - `public.platform`: product, BIOS, platform profile, power profile, mains power, battery
