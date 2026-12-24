@@ -79,7 +79,7 @@ def build(host, prof: dict, kind: str, state: dict | None = None, lease: dict | 
     """The record now. `state` is the quiet state (toggles, stopped items), `lease` the
     lease file, `baseline` the lease's baseline in use, `restore` what the restore removed
     for the lease (`lease_restore` in the quiet state)."""
-    # A machine whose profile has no GPU reads nothing about one: the gpu block is null.
+    # A machine whose profile has no GPU reads nothing about one: every gpu field is null.
     gpu = has_gpu(prof)
     g = probe.gpu(host, GPU_RECORD_FIELDS) if gpu else {}
     power = identity.gpu_power(host, prof)

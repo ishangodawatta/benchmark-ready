@@ -431,6 +431,8 @@ def usable_baseline(host: Host, prof: dict, path: str,
         return None, f"stored baseline belongs to another session ({b.get('session')})"
     if b.get("boot_id") != probe.boot_id(host):
         return None, "baseline is from another boot"
+    if has_gpu(prof) and b.get("gpu") is None:  # measured whilst the profile had no GPU
+        return None, "baseline has no GPU reading"
     age = host.now() - b.get("at_epoch", 0)
     if age > prof["thermal"]["baseline_max_age_s"]:
         return None, f"baseline is {age:.0f}s old"

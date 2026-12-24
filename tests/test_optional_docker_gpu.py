@@ -263,3 +263,15 @@ def test_profile_accepts_a_machine_without_docker_or_gpu(tmp_path):
 def test_profile_refuses_inconsistent_docker_and_gpu_settings(tmp_path, data, why):
     with pytest.raises(profile.ProfileError, match=why.replace(".", r"\.")):
         load(tmp_path, data)
+
+
+def test_a_gpu_less_baseline_is_not_used_once_the_profile_has_a_gpu(tmp_path):
+    m = machine_without(str(tmp_path / "root"), docker=False, gpu=False)
+    prof = make_profile(str(tmp_path), containers=dict(NO_DOCKER), live={"projects": []},
+                        sensors={"fan_hwmon": "fanchip", "gpu": "none"})
+    path = str(tmp_path / "b.json")
+    assert thermal.baseline(m, prof, path)["valid"]
+    assert thermal.usable_baseline(m, prof, path)[0] is not None
+    prof["sensors"]["gpu"] = "nvidia"  # the profile now says the machine has one
+    b, why = thermal.usable_baseline(m, prof, path)
+    assert b is None and "no GPU reading" in why

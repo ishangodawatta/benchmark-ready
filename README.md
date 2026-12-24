@@ -291,7 +291,8 @@ results in `~/bench-results` and transient systemd units named `bench-*`.
 
 By default the profile describes a machine with Docker and an NVIDIA GPU read through
 `nvidia-smi`. A machine without them says so, and the tools then never run `docker` or
-`nvidia-smi`, in a lease, its restore, boot recovery or the read-only commands:
+`nvidia-smi`, in a lease, its restore, boot recovery or the read-only commands (except
+that a GPU clock lock recorded before the profile was changed is still reset on restore):
 
 - `containers.docker = false`: no container is listed, stopped or removed, boot recovery
   does not wait for Docker, and `probe` shows `containers_running` as null. Every project
