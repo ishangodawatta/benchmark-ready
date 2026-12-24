@@ -372,6 +372,38 @@ def test_a_stale_claim_is_taken_over(m, prof, tmp_path, capsys):
     assert leasefile.load(prof, rec["session"])["phase"] == "starting"
 
 
+def test_a_stale_claim_takeover_cannot_remove_a_fresh_claim(m, prof, monkeypatch):
+    """Two front ends find the same stale claim. Whilst one has judged it stale and not yet
+    removed it, the other cannot take over: otherwise the first would then remove the
+    second's fresh claim, and both would start a lease."""
+    import threading
+    claimed_but_not_launched(m, prof)
+    m.t += leasefile.CLAIM_STALE_S + 1
+    real = leasefile.claim_stale
+    other = {}
+
+    def other_front_end():
+        leasefile.drop_stale_claim(m, prof)
+        other["claimed"] = leasefile.claim(m, prof, "lease-b-0000")
+
+    def stale_then_race(host, p, h):
+        verdict = real(host, p, h)
+        if "t" not in other:  # the first front end, between judging and removing
+            other["t"] = threading.Thread(target=other_front_end)
+            other["t"].start()
+            other["t"].join(0.3)
+            other["blocked"] = other["t"].is_alive()
+        return verdict
+    monkeypatch.setattr(leasefile, "claim_stale", stale_then_race)
+    leasefile.drop_stale_claim(m, prof)
+    mine = leasefile.claim(m, prof, "lease-a-0000")
+    other["t"].join(5)
+    assert other["blocked"], "the second front end must wait for the first's takeover"
+    assert [mine, other["claimed"]].count(True) == 1
+    holder = leasefile.claim_holder(prof)["session"]
+    assert holder == ("lease-a-0000" if mine else "lease-b-0000")
+
+
 def test_the_claim_is_released_when_the_lease_ends(m, prof, tmp_path, capsys):
     rc, out = start_with(m, tmp_path, capsys)
     m.spawn_hook = lambda argv, env: 0
