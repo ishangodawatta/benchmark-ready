@@ -6,7 +6,7 @@ import json
 import os
 
 import pytest
-from benchmark_ready import cli, lease, leasefile, leases, supervise, thermal
+from benchmark_ready import cli, lease, leasefile, leases, record, supervise, thermal
 from benchmark_ready.quiet import Quiet
 from fakes import make_profile
 
@@ -488,10 +488,26 @@ def test_exec_stop_post_after_max_records_the_reason(m, prof, tmp_path, capsys, 
     rc, out = start_with(m, tmp_path, capsys)
     Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]))
     monkeypatch.setenv("SERVICE_RESULT", "timeout")
+    m.t = float(lease_rec(prof, out)["deadline"])  # RuntimeMaxSec fires at the deadline
     in_lease_unit(m, out)
     assert bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
                  "--reason", "stop-post")[0] == 0
     assert lease_rec(prof, out)["end_reason"] == "maximum duration reached (RuntimeMaxSec)"
+
+
+def test_exec_stop_post_after_a_stop_timeout_records_the_reason(m, prof, tmp_path, capsys,
+                                                                monkeypatch):
+    """A stop (restore, the dead-man, Ctrl-C) whose unit outlasted TimeoutStopSec also gives
+    SERVICE_RESULT=timeout; before the deadline that is not the maximum duration."""
+    rc, out = start_with(m, tmp_path, capsys)
+    Quiet(m, prof).on(lease.owner_for_unit(out["unit"], out["token"], out["session"]))
+    monkeypatch.setenv("SERVICE_RESULT", "timeout")
+    in_lease_unit(m, out)
+    assert bench(m, tmp_path, capsys, "quiet", "off", "--session", out["session"],
+                 "--reason", "stop-post")[0] == 0
+    rec = lease_rec(prof, out)
+    assert rec["end_reason"] == "lease unit stop timed out (TimeoutStopSec)"
+    assert record.end_category(rec["end_reason"]) == "unit-ended"
 
 
 # Expiry, exec and lost leases ------------------------------------------------------------------

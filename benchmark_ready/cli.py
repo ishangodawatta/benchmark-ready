@@ -327,7 +327,8 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
         if rec is not None and not args.force and not args.waive:
             # A lease's token (its unit's ExecStopPost, for one): end the lease, which stops
             # its units, restores and writes the restore record.
-            ok = supervise.finish_lease(host, prof, rec, _stop_reason(args.reason), log=_log)
+            ok = supervise.finish_lease(host, prof, rec,
+                                        _stop_reason(args.reason, rec, host.now()), log=_log)
             return 0 if ok else 1
         ok = q.off(token=args.token, force=args.force, waive=args.waive, reason=args.reason)
         if ok and rec is not None:
@@ -340,12 +341,17 @@ def _quiet(host, prof, q: Quiet, args, out) -> int:
     return 0
 
 
-def _stop_reason(reason: str) -> str:
-    """In a unit's ExecStopPost, why the unit ended (systemd sets SERVICE_RESULT)."""
+def _stop_reason(reason: str, rec: dict | None = None, now: float | None = None) -> str:
+    """In a unit's ExecStopPost, why the unit ended (systemd sets SERVICE_RESULT). A
+    timeout is RuntimeMaxSec only at the lease's deadline; before it, the unit was being
+    stopped and outlasted TimeoutStopSec."""
     res = os.environ.get("SERVICE_RESULT")
     if reason != "stop-post" or not res:
         return reason
     if res == "timeout":
+        deadline = (rec or {}).get("deadline")
+        if deadline is not None and now is not None and now < float(deadline) - 1:
+            return "lease unit stop timed out (TimeoutStopSec)"
         return "maximum duration reached (RuntimeMaxSec)"
     if res == "success":
         return "lease unit ended"
