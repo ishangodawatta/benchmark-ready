@@ -7,6 +7,7 @@ import re
 
 from . import probe
 from .hostio import Host
+from .profile import has_docker
 
 
 def is_own_cgroup(marker: str | None, cg: str) -> bool:
@@ -41,7 +42,7 @@ def live_cgroups(host: Host, prof: dict) -> dict[str, str | None]:
         out[u] = probe.unit_cgroup(host, u, user=True)
     for u in prof["live"]["system_units"]:
         out[u] = probe.unit_cgroup(host, u, user=False)
-    if prof["live"]["projects"]:
+    if has_docker(prof) and prof["live"]["projects"]:
         for c in probe.containers(host) or []:
             if c["project"] in prof["live"]["projects"] and c["running"]:
                 out[f"container:{c['name']}"] = f"/system.slice/docker-{c['id']}.scope"
@@ -74,10 +75,11 @@ def scope_container_id(cg: str) -> str | None:
     return scope.rsplit("/docker-", 1)[1][:-len(".scope")] if scope else None
 
 
-def labelled_cgroups(host: Host, session: str | None) -> set[str]:
+def labelled_cgroups(host: Host, prof: dict, session: str | None) -> set[str]:
     """The cgroups (systemd's `docker-<id>.scope`) of the running containers labelled with
-    the lease's session: the benchmark's own."""
-    if not session:
+    the lease's session: the benchmark's own. Empty, without running docker, on a machine
+    whose profile has no Docker."""
+    if not session or not has_docker(prof):
         return set()
     return {f"/system.slice/docker-{c['id']}.scope" for c in probe.containers(host) or []
             if c["running"] and c.get("bench_session") == session}

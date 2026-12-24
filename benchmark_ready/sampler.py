@@ -8,6 +8,8 @@ enforced power limit; CPU package temperature; per-core frequency summary; syste
 sample; swap pages; the cumulative CPU seconds of every live-service cgroup; major faults of
 the measured process if known. Fans are read through the laptop's SMM interface, which
 stalls the CPU, so they are sampled only every `sensors.fan_sample_s` (0: never).
+On a machine whose profile has no GPU, nvidia-smi is never started and `gpu`, `gpu_mono`
+and `gpu_apps` are null.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import threading
 
 from . import cgroups, probe
 from .hostio import Host
+from .profile import has_gpu
 
 
 class Sampler:
@@ -31,6 +34,7 @@ class Sampler:
         self._threads: list[threading.Thread] = []
         self._smi = None
         self.count = 0
+        self.gpu = has_gpu(prof)
         self.live = cgroups.live_cgroups(host, prof)
         fs = float(prof["sensors"].get("fan_sample_s", 10))
         self.fan_every = 0 if fs <= 0 else max(1, round(fs / interval))
@@ -70,7 +74,7 @@ class Sampler:
         rec = {
             "t": round(self.host.now(), 3),
             "mono": round(self.host.monotonic(), 3),  # the energy readings' clock
-            "gpu": dict(gpu),
+            "gpu": dict(gpu) if self.gpu else None,
             "gpu_mono": gpu_mono,  # when that GPU reading was taken
             "cpu_package_c": probe.cpu_package_c(self.host, self.prof),
             "core_mhz": probe.core_freqs_mhz(self.host),
@@ -82,7 +86,7 @@ class Sampler:
         if n is not None and self.fan_every and n % self.fan_every == 0:
             rec["fans_rpm"] = probe.fans_rpm(self.host, self.prof)
         if n is not None and n % 5 == 0:
-            rec["gpu_apps"] = probe.gpu_apps(self.host)
+            rec["gpu_apps"] = probe.gpu_apps(self.host) if self.gpu else None
         return rec
 
     def _loop(self) -> None:
@@ -98,7 +102,7 @@ class Sampler:
                 self._stop.wait(self.interval)
 
     def start(self) -> Sampler:
-        for fn in (self._read_smi, self._loop):
+        for fn in ((self._read_smi,) if self.gpu else ()) + (self._loop,):
             t = threading.Thread(target=fn, daemon=True)
             t.start()
             self._threads.append(t)

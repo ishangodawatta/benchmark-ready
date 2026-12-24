@@ -28,6 +28,10 @@ DEFAULTS: dict = {
         "expect_masked": [],
     },
     "containers": {
+        # Whether the machine runs Docker. false: no docker command is ever run (bench mode,
+        # restore and boot recovery included), and every project list (these three and
+        # live.projects) must be empty.
+        "docker": True,
         "stop_projects": [],
         "ci_projects": [],
         "keep_projects": [],
@@ -85,6 +89,9 @@ DEFAULTS: dict = {
         "cpu_hwmon": "coretemp",
         "cpu_label": "Package id 0",
         "fan_hwmon": "",
+        # "nvidia" (read through nvidia-smi) or "none": no GPU value is read, GPU fields
+        # are null, the thermal rules use the CPU (and fans) only and the GPU checks are
+        # skipped; gate.nvidia_powerd must then be "any".
         "gpu": "nvidia",
         # Seconds between fan reads whilst measuring (SMM reads stall the CPU); 0: never.
         "fan_sample_s": 10,
@@ -164,6 +171,7 @@ DEFAULTS: dict = {
 
 
 POWERD_STATES = ("active", "inactive", "any")
+GPU_KINDS = ("nvidia", "none")
 BASELINE_MODES = ("fixed", "settle")
 
 
@@ -185,6 +193,16 @@ def _merge(base: dict, over: dict, where: str) -> dict:
     return out
 
 
+def has_gpu(prof: dict) -> bool:
+    """Whether the profile says the machine has a GPU to read (`sensors.gpu`)."""
+    return prof["sensors"]["gpu"] != "none"
+
+
+def has_docker(prof: dict) -> bool:
+    """Whether the profile says the machine runs Docker (`containers.docker`)."""
+    return bool(prof["containers"]["docker"])
+
+
 def expand(p: str) -> str:
     return os.path.expandvars(os.path.expanduser(p)) if p else p
 
@@ -204,6 +222,22 @@ def load(path: str | None) -> dict:
     if prof["gate"]["nvidia_powerd"] not in POWERD_STATES:
         raise ProfileError("gate.nvidia_powerd must be one of "
                            + ", ".join(f'"{s}"' for s in POWERD_STATES))
+    if prof["sensors"]["gpu"] not in GPU_KINDS:
+        raise ProfileError("sensors.gpu must be one of "
+                           + ", ".join(f'"{s}"' for s in GPU_KINDS))
+    if not has_gpu(prof) and prof["gate"]["nvidia_powerd"] != "any":
+        raise ProfileError('gate.nvidia_powerd must be "any" when sensors.gpu is "none"')
+    if not isinstance(prof["containers"]["docker"], bool):
+        raise ProfileError("containers.docker must be true or false")
+    if not has_docker(prof):
+        listed = [k for k, v in (
+            ("containers.stop_projects", prof["containers"]["stop_projects"]),
+            ("containers.ci_projects", prof["containers"]["ci_projects"]),
+            ("containers.keep_projects", prof["containers"]["keep_projects"]),
+            ("live.projects", prof["live"]["projects"])) if v]
+        if listed:
+            raise ProfileError("containers.docker is false, so no compose project can be "
+                               "listed: empty " + ", ".join(listed))
     if prof["other_bench"]["action"] != "refuse":
         raise ProfileError("other_bench.action must be refuse: another session's "
                            "processes are never killed")

@@ -11,6 +11,7 @@ from collections.abc import Callable
 from . import probe
 from .errors import QuietError
 from .hostio import Host
+from .profile import has_docker
 from .store import utcnow
 
 HEALTH_RANK = {"unhealthy": 0, "starting": 1, "healthy": 2}
@@ -170,6 +171,11 @@ class Containers:
         So does a Docker that cannot list containers once the lease has been `seen` to run
         one of its own (with live-restore containers outlive dockerd; a busy dockerd can
         fail a listing); otherwise that is recorded and the restore goes on."""
+        if not has_docker(self.prof):
+            # No Docker on the machine: nothing is listed. Only a lease that was seen to
+            # run one (the profile changed during it) leaves the restore incomplete.
+            return {"labelled-containers": "cannot list (containers.docker is false; "
+                                           "the lease ran one)"} if seen else {}
         part = st.setdefault("lease_restore", {})
         r = self.host.run(["docker", "ps", "-a", "--no-trunc", "--filter",
                            f"label={probe.SESSION_LABEL}={session}",
@@ -209,6 +215,9 @@ class Containers:
         results: dict[str, str] = {}
         if not st["containers"]:
             return results
+        if not has_docker(self.prof):  # stopped under an earlier profile: never docker now
+            return {f"container:{c['name']}": "not restored (containers.docker is false)"
+                    for c in st["containers"]}
         cs = probe.containers(self.host, all_=True)
         if cs is None:
             return {f"container:{c['name']}": "docker unavailable" for c in st["containers"]}

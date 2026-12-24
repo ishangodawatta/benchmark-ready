@@ -24,6 +24,9 @@
   of the CPU package within margin of the baseline, the GPU within margin and not still
   falling fast, the fans within margin, K consecutive times, and the minimum gap since the
   last iteration ended. A timeout is reported, never treated as cool.
+
+On a machine whose profile has no GPU (`sensors.gpu = "none"`) every rule uses the CPU
+package (and the fans) only; the GPU temperature is not read and is null in every record.
 """
 from __future__ import annotations
 
@@ -32,6 +35,7 @@ import statistics
 
 from . import cgroups, probe
 from .hostio import Host
+from .profile import has_gpu
 from .store import read_json, utcnow, write_json_atomic
 
 
@@ -79,17 +83,23 @@ def late_step(vs: list[float], last_n: int) -> tuple[float, float] | None:
     return step, se
 
 
+def temps(prof: dict) -> list[str]:
+    """The temperatures the rules judge: the CPU package, and the GPU if there is one."""
+    return ["cpu", "gpu"] if has_gpu(prof) else ["cpu"]
+
+
 def sample(host: Host, prof: dict) -> dict:
-    g = probe.gpu(host, ["temperature.gpu"])
+    gpu = probe.gpu(host, ["temperature.gpu"]).get("temperature_gpu") \
+        if has_gpu(prof) else None
     return {"t": host.monotonic(), "cpu": probe.cpu_package_c(host, prof),
-            "gpu": g.get("temperature_gpu"), "fan": probe.fan_max(host, prof)}
+            "gpu": gpu, "fan": probe.fan_max(host, prof)}
 
 
 def evaluate_baseline(samples: list[dict], prof: dict, fans: bool = True) -> dict:
     """Pure: judge a baseline series. Returns the record, with `valid` and `reasons`."""
     th = prof["thermal"]
     reasons = []
-    keys = ["cpu", "gpu"] + (["fan"] if fans else [])
+    keys = temps(prof) + (["fan"] if fans else [])
     if not samples:
         return {"valid": False, "reasons": ["no samples"]}
     span = samples[-1]["t"] - samples[0]["t"]
@@ -101,7 +111,7 @@ def evaluate_baseline(samples: list[dict], prof: dict, fans: bool = True) -> dic
             reasons.append(f"{missing} missing {k} samples")
     last = samples[len(samples) * 2 // 3:]  # the reference value
     tail = samples[len(samples) // 3:]  # judged for flatness
-    rec: dict = {"samples": len(samples), "span_s": round(span, 1)}
+    rec: dict = {"samples": len(samples), "span_s": round(span, 1), "gpu": None}
     for k in keys:
         vals = [s[k] for s in last if s[k] is not None]
         rec[k] = statistics.median(vals) if vals else None
@@ -141,7 +151,8 @@ class Settle:
 
     def __init__(self, prof: dict, fans: bool = True):
         self.th, self.fans = prof["thermal"], fans
-        self.keys = ["cpu", "gpu"] + (["fan"] if fans else [])
+        self.temps = temps(prof)
+        self.keys = self.temps + (["fan"] if fans else [])
         self.window: list[dict] = []
         self.passes = 0
         self.missing_since: float | None = None
@@ -187,7 +198,7 @@ class Settle:
             reasons.append("missing " + ",".join(gaps) + " in the window")
         if not reasons:
             ts = [x["t"] for x in self.window]
-            for k in ("cpu", "gpu"):
+            for k in self.temps:
                 sl = robust_slope_per_min(ts, [x[k] for x in self.window])
                 self.slopes[k] = None if sl is None else round(sl, 3)
                 if sl is None:
@@ -211,11 +222,11 @@ def evaluate_reference(window: list[dict], ref: list[dict], prof: dict,
     standard errors, for a noisy sensor) from the settle window's (a late rise or fall).
     The reference alone is too short for a slope test."""
     th = prof["thermal"]
-    keys = ["cpu", "gpu"] + (["fan"] if fans else [])
+    keys = temps(prof) + (["fan"] if fans else [])
     reasons = []
     if not ref:
         return {"valid": False, "reasons": ["no reference samples"]}
-    rec: dict = {}
+    rec: dict = {"gpu": None}
     for k in keys:
         missing = sum(1 for s in ref if s.get(k) is None)
         if missing:
@@ -253,7 +264,7 @@ class ForeignWatch:
         self.host = host
         self.limit = prof["thermal"]["settle_proc_cpu_pct_max"]
         self.marker = cgroups.own_marker(prof, session) if session else None
-        self.own_paths = cgroups.labelled_cgroups(host, session)
+        self.own_paths = cgroups.labelled_cgroups(host, prof, session)
         self.live_paths = {v for v in cgroups.live_cgroups(host, prof).values() if v}
         self.hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
         self.totals: dict[tuple[str, int], dict] = {}
@@ -312,7 +323,8 @@ def _settle_baseline(host: Host, prof: dict, seconds: int | None, log,
     watch = ForeignWatch(host, prof, session)
     samples: list[dict] = []
     start = host.monotonic()
-    log(f"settling: waiting until CPU and GPU are flat over {th['settle_window_s']}s "
+    what = "CPU and GPU are" if has_gpu(prof) else "the CPU is"
+    log(f"settling: waiting until {what} flat over {th['settle_window_s']}s "
         f"(at most {th['settle_max_s']}s), then a {ref_s}s reference")
     settled_at = None
     ref: list[dict] = []
@@ -430,6 +442,7 @@ class Cooldown:
 
     def __init__(self, base: dict, prof: dict, fans: bool = True):
         self.base, self.th, self.fans = base, prof["thermal"], fans
+        self.gpu = has_gpu(prof)
         self.window: list[dict] = []
         self.passes = 0
         self.missing_since: float | None = None
@@ -438,7 +451,7 @@ class Cooldown:
     def feed(self, s: dict) -> str:
         """Returns 'cool', 'warm' or 'sensor-missing' (fail closed)."""
         th = self.th
-        need = ["cpu", "gpu"] + (["fan"] if self.fans else [])
+        need = ["cpu"] + (["gpu"] if self.gpu else []) + (["fan"] if self.fans else [])
         if any(s.get(k) is None for k in need):
             self.passes = 0
             if self.missing_since is None:
@@ -451,16 +464,19 @@ class Cooldown:
         self.window.append(s)
         self.window = [x for x in self.window if s["t"] - x["t"] <= th["window_s"]]
         cpu_med = statistics.median(x["cpu"] for x in self.window)
-        gpu_slope = slope_per_min([x["t"] for x in self.window], [x["gpu"] for x in self.window])
         reasons = []
         if self.window[-1]["t"] - self.window[0]["t"] < th["window_s"] * 0.5:
             reasons.append("window not filled")
         if cpu_med > self.base["cpu"] + th["margin_c"]:
             reasons.append(f"CPU median {cpu_med:.1f} > {self.base['cpu'] + th['margin_c']:.1f}")
-        if s["gpu"] > self.base["gpu"] + th["margin_c"]:
-            reasons.append(f"GPU {s['gpu']:.0f} > {self.base['gpu'] + th['margin_c']:.1f}")
-        if gpu_slope is None or gpu_slope < th["gpu_slope_min"]:
-            reasons.append(f"GPU still falling ({gpu_slope})")
+        if self.gpu:
+            gpu_slope = slope_per_min([x["t"] for x in self.window],
+                                      [x["gpu"] for x in self.window])
+            if s["gpu"] > self.base["gpu"] + th["margin_c"]:
+                reasons.append(f"GPU {s['gpu']:.0f} > "
+                               f"{self.base['gpu'] + th['margin_c']:.1f}")
+            if gpu_slope is None or gpu_slope < th["gpu_slope_min"]:
+                reasons.append(f"GPU still falling ({gpu_slope})")
         if self.fans and s["fan"] > self.base["fan"] + th["fan_margin_rpm"]:
             reasons.append(f"fan {s['fan']:.0f} > {self.base['fan'] + th['fan_margin_rpm']:.0f}")
         self.last_reason = "; ".join(reasons)
