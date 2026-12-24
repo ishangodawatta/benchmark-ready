@@ -104,7 +104,7 @@ bench restore --token T                          # prepare and restore: manual u
   parent-pid default, which would be an agent's short-lived shell. **`restore`** ends a
   lease now.
 - **`status`** prints bench mode and the current lease (phase, progress, time left, idle
-  time, end reason, `first_gate`), or the last lease; never the token. A lease that has
+  time, end reason, `baseline_gate`, `first_gate`), or the last lease; never the token. A lease that has
   not ended but whose unit is not running (its front end died, or the unit never started)
   is not taken as current and is shown with `"stale": true`.
 

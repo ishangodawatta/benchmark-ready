@@ -186,13 +186,16 @@ def summary(host: Host, rec: dict) -> dict:
     out = {k: rec.get(k) for k in ("session", "unit", "mode", "phase", "progress",
                                    "phase_at", "created_at", "deadline_at", "running_at",
                                    "ended_at", "end_reason", "result", "cmd_rc", "restored",
-                                   "idle_s", "owner_pid", "dir", "first_gate")}
+                                   "idle_s", "owner_pid", "dir", "baseline_gate",
+                                   "first_gate")}
     out["unit_active"] = unit_active(host, rec.get("unit"))
     # Not ended, yet no unit runs it: its front end died, or the unit never started.
     out["stale"] = not rec.get("ended_at") and not out["unit_active"]
     if not rec.get("ended_at"):
         out["remaining_s"] = round(max(0.0, float(rec["deadline"]) - host.now()), 1)
-        out["idle_for_s"] = round(idle_for(host, rec), 1)
+        # --idle counts only once the lease is held: 0 whilst it prepares.
+        out["idle_for_s"] = round(idle_for(host, rec), 1) \
+            if rec.get("running_epoch") is not None else 0.0
     rs = ready_state(rec)
     if rs.get("progress"):
         out["ready"] = rs["progress"]

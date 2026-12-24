@@ -356,6 +356,8 @@ def _await(host: Host, prof: dict, rec: dict, follow: bool, log) -> tuple[int, d
             if cur.get("restored") or not leasefile.unit_active(host, cur.get("unit")) \
                     or host.monotonic() - ended_t >= ENDED_WAIT_S:
                 return _ended_rc(cur), _front(cur, with_token=True)
+            host.sleep(2)  # ended: never reported as started, with or without --follow
+            continue
         if not follow and (cur.get("phase") in leasefile.HELD
                            or host.monotonic() - t0 >= START_WAIT_S):
             return OK, _front(cur, with_token=True)

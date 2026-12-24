@@ -1087,3 +1087,21 @@ def test_follow_gives_up_waiting_for_a_stuck_unit(m, prof):
     rc, out = leases._await(m, prof, rec, True, lambda s: None)
     assert rc == leases.NOT_CLEAN and out["restored"] is False
     assert leases.ENDED_WAIT_S <= m.monotonic() - t0 <= leases.ENDED_WAIT_S + 5
+
+
+def test_without_follow_an_ended_unrestored_lease_is_never_ok(m, prof):
+    """Ended but not restored, its unit still restoring past START_WAIT_S: `with` without
+    --follow waits for the unit, then reports the failure, never 0."""
+    rec, unit = _ended_unit_still_restoring(m, prof)
+    cur = leasefile.load(prof, rec["session"])
+    cur["result"] = {"exit": 4}
+    leasefile.save(cur)
+    t0 = m.monotonic()
+
+    def unit_stops(t):
+        if m.monotonic() - t0 > leases.START_WAIT_S + 30:
+            m.units[unit]["active"] = False
+    m.on_sleep = unit_stops
+    rc, out = leases._await(m, prof, rec, False, lambda s: None)
+    assert rc == leases.NOT_CLEAN and out["restored"] is False
+    assert m.monotonic() - t0 > leases.START_WAIT_S
