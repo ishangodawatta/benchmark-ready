@@ -1050,3 +1050,40 @@ def test_unattended_limit_is_policy_not_a_profile_key(tmp_path):
     assert "max_unattended" not in json.dumps(profile.DEFAULTS)
     with pytest.raises(profile.ProfileError):
         make_profile(str(tmp_path), lease={"max_unattended": "24h"})
+
+
+def _ended_unit_still_restoring(m, prof, session="lease-f-0000"):
+    """A lease whose unit has ended it but is still in its ExecStopPost restore."""
+    unit = f"bench-{session}.service"
+    rec = leasefile.create(prof, {"session": session, "token": "t" * 16, "mode": "with",
+                                  "unit": unit, "phase": "ended", "cmd_rc": 0,
+                                  "ended_at": "2026-01-01T00:00:00Z", "restored": False,
+                                  "result": {"exit": 0}, "created_epoch": m.now(),
+                                  "deadline": m.now() + 3600})
+    m.units[unit] = {"active": "deactivating", "load": "loaded", "cgroup": None,
+                     "runtime_mask": False}
+    return rec, unit
+
+
+def test_follow_reports_after_the_unit_has_restored(m, prof):
+    rec, unit = _ended_unit_still_restoring(m, prof)
+    n = {"i": 0}
+
+    def restore_finishes(t):
+        n["i"] += 1
+        if n["i"] == 3:  # the ExecStopPost pass completes
+            cur = leasefile.load(prof, rec["session"])
+            cur["restored"] = True
+            leasefile.save(cur)
+            m.units[unit]["active"] = False
+    m.on_sleep = restore_finishes
+    rc, out = leases._await(m, prof, rec, True, lambda s: None)
+    assert n["i"] >= 3 and rc == 0 and out["restored"] is True
+
+
+def test_follow_gives_up_waiting_for_a_stuck_unit(m, prof):
+    rec, unit = _ended_unit_still_restoring(m, prof)
+    t0 = m.monotonic()
+    rc, out = leases._await(m, prof, rec, True, lambda s: None)
+    assert rc == leases.NOT_CLEAN and out["restored"] is False
+    assert leases.ENDED_WAIT_S <= m.monotonic() - t0 <= leases.ENDED_WAIT_S + 5

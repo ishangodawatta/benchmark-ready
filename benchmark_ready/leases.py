@@ -66,6 +66,7 @@ MAX_UNATTENDED_S = 2 * 3600
 START_WAIT_S = 60  # `with` and `prepare` return after this unless the lease is ready sooner
 READY_BUDGET_S = 180  # `ready` without --wait
 POLL_S = 5
+ENDED_WAIT_S = 600  # how long `with` waits for an ended lease's unit to finish restoring
 GATE_DURATION_S = 600  # the first gate's look-ahead (its timers are left to ready)
 # What the first gate leaves to `bench ready`, which the benchmark calls before every window
 # and which judges them with the real duration (and can reset swap). The first gate still
@@ -341,7 +342,7 @@ def _await(host: Host, prof: dict, rec: dict, follow: bool, log) -> tuple[int, d
             raise SystemExit(130)
         for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             signal.signal(s, stop)
-    t0, last = host.monotonic(), None
+    t0, last, ended_t = host.monotonic(), None, None
     while True:
         cur = leasefile.load(prof, rec["session"]) or rec
         shown = (cur.get("phase"), cur.get("progress"))
@@ -349,7 +350,12 @@ def _await(host: Host, prof: dict, rec: dict, follow: bool, log) -> tuple[int, d
             log(f"lease {rec['session']}: {shown[0]} ({shown[1]})")
             last = shown
         if cur.get("ended_at"):
-            return _ended_rc(cur), _front(cur, with_token=True)
+            # The unit's ExecStopPost may still be restoring: report once the unit has
+            # finished (or the wait passes its limit), so `restored` is the final word.
+            ended_t = host.monotonic() if ended_t is None else ended_t
+            if cur.get("restored") or not leasefile.unit_active(host, cur.get("unit")) \
+                    or host.monotonic() - ended_t >= ENDED_WAIT_S:
+                return _ended_rc(cur), _front(cur, with_token=True)
         if not follow and (cur.get("phase") in leasefile.HELD
                            or host.monotonic() - t0 >= START_WAIT_S):
             return OK, _front(cur, with_token=True)

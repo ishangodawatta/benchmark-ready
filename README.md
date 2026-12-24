@@ -71,7 +71,7 @@ bench restore --token T                          # prepare and restore: manual u
 
 - **`with`** is the everyday entry point for scripts and agents. It starts the lease as its
   own transient systemd unit and returns within about a minute (`--follow` waits for the
-  end) with the lease's `token`, `session`, `unit` and `phase`. Inside the unit the
+  end, and for the unit's restore to finish, up to 10 minutes, so its `restored` is final) with the lease's `token`, `session`, `unit` and `phase`. Inside the unit the
   machine is prepared (dead-man timer armed, GPU lock taken, bench mode on, toggles
   applied, prepare record written, the lease's own idle baseline measured, cool-down,
   first gate), then `CMD` runs in the same unit with `BENCH_TOKEN`, `BENCH_SESSION` and
