@@ -47,3 +47,9 @@ def test_throttle_recorded_rejects_unknown_reasons(tmp_path):
     with pytest.raises(profile.ProfileError, match="sw-thermal-slowdwn"):
         make_profile(str(tmp_path), contamination={"throttle_recorded":
                                                    ["sw-thermal-slowdwn"]})
+
+
+@pytest.mark.parametrize("value", [5, "sw-thermal-slowdown", [1]])
+def test_throttle_recorded_must_be_a_list_of_names(tmp_path, value):
+    with pytest.raises(profile.ProfileError, match="list of reason names"):
+        make_profile(str(tmp_path), contamination={"throttle_recorded": value})

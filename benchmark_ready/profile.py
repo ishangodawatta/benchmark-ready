@@ -10,6 +10,8 @@ import os
 import re
 import tomllib
 
+from .probe import THROTTLE_BITS
+
 DEFAULTS: dict = {
     "paths": {
         "state_dir": "~/.local/state/benchmark-ready",
@@ -208,8 +210,10 @@ def load(path: str | None) -> dict:
     if prof["gate"]["nvidia_powerd"] not in POWERD_STATES:
         raise ProfileError("gate.nvidia_powerd must be one of "
                            + ", ".join(f'"{s}"' for s in POWERD_STATES))
-    from .probe import THROTTLE_BITS
-    bad = set(prof["contamination"]["throttle_recorded"]) - set(THROTTLE_BITS.values())
+    rec = prof["contamination"]["throttle_recorded"]
+    if not isinstance(rec, list) or not all(isinstance(n, str) for n in rec):
+        raise ProfileError("contamination.throttle_recorded must be a list of reason names")
+    bad = set(rec) - set(THROTTLE_BITS.values())
     if bad:
         raise ProfileError(f"contamination.throttle_recorded: unknown reasons {sorted(bad)}; "
                            f"known: {sorted(THROTTLE_BITS.values())}")

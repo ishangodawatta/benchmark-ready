@@ -1568,3 +1568,12 @@ def test_driver_hashes_before_the_first_baseline(machine, prof, tmp_path, monkey
     sdir = make_session(prof, tmp_path, THERMAL_PLAN)
     assert drive(machine, prof, sdir) == 0
     assert order[:3] == ["hash", "hash", "baseline"]
+
+
+def test_gpu_window_without_samples_records_no_fractions():
+    from benchmark_ready.contamination import gpu_window
+    gpu = gpu_window([{"gpu": {}}], {}, "bench-x", set())
+    assert gpu["samples"] == 0
+    assert gpu["throttle_samples"] == {n: 0 for n in
+                                       ("hw-slowdown", "sw-thermal-slowdown",
+                                        "hw-thermal-slowdown", "hw-power-brake-slowdown")}
