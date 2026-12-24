@@ -50,3 +50,13 @@ def test_record_without_a_gpu_reading(machine, prof, tmp_path):
     assert rec["gpu"] == {} and rec["gpu_mono"] is None
 
 
+
+
+def test_gpu_reading_carries_the_enforced_power_limit(machine, prof, tmp_path):
+    s = Sampler(machine, prof, str(tmp_path / "samples.jsonl"))
+    machine.popen = lambda argv: SmiStream(machine, ["45, 30.5, 2100, 99, 5000, 0x4, 40.00\n"])
+    s._read_smi()
+    assert s.record(None)["gpu"]["enforced_power_limit"] == 40.0
+    machine.popen = lambda argv: SmiStream(machine, ["45, 30.5, 2100, 99, 5000, 0x4, [N/A]\n"])
+    s._read_smi()
+    assert s.record(None)["gpu"]["enforced_power_limit"] is None  # unreadable is null, not 0
