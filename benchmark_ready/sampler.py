@@ -29,7 +29,10 @@ class Sampler:
         self._stop = threading.Event()
         # (monotonic time read, parsed reading): one attribute, replaced in one store, so
         # a record never pairs a reading with another reading's time.
-        self._gpu: tuple[float | None, dict] = (None, {})
+        # Until nvidia-smi's first reading arrives, every GPU value is unread: null, never
+        # an empty object that a reader could take for a reading.
+        self._gpu: tuple[float | None, dict] = (
+            None, {f.replace(".", "_"): None for f in probe.GPU_SAMPLE_FIELDS})
         self._prev_cpu = None
         self._threads: list[threading.Thread] = []
         self._smi = None
