@@ -407,7 +407,8 @@ Modules of the `benchmark_ready` package, by what they own:
   neither. RAPL gives one CPU total per window, so CPU energy is per request only. An
   unavailable reading is null, unless the plan sets `require_cpu_energy = true`: then the
   session will not start without it and an iteration that loses it fails.
-- **sampler**: 1 Hz series per iteration, including throttle reasons, system CPU idle and
+- **sampler**: 1 Hz series per iteration, including throttle reasons, the enforced GPU
+  power limit (`gpu.enforced_power_limit`, which nvidia-powerd moves), system CPU idle and
   the CPU seconds of every live-service cgroup. Fans are read through the SMM interface,
   which stalls the CPU, so only every `sensors.fan_sample_s`.
 - **workloads** (`workloads/`): `dry-sleep`, `dry-cpu`, `command` (any external measurement

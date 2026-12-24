@@ -23,6 +23,8 @@ GPU_FIELDS = [
 GPU_SAMPLE_FIELDS = [
     "temperature.gpu", "power.draw", "clocks.sm", "utilization.gpu", "memory.used",
     "clocks_event_reasons.active",
+    # The cap that applied at each reading: nvidia-powerd moves it during a run.
+    "enforced.power.limit",
 ]
 
 

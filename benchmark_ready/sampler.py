@@ -3,8 +3,8 @@
 GPU values come from one long-running `nvidia-smi -lms 1000` (not a process per second),
 each stamped with the monotonic time it was read (`gpu_mono`), not the time the record is
 written, so GPU energy is integrated on the readings' own times.
-Each record: GPU temperature, power, SM clock, utilisation, memory and throttle reasons;
-CPU package temperature; per-core frequency summary; system CPU idle since the previous
+Each record: GPU temperature, power, SM clock, utilisation, memory, throttle reasons and the
+enforced power limit; CPU package temperature; per-core frequency summary; system CPU idle since the previous
 sample; swap pages; the cumulative CPU seconds of every live-service cgroup; major faults of
 the measured process if known. Fans are read through the laptop's SMM interface, which
 stalls the CPU, so they are sampled only every `sensors.fan_sample_s` (0: never).
