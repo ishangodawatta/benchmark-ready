@@ -34,3 +34,22 @@ def test_examples_load():
     profile.load(os.path.join(top, "hosts", "example.toml"))
     for name in ("plan-dry.example.toml", "plan-llama.example.toml"):
         plan.load(os.path.join(ex, name))
+
+
+def test_throttle_recorded_accepts_known_reasons(tmp_path):
+    p = make_profile(str(tmp_path), contamination={"throttle_recorded":
+                                                   ["sw-thermal-slowdown"]})
+    assert p["contamination"]["throttle_recorded"] == ["sw-thermal-slowdown"]
+    assert make_profile(str(tmp_path / "d"))["contamination"]["throttle_recorded"] == []
+
+
+def test_throttle_recorded_rejects_unknown_reasons(tmp_path):
+    with pytest.raises(profile.ProfileError, match="sw-thermal-slowdwn"):
+        make_profile(str(tmp_path), contamination={"throttle_recorded":
+                                                   ["sw-thermal-slowdwn"]})
+
+
+@pytest.mark.parametrize("value", [5, "sw-thermal-slowdown", [1]])
+def test_throttle_recorded_must_be_a_list_of_names(tmp_path, value):
+    with pytest.raises(profile.ProfileError, match="list of reason names"):
+        make_profile(str(tmp_path), contamination={"throttle_recorded": value})

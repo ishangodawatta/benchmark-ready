@@ -68,7 +68,8 @@ LIVE_SCHEMA = {
                 "settle_consecutive", "settle_max_s", "settle_proc_cpu_pct_max",
                 "settle_window_s", "timeout_s", "warmer_max_s", "window_s"],
     "contamination": ["disk_mib_max", "foreign_cpu_rate_max", "foreign_proc_cpu_pct_max",
-                      "live_cpu_s_max", "max_swap_pages", "ollama_cpu_s_max", "retry_cap"],
+                      "live_cpu_s_max", "max_swap_pages", "ollama_cpu_s_max", "retry_cap",
+                      "throttle_recorded"],
     "root": ["helper"],
 }
 

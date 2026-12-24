@@ -142,6 +142,10 @@ DEFAULTS: dict = {
         "max_swap_pages": 0,
         "disk_mib_max": 64,
         "retry_cap": 2,
+        # GPU throttle reasons that are this GPU's normal state under load (names from
+        # probe.THROTTLE_BITS, such as "sw-thermal-slowdown"): their share of samples is
+        # recorded, but they do not contaminate a window. Empty: every reason contaminates.
+        "throttle_recorded": [],
     },
     "recover": {
         # Boot recovery: how long to wait for docker, then for a graphical session to put
@@ -204,6 +208,14 @@ def load(path: str | None) -> dict:
     if prof["gate"]["nvidia_powerd"] not in POWERD_STATES:
         raise ProfileError("gate.nvidia_powerd must be one of "
                            + ", ".join(f'"{s}"' for s in POWERD_STATES))
+    from .probe import THROTTLE_BITS  # here, not at the top: probe imports profile
+    rec = prof["contamination"]["throttle_recorded"]
+    if not isinstance(rec, list) or not all(isinstance(n, str) for n in rec):
+        raise ProfileError("contamination.throttle_recorded must be a list of reason names")
+    bad = set(rec) - set(THROTTLE_BITS.values())
+    if bad:
+        raise ProfileError(f"contamination.throttle_recorded: unknown reasons {sorted(bad)}; "
+                           f"known: {sorted(THROTTLE_BITS.values())}")
     if prof["other_bench"]["action"] != "refuse":
         raise ProfileError("other_bench.action must be refuse: another session's "
                            "processes are never killed")

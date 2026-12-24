@@ -215,6 +215,11 @@ class Window:
                 "own_read_bytes": self.own_r, "own_write_bytes": self.own_w,
                 "gpu_clock_event_bits": hex(gpu["bits"]),
                 "sw_power_cap_fraction": round(gpu["cap_samples"] / gpu["samples"], 3)
+                if gpu["samples"] else None,
+                # Every throttle reason's share of the readings, judged or not.
+                "throttle_fractions": {
+                    n: round(c / gpu["samples"], 3)
+                    for n, c in (gpu.get("throttle_samples") or {}).items()}
                 if gpu["samples"] else None}
 
 
@@ -222,9 +227,10 @@ def gpu_window(samples: list[dict], procs: dict, own: str, live_paths: set[str],
                own_paths=()) -> dict:
     """Pure: from the window's 1 Hz samples, the GPU processes that were neither the
     session's (its units, or `own_paths`) nor a live service's (`foreign`), every
-    clock-event reason seen (`bits`), and how many readings there were and how many were
-    at the SW power cap."""
+    clock-event reason seen (`bits`), how many readings there were, how many were at the
+    SW power cap and how many showed each throttle reason (`throttle_samples`)."""
     foreign, bits_seen, cap, n = [], 0, 0, 0
+    by_reason = {name: 0 for name in probe.THROTTLE_BITS.values()}
     for line in samples:
         for a in line.get("gpu_apps") or []:
             cg = procs.get(a["pid"], {}).get("cgroup", "")
@@ -237,4 +243,7 @@ def gpu_window(samples: list[dict], procs: dict, own: str, live_paths: set[str],
             n += 1
             bits_seen |= bits
             cap += probe.has_sw_power_cap(bits)
-    return {"foreign": foreign, "bits": bits_seen, "cap_samples": cap, "samples": n}
+            for b, name in probe.THROTTLE_BITS.items():
+                by_reason[name] += bool(bits & b)
+    return {"foreign": foreign, "bits": bits_seen, "cap_samples": cap, "samples": n,
+            "throttle_samples": by_reason}

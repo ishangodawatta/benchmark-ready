@@ -651,7 +651,11 @@ disagree on NO_HZ_FULL kernels and are not used for totals), any one foreign pro
 the per-process limit (named, including one started during the window), any swap page, physical-disk traffic beyond the session's own processes' I/O
 (`/proc/PID/io`; user units have no io controller), or GPU HW slowdown, SW or HW thermal
 slowdown or HW power brake (NVML 0x8, 0x20, 0x40, 0x80). The SW power cap (0x4), normal at
-full load on a laptop, is recorded and its share of samples published, not judged; the
+full load on a laptop, is recorded and its share of samples published, not judged. So is
+any reason listed in the profile's `contamination.throttle_recorded`, for a GPU whose
+normal state under load includes it (a laptop GPU held at its software thermal target,
+for example); every reason's share of samples is recorded in the window's
+`throttle_fractions` and published as `<reason>_fraction`. The
 session's own page-in is published as `own_read_mib`. Kernel threads are recorded but not
 judged, as the workload drives them. The session's own processes are recognised by exact
 unit name. A contaminated or failed iteration is kept on disk, excluded from figures and re-queued at the end of its round,

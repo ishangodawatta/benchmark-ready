@@ -257,7 +257,9 @@ A server that you start and measure through requests: `llama-server` or any HTTP
   `exec` does not check that the port is free, so check it, and wait until the server
   answers before measuring. Run the request client from the script, so its CPU is own too.
 - **Likely contamination.** GPU throttle reasons (HW slowdown, thermal slowdown, HW power
-  brake; the SW power cap is only recorded), a foreign GPU process, swap pages brought
+  brake; the SW power cap is only recorded, and so is any reason the host profile lists
+  in `contamination.throttle_recorded`, such as `sw-thermal-slowdown` on a laptop GPU
+  that runs at its thermal target under load), a foreign GPU process, swap pages brought
   back after the model load, and the server's first requests if the warm-up is skipped.
 - **Slow cool-down.** A loaded model keeps GPU memory and may keep the GPU's idle warmer
   than the lease's baseline, which was measured before the server started, so `ready`

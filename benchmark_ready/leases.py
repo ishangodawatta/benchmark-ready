@@ -949,7 +949,8 @@ def window_close(host: Host, prof: dict, token: str, wid: str,
     win.p1.pop(os.getpid(), None)  # this process: its CPU is accounted above
     judged = win.judged(measure_s)
     gpu = gpu_window(smp, win.p1, win.own, win.live_paths, win.own_paths)
-    judged["throttle"] = probe.throttle_judged(gpu["bits"])
+    judged["throttle"] = probe.throttle_judged(
+        gpu["bits"], prof["contamination"]["throttle_recorded"])
     counters = win.record(judged, gpu, None)
     allowed = _ollama_allowed(rec)
     ollama_close = probe.ollama_loaded(

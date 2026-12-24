@@ -474,6 +474,13 @@ def test_throttle_judged_with_nvml_bits(raw, judged):
     assert probe.has_sw_power_cap(probe.clock_event_bits(raw)) == bool(int(raw, 16) & 0x4)
 
 
+def test_throttle_judged_leaves_out_recorded_reasons():
+    from benchmark_ready import probe
+    bits = probe.clock_event_bits("0x0000000000000064")  # SW power cap, SW + HW thermal
+    assert probe.throttle_judged(bits, ["sw-thermal-slowdown"]) == ["hw-thermal-slowdown"]
+    assert probe.throttle_judged(bits) == ["sw-thermal-slowdown", "hw-thermal-slowdown"]
+
+
 def test_contamination_rule():
     import tempfile
 
@@ -1561,3 +1568,12 @@ def test_driver_hashes_before_the_first_baseline(machine, prof, tmp_path, monkey
     sdir = make_session(prof, tmp_path, THERMAL_PLAN)
     assert drive(machine, prof, sdir) == 0
     assert order[:3] == ["hash", "hash", "baseline"]
+
+
+def test_gpu_window_without_samples_records_no_fractions():
+    from benchmark_ready.contamination import gpu_window
+    gpu = gpu_window([{"gpu": {}}], {}, "bench-x", set())
+    assert gpu["samples"] == 0
+    assert gpu["throttle_samples"] == {n: 0 for n in
+                                       ("hw-slowdown", "sw-thermal-slowdown",
+                                        "hw-thermal-slowdown", "hw-power-brake-slowdown")}

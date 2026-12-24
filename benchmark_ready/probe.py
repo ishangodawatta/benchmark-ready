@@ -229,14 +229,19 @@ def disk_bytes(host: Host) -> int | None:
 # 0x80 HW power brake slowdown, 0x100 display clock setting. Heat or a hardware power limit
 # holding the GPU back contaminates a measurement. The SW power cap is the normal steady
 # state of a laptop GPU at full load, so it is recorded (and its share of samples
-# published) but not judged; the others are never judged.
+# published) but not judged; the others are never judged. A host profile may list reasons
+# in `contamination.throttle_recorded` that are this GPU's normal state under load (a
+# laptop GPU held at its software thermal target, say): those are recorded, not judged.
+# Every reason's share of samples is recorded either way.
 THROTTLE_BITS = {0x8: "hw-slowdown", 0x20: "sw-thermal-slowdown",
                  0x40: "hw-thermal-slowdown", 0x80: "hw-power-brake-slowdown"}
 SW_POWER_CAP = 0x4
 
 
-def throttle_judged(bits: int | None) -> list[str]:
-    return [] if bits is None else [n for b, n in THROTTLE_BITS.items() if bits & b]
+def throttle_judged(bits: int | None, recorded=()) -> list[str]:
+    """The throttle reasons in `bits` that contaminate, leaving out those `recorded`."""
+    return [] if bits is None else [n for b, n in THROTTLE_BITS.items()
+                                    if bits & b and n not in recorded]
 
 
 def has_sw_power_cap(bits: int | None) -> bool:

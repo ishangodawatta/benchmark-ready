@@ -57,6 +57,11 @@ def per_launch(result: dict) -> dict[str, float]:
     win = result.get("window") or {}
     if win.get("sw_power_cap_fraction") is not None:
         out["sw_power_cap_fraction"] = win["sw_power_cap_fraction"]
+    # Each throttle reason's share of samples, judged or recorded only
+    # (`contamination.throttle_recorded`), e.g. sw_thermal_slowdown_fraction.
+    for name, frac in (win.get("throttle_fractions") or {}).items():
+        if frac is not None:  # never over a workload metric of the same name
+            out.setdefault(name.replace("-", "_") + "_fraction", frac)
     if win.get("own_read_bytes") is not None:  # the session's own page-in whilst measuring
         out["own_read_mib"] = round(win["own_read_bytes"] / 2 ** 20, 1)
     # Energy over the measured window and per request, with the tokens a request covers.
