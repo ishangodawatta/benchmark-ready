@@ -66,6 +66,7 @@ MAX_UNATTENDED_S = 2 * 3600
 START_WAIT_S = 60  # `with` and `prepare` return after this unless the lease is ready sooner
 READY_BUDGET_S = 180  # `ready` without --wait
 POLL_S = 5
+ENDED_WAIT_S = 600  # how long `with` waits for an ended lease's unit to finish restoring
 GATE_DURATION_S = 600  # the first gate's look-ahead (its timers are left to ready)
 # What the first gate leaves to `bench ready`, which the benchmark calls before every window
 # and which judges them with the real duration (and can reset swap). The first gate still
@@ -341,7 +342,7 @@ def _await(host: Host, prof: dict, rec: dict, follow: bool, log) -> tuple[int, d
             raise SystemExit(130)
         for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             signal.signal(s, stop)
-    t0, last = host.monotonic(), None
+    t0, last, ended_t = host.monotonic(), None, None
     while True:
         cur = leasefile.load(prof, rec["session"]) or rec
         shown = (cur.get("phase"), cur.get("progress"))
@@ -349,7 +350,14 @@ def _await(host: Host, prof: dict, rec: dict, follow: bool, log) -> tuple[int, d
             log(f"lease {rec['session']}: {shown[0]} ({shown[1]})")
             last = shown
         if cur.get("ended_at"):
-            return _ended_rc(cur), _front(cur, with_token=True)
+            # The unit's ExecStopPost may still be restoring: report once the unit has
+            # finished (or the wait passes its limit), so `restored` is the final word.
+            ended_t = host.monotonic() if ended_t is None else ended_t
+            if cur.get("restored") or not leasefile.unit_active(host, cur.get("unit")) \
+                    or host.monotonic() - ended_t >= ENDED_WAIT_S:
+                return _ended_rc(cur), _front(cur, with_token=True)
+            host.sleep(2)  # ended: never reported as started, with or without --follow
+            continue
         if not follow and (cur.get("phase") in leasefile.HELD
                            or host.monotonic() - t0 >= START_WAIT_S):
             return OK, _front(cur, with_token=True)
@@ -495,6 +503,11 @@ def run(host: Host, prof: dict, profile_path: str | None, session: str,
             _phase(host, rec, "toggles", ", ".join(sorted(rec["toggles"])), log)
             _apply_toggles(q, token, rec["toggles"])
         _write_record(host, prof, rec, "prepare")
+        # The same gate before the baseline: a condition it aborts or waits for (drift, a
+        # value that cannot be read, a model loaded in Ollama) is found now, not after the
+        # baseline and cool-down have taken their minutes.
+        _phase(host, rec, "gate", "before the baseline", log)
+        _first_gate(host, prof, q, rec, token, session, "baseline_gate", log)
         _phase(host, rec, "baseline", "measuring the lease's idle baseline", log)
         b, why, code = ensure_baseline(host, prof, rec, log)
         if b is None:
@@ -506,29 +519,7 @@ def run(host: Host, prof: dict, profile_path: str | None, session: str,
         if cool["result"] == "timeout":
             raise LeaseFailure(NOT_YET, f"cool-down timed out: {cool['reason']}")
         _phase(host, rec, "gate", None, log)
-        # Leave room for the last check's own sample, so the wait ends before the deadline.
-        gate_max = max(0.0, _left(host, rec, prof["gate"]["wait_max_s"])
-                       - prof["gate"]["sample_s"])
-        gate_start = host.monotonic()
-        try:
-            g = gate.wait_for(host, prof, q, token, session, GATE_DURATION_S, None,
-                              max_s=gate_max, defer=FIRST_GATE_DEFER, log=log)
-        except BaseException:  # stopped or failed mid-wait: record that it did not finish
-            rec["first_gate"] = {"verdict": None, "reasons": [], "deferred": [],
-                                 "waited_s": round(host.monotonic() - gate_start, 1),
-                                 "at": utcnow(), "interrupted": True}
-            leasefile.save(rec)
-            raise
-        rec["first_gate"] = {"verdict": g["verdict"], "reasons": g["reasons"],
-                             "deferred": g["deferred"], "waited_s": g["waited_s"],
-                             "at": utcnow()}
-        leasefile.save(rec)
-        if g["deferred"]:
-            log("first gate: left to ready: " + "; ".join(g["deferred"][:4]))
-        if g["verdict"] == gate.ABORT:
-            raise LeaseFailure(PERSON, "gate: " + "; ".join(g["reasons"]))
-        if g["verdict"] == gate.WAIT:
-            raise LeaseFailure(NOT_YET, "gate still waiting: " + "; ".join(g["reasons"]))
+        _first_gate(host, prof, q, rec, token, session, "first_gate", log)
         rec.update(running_at=utcnow(), running_epoch=host.now())
         leasefile.beat(host, rec)  # --idle counts from here, not through preparation
         if rec.get("command"):
@@ -569,6 +560,34 @@ def run(host: Host, prof: dict, profile_path: str | None, session: str,
     if rec.get("cmd_rc") is not None:
         return int(rec["cmd_rc"])
     return int(result["exit"])
+
+
+def _first_gate(host: Host, prof: dict, q: Quiet, rec: dict, token: str, session: str,
+                key: str, log) -> None:
+    """The lease's own gate (transient kinds deferred to `ready`), recorded under `key`;
+    raises LeaseFailure on abort or a wait that outlasts its limit."""
+    # Leave room for the last check's own sample, so the wait ends before the deadline.
+    gate_max = max(0.0, _left(host, rec, prof["gate"]["wait_max_s"])
+                   - prof["gate"]["sample_s"])
+    gate_start = host.monotonic()
+    try:
+        g = gate.wait_for(host, prof, q, token, session, GATE_DURATION_S, None,
+                          max_s=gate_max, defer=FIRST_GATE_DEFER, log=log)
+    except BaseException:  # stopped or failed mid-wait: record that it did not finish
+        rec[key] = {"verdict": None, "reasons": [], "deferred": [],
+                    "waited_s": round(host.monotonic() - gate_start, 1),
+                    "at": utcnow(), "interrupted": True}
+        leasefile.save(rec)
+        raise
+    rec[key] = {"verdict": g["verdict"], "reasons": g["reasons"],
+                "deferred": g["deferred"], "waited_s": g["waited_s"], "at": utcnow()}
+    leasefile.save(rec)
+    if g["deferred"]:
+        log(f"{key.replace('_', ' ')}: left to ready: " + "; ".join(g["deferred"][:4]))
+    if g["verdict"] == gate.ABORT:
+        raise LeaseFailure(PERSON, "gate: " + "; ".join(g["reasons"]))
+    if g["verdict"] == gate.WAIT:
+        raise LeaseFailure(NOT_YET, "gate still waiting: " + "; ".join(g["reasons"]))
 
 
 def _run_command(host: Host, rec: dict, child: dict, log) -> tuple[int | None, str]:

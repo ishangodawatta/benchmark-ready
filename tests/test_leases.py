@@ -372,6 +372,38 @@ def test_a_stale_claim_is_taken_over(m, prof, tmp_path, capsys):
     assert leasefile.load(prof, rec["session"])["phase"] == "starting"
 
 
+def test_a_stale_claim_takeover_cannot_remove_a_fresh_claim(m, prof, monkeypatch):
+    """Two front ends find the same stale claim. Whilst one has judged it stale and not yet
+    removed it, the other cannot take over: otherwise the first would then remove the
+    second's fresh claim, and both would start a lease."""
+    import threading
+    claimed_but_not_launched(m, prof)
+    m.t += leasefile.CLAIM_STALE_S + 1
+    real = leasefile.claim_stale
+    other = {}
+
+    def other_front_end():
+        leasefile.drop_stale_claim(m, prof)
+        other["claimed"] = leasefile.claim(m, prof, "lease-b-0000")
+
+    def stale_then_race(host, p, h):
+        verdict = real(host, p, h)
+        if "t" not in other:  # the first front end, between judging and removing
+            other["t"] = threading.Thread(target=other_front_end)
+            other["t"].start()
+            other["t"].join(0.3)
+            other["blocked"] = other["t"].is_alive()
+        return verdict
+    monkeypatch.setattr(leasefile, "claim_stale", stale_then_race)
+    leasefile.drop_stale_claim(m, prof)
+    mine = leasefile.claim(m, prof, "lease-a-0000")
+    other["t"].join(5)
+    assert other["blocked"], "the second front end must wait for the first's takeover"
+    assert [mine, other["claimed"]].count(True) == 1
+    holder = leasefile.claim_holder(prof)["session"]
+    assert holder == ("lease-a-0000" if mine else "lease-b-0000")
+
+
 def test_the_claim_is_released_when_the_lease_ends(m, prof, tmp_path, capsys):
     rc, out = start_with(m, tmp_path, capsys)
     m.spawn_hook = lambda argv, env: 0
@@ -582,6 +614,31 @@ def test_prepare_with_idle_ends_without_token_calls(m, prof, tmp_path, capsys):
     assert unit_main(m, prof, tmp_path, out) == 0
     rec = lease_rec(prof, out)
     assert "--idle" in rec["end_reason"] and rec["restored"]
+    assert 600 < rec["ended_epoch"] - rec["running_epoch"] <= 600 + 2 * leases.POLL_S
+
+
+def test_idle_does_not_count_during_preparation(m, prof, tmp_path, capsys):
+    """A preparation longer than --idle (a slow cool-down, say) does not end the lease:
+    the dead-man counts --idle only from when the lease is held."""
+    rc, out = bench(m, tmp_path, capsys, "prepare", "--max", "24h", "--idle", "10m",
+                    "--owner-approved", "test owner, test time")
+    seen = {}
+
+    def tick(t):
+        rec = lease_rec(prof, out)
+        if rec.get("phase") not in leases.leasefile.HELD and "dm" not in seen \
+                and rec.get("phase") in ("baseline", "cool-down", "gate"):
+            m.t += 1200  # twice --idle, still preparing
+            seen["dm"] = supervise.manual_deadman(m, prof, out["token"], out["session"],
+                                                  rec["deadline"], log=lambda s: None)
+            seen["ended"] = lease_rec(prof, out).get("ended_at")
+    ticking(m)
+    inner = m.on_sleep
+    m.on_sleep = lambda t: (inner(t), tick(t))
+    unit_main(m, prof, tmp_path, out)
+    assert "dm" in seen and not seen["ended"], "ended whilst preparing"
+    rec = lease_rec(prof, out)
+    assert "--idle" in rec["end_reason"]
     assert 600 < rec["ended_epoch"] - rec["running_epoch"] <= 600 + 2 * leases.POLL_S
 
 
@@ -1035,3 +1092,58 @@ def test_window_throttle_recorded_still_judges_other_reasons(m, tmp_path, capsys
     assert rc == 1
     assert "GPU throttled (hw-thermal-slowdown) during the run" in r["reasons"]
     assert not any("sw-thermal-slowdown" in x for x in r["reasons"])
+
+
+def _ended_unit_still_restoring(m, prof, session="lease-f-0000"):
+    """A lease whose unit has ended it but is still in its ExecStopPost restore."""
+    unit = f"bench-{session}.service"
+    rec = leasefile.create(prof, {"session": session, "token": "t" * 16, "mode": "with",
+                                  "unit": unit, "phase": "ended", "cmd_rc": 0,
+                                  "ended_at": "2026-01-01T00:00:00Z", "restored": False,
+                                  "result": {"exit": 0}, "created_epoch": m.now(),
+                                  "deadline": m.now() + 3600})
+    m.units[unit] = {"active": "deactivating", "load": "loaded", "cgroup": None,
+                     "runtime_mask": False}
+    return rec, unit
+
+
+def test_follow_reports_after_the_unit_has_restored(m, prof):
+    rec, unit = _ended_unit_still_restoring(m, prof)
+    n = {"i": 0}
+
+    def restore_finishes(t):
+        n["i"] += 1
+        if n["i"] == 3:  # the ExecStopPost pass completes
+            cur = leasefile.load(prof, rec["session"])
+            cur["restored"] = True
+            leasefile.save(cur)
+            m.units[unit]["active"] = False
+    m.on_sleep = restore_finishes
+    rc, out = leases._await(m, prof, rec, True, lambda s: None)
+    assert n["i"] >= 3 and rc == 0 and out["restored"] is True
+
+
+def test_follow_gives_up_waiting_for_a_stuck_unit(m, prof):
+    rec, unit = _ended_unit_still_restoring(m, prof)
+    t0 = m.monotonic()
+    rc, out = leases._await(m, prof, rec, True, lambda s: None)
+    assert rc == leases.NOT_CLEAN and out["restored"] is False
+    assert leases.ENDED_WAIT_S <= m.monotonic() - t0 <= leases.ENDED_WAIT_S + 5
+
+
+def test_without_follow_an_ended_unrestored_lease_is_never_ok(m, prof):
+    """Ended but not restored, its unit still restoring past START_WAIT_S: `with` without
+    --follow waits for the unit, then reports the failure, never 0."""
+    rec, unit = _ended_unit_still_restoring(m, prof)
+    cur = leasefile.load(prof, rec["session"])
+    cur["result"] = {"exit": 4}
+    leasefile.save(cur)
+    t0 = m.monotonic()
+
+    def unit_stops(t):
+        if m.monotonic() - t0 > leases.START_WAIT_S + 30:
+            m.units[unit]["active"] = False
+    m.on_sleep = unit_stops
+    rc, out = leases._await(m, prof, rec, False, lambda s: None)
+    assert rc == leases.NOT_CLEAN and out["restored"] is False
+    assert m.monotonic() - t0 > leases.START_WAIT_S

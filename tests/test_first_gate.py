@@ -356,3 +356,47 @@ def test_the_session_drivers_gate_still_waits_for_a_timer(m, prof, tmp_path, mon
     assert seen[0]["verdict"] == "pass" and seen[0]["waited_s"] > 0, \
         "the first slot's gate waited for the timer"
     assert "deferred" not in seen[0] and os.path.isdir(sdir)
+
+
+# The same gate also runs before the baseline ----------------------------------------------------
+def start_with_cond_at_once(m, prof, tmp_path, capsys, monkeypatch, cond):
+    """Starts a lease with cond true from the start; counts the baselines measured."""
+    rc, out = bench(m, tmp_path, capsys, "with", "--max", "1h", "--", "bench-script")
+    assert rc == 0, out
+    cond(m, prof, monkeypatch)
+    real, n = thermal.baseline, {"baselines": 0}
+
+    def baseline(*a, **k):
+        n["baselines"] += 1
+        return real(*a, **k)
+    monkeypatch.setattr(thermal, "baseline", baseline)
+    m.spawn_hook = lambda argv, env: 0
+    code = leases.run(m, prof, str(tmp_path / "profile.toml"), out["session"],
+                      log=lambda s: None)
+    return code, leasefile.load(prof, out["session"]), n["baselines"]
+
+
+def test_an_abort_is_found_before_the_baseline(m, prof, tmp_path, capsys, monkeypatch):
+    code, rec, baselines = start_with_cond_at_once(m, prof, tmp_path, capsys, monkeypatch,
+                                                   _masked_running)
+    assert code == leases.PERSON and baselines == 0
+    assert rec["baseline_gate"]["verdict"] == "abort"
+    assert "first_gate" not in rec
+    assert rec["end_reason"].startswith("prepare failed: gate:")
+
+
+def test_a_wait_is_found_before_the_baseline(m, prof, tmp_path, capsys, monkeypatch):
+    code, rec, baselines = start_with_cond_at_once(m, prof, tmp_path, capsys, monkeypatch,
+                                                   _ollama_loaded)
+    assert code == leases.NOT_YET and baselines == 0
+    bg = rec["baseline_gate"]
+    assert bg["verdict"] == "wait" and any("Ollama has models loaded" in x
+                                           for x in bg["reasons"])
+
+
+def test_a_deferred_kind_does_not_hold_the_baseline(m, prof, tmp_path, capsys, monkeypatch):
+    code, rec, baselines = start_with_cond_at_once(m, prof, tmp_path, capsys, monkeypatch,
+                                                   _timer)
+    assert code == 0 and baselines >= 1
+    assert rec["baseline_gate"]["verdict"] == "pass" and rec["baseline_gate"]["deferred"]
+    assert rec["first_gate"]["verdict"] == "pass"

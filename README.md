@@ -71,7 +71,7 @@ bench restore --token T                          # prepare and restore: manual u
 
 - **`with`** is the everyday entry point for scripts and agents. It starts the lease as its
   own transient systemd unit and returns within about a minute (`--follow` waits for the
-  end) with the lease's `token`, `session`, `unit` and `phase`. Inside the unit the
+  end, and for the unit's restore to finish, up to 10 minutes, so its `restored` is final) with the lease's `token`, `session`, `unit` and `phase`. Inside the unit the
   machine is prepared (dead-man timer armed, GPU lock taken, bench mode on, toggles
   applied, prepare record written, the lease's own idle baseline measured, cool-down,
   first gate), then `CMD` runs in the same unit with `BENCH_TOKEN`, `BENCH_SESSION` and
@@ -104,7 +104,7 @@ bench restore --token T                          # prepare and restore: manual u
   parent-pid default, which would be an agent's short-lived shell. **`restore`** ends a
   lease now.
 - **`status`** prints bench mode and the current lease (phase, progress, time left, idle
-  time, end reason, `first_gate`), or the last lease; never the token. A lease that has
+  time, end reason, `baseline_gate`, `first_gate`), or the last lease; never the token. A lease that has
   not ended but whose unit is not running (its front end died, or the unit never started)
   is not taken as current and is shown with `"stale": true`.
 
@@ -472,7 +472,9 @@ The design behind `with` (and `prepare`), for anyone changing it.
   gate sample, so the wait ends first), then the lease ends with 75. The result is kept
   as `first_gate` (`verdict`, `reasons`, `deferred`, `waited_s`, `at`) in `lease.json`,
   shown by `bench status` and logged; a wait stopped part-way (`bench restore`, the
-  dead-man) is kept with `verdict` null and `interrupted: true`. A window opened without `ready` on a machine that is busy
+  dead-man) is kept with `verdict` null and `interrupted: true`. The same gate also runs
+  once before the lease's baseline, kept as `baseline_gate`, so an abort or a wait is
+  found before the baseline and cool-down rather than after them. A window opened without `ready` on a machine that is busy
   or swapping is judged contaminated at `window close`.
 - **Baselines.** A lease uses only baselines it measured itself (in its folder), replaces
   one past `thermal.baseline_max_age_s`, and never adopts one warmer than its first by more

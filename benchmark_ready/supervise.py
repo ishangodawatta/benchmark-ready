@@ -212,7 +212,10 @@ def lease_end_reason(host: Host, rec: dict, deadline: float | None = None,
         return "maximum duration passed"
     if check_unit and not leasefile.unit_active(host, rec["unit"]):
         return "lease unit gone"
-    if rec.get("idle_s") and leasefile.idle_for(host, rec) > float(rec["idle_s"]):
+    # --idle counts only once the lease is held: preparation (baseline, cool-down, gate)
+    # can outlast it, and nothing is expected of the owner until then.
+    if rec.get("idle_s") and rec.get("running_epoch") is not None and \
+            leasefile.idle_for(host, rec) > float(rec["idle_s"]):
         return f"no token call for {rec['idle_s']} s (--idle)"
     if rec.get("owner_pid") and probe.proc_starttime(host, int(rec["owner_pid"])) != \
             rec.get("owner_starttime"):
