@@ -46,8 +46,11 @@ when running anything here on a real machine.
   short-lived. Everything under the unit marker `<prefix>-<session>` is the benchmark's
   own (`cgroups.is_own_cgroup`); give any new unit a lease starts a name under it and
   record it with `leasefile.add_unit`, so restore stops it first.
-- No secret and no token on a command line or in a unit's properties: units take the
-  lease's session and read the token and `lease.pass_env` values from the lease folder.
+- No secret and no token on a command line or in a unit's properties: a lease's units take
+  the lease's session and read the token and `lease.pass_env` values from the lease folder.
+  The deprecated session path and the manual `quiet on` dead-man still pass the token on
+  argv (the hidden `drive` and `deadman` subcommands must keep accepting `--token`); keep
+  new code to the lease rule.
   Policy (such as the two-hour unattended limit) is code, not profile keys: the profile
   describes the machine only.
 - `gate.check`'s default (`defer` empty) is the complete check used by the session
