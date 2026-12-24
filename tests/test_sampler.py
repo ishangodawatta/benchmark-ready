@@ -1,6 +1,6 @@
 """The 1 Hz sampler: GPU readings carry the monotonic time they were read at."""
 
-from benchmark_ready import energy
+from benchmark_ready import energy, probe
 from benchmark_ready.sampler import Sampler
 
 
@@ -47,7 +47,9 @@ def test_power_points_use_the_read_time_and_count_a_reading_once():
 def test_record_without_a_gpu_reading(machine, prof, tmp_path):
     s = Sampler(machine, prof, str(tmp_path / "samples.jsonl"))
     rec = s.record(None)
-    assert rec["gpu"] == {} and rec["gpu_mono"] is None
+    assert rec["gpu_mono"] is None
+    assert set(rec["gpu"]) == {f.replace(".", "_") for f in probe.GPU_SAMPLE_FIELDS}
+    assert all(v is None for v in rec["gpu"].values())
 
 
 
