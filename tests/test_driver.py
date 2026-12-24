@@ -474,6 +474,13 @@ def test_throttle_judged_with_nvml_bits(raw, judged):
     assert probe.has_sw_power_cap(probe.clock_event_bits(raw)) == bool(int(raw, 16) & 0x4)
 
 
+def test_throttle_judged_leaves_out_recorded_reasons():
+    from benchmark_ready import probe
+    bits = probe.clock_event_bits("0x0000000000000064")  # SW power cap, SW + HW thermal
+    assert probe.throttle_judged(bits, ["sw-thermal-slowdown"]) == ["hw-thermal-slowdown"]
+    assert probe.throttle_judged(bits) == ["sw-thermal-slowdown", "hw-thermal-slowdown"]
+
+
 def test_contamination_rule():
     import tempfile
 

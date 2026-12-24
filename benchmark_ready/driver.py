@@ -426,7 +426,8 @@ class Driver:
             window = win.judged(result["measure_s"])
             self.prev_slot["swap_pages"] = window["swap_pages"]
             gpu = gpu_window(smp, win.p1, win.own, win.live_paths)
-            window["throttle"] = probe.throttle_judged(gpu["bits"])
+            window["throttle"] = probe.throttle_judged(
+                gpu["bits"], self.prof["contamination"]["throttle_recorded"])
             result["window"] = win.record(window, gpu, sw_launch)
             reasons = judge(self.prof, lb, la, self.q.check(), tb, ta,
                             probe.ollama_loaded(self.host, self.prof["live"]["ollama_url"]),

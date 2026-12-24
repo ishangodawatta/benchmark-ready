@@ -172,6 +172,22 @@ def test_sw_power_cap_fraction_published(tmp_path):
     assert fig["sw_power_cap_fraction"]["mean"] == 0.5
 
 
+def test_throttle_fractions_published(tmp_path):
+    sdir = _all_clean(tmp_path)
+    for d in sorted(os.listdir(os.path.join(sdir, "iterations"))):
+        f = os.path.join(sdir, "iterations", d, "result.json")
+        r = json.load(open(f))
+        r["window"] = {"throttle_fractions": {"sw-thermal-slowdown": 0.25,
+                                              "hw-slowdown": 0.0}}
+        os.chmod(f, 0o600)
+        with open(f, "w") as fh:
+            json.dump(r, fh)
+    agg = aggregate.collect(sdir)
+    fig = aggregate.public(agg, "measure")["configs"]["a"]["figures"]
+    assert fig["sw_thermal_slowdown_fraction"]["mean"] == 0.25
+    assert fig["hw_slowdown_fraction"]["mean"] == 0.0
+
+
 def test_public_summary_carries_energy_figures(tmp_path):
     sdir = _all_clean(tmp_path)
     for d in sorted(os.listdir(os.path.join(sdir, "iterations"))):

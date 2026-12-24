@@ -993,3 +993,45 @@ def test_unattended_limit_is_policy_not_a_profile_key(tmp_path):
     assert "max_unattended" not in json.dumps(profile.DEFAULTS)
     with pytest.raises(profile.ProfileError):
         make_profile(str(tmp_path), lease={"max_unattended": "24h"})
+
+
+def _gpu_samples(prof, out, wid, reasons):
+    """Write the window's 1 Hz GPU samples, one per clock-event reasons value."""
+    path = os.path.join(lease_rec(prof, out)["dir"], "windows", wid, "samples.jsonl")
+    with open(path, "a") as f:
+        for r in reasons:
+            f.write(json.dumps({"gpu": {"clocks_event_reasons_active": r},
+                                "gpu_apps": []}) + "\n")
+
+
+@pytest.mark.parametrize("recorded, clean", [([], False), (["sw-thermal-slowdown"], True)])
+def test_window_throttle_recorded_not_judged(m, tmp_path, capsys, recorded, clean):
+    """A reason the profile lists in `throttle_recorded` leaves the window clean but its
+    share of samples is still recorded; without it the same samples contaminate."""
+    prof = make_profile(str(tmp_path), contamination={"throttle_recorded": recorded})
+
+    def body(out, seen):
+        def hot():
+            _gpu_samples(prof, out, "w-0001", ["0x24", "0x24", "0x4", "0x1"])
+        seen["w"] = window(m, tmp_path, capsys, out["token"], hot)
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    rc, r = seen["w"]
+    assert (rc == 0) is clean and r["clean"] is clean
+    assert ("GPU throttled (sw-thermal-slowdown) during the run" in r["reasons"]) is not clean
+    fr = r["counters"]["throttle_fractions"]
+    assert fr["sw-thermal-slowdown"] == 0.5 and fr["hw-slowdown"] == 0.0
+    assert r["counters"]["sw_power_cap_fraction"] == 0.75
+
+
+def test_window_throttle_recorded_still_judges_other_reasons(m, tmp_path, capsys):
+    prof = make_profile(str(tmp_path), contamination={"throttle_recorded":
+                                                      ["sw-thermal-slowdown"]})
+
+    def body(out, seen):
+        seen["w"] = window(m, tmp_path, capsys, out["token"],
+                           lambda: _gpu_samples(prof, out, "w-0001", ["0x60"]))
+    out, seen = run_with(m, prof, tmp_path, capsys, body)
+    rc, r = seen["w"]
+    assert rc == 1
+    assert "GPU throttled (hw-thermal-slowdown) during the run" in r["reasons"]
+    assert not any("sw-thermal-slowdown" in x for x in r["reasons"])
