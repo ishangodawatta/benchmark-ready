@@ -15,12 +15,18 @@ BENCH=/path/to/benchmark-ready/bin/bench
 
 ## First steps on a new machine
 
-The tools currently need, on every machine:
+The tools need, on every machine:
 
-- **Docker**, whose containers can be listed by the user: bench mode is refused without
-  it ("cannot list containers (docker unavailable)"), even when no container runs.
-- **An NVIDIA GPU with `nvidia-smi`**: the gate aborts when the GPU temperature cannot be
-  read, and a baseline with missing GPU samples is invalid.
+- **Docker, unless the profile says there is none.** With the default
+  `containers.docker = true`, the user must be able to list containers: bench mode is
+  refused otherwise ("cannot list containers (docker unavailable)"), even when no
+  container runs. A machine without Docker sets `containers.docker = false` and leaves
+  every project list empty; no `docker` command is then run.
+- **An NVIDIA GPU with `nvidia-smi`, unless the profile says there is none.** With the
+  default `sensors.gpu = "nvidia"`, the gate aborts when the GPU temperature cannot be
+  read, and a baseline with missing GPU samples is invalid. A machine without one sets
+  `sensors.gpu = "none"`: no GPU value is read, GPU fields are null and the thermal rules
+  use the CPU only (README, [Setup](../README.md#setup)).
 - **A systemd user manager** (`systemctl --user`): leases, their units and the dead-man
   timer are user units. On a machine reached only over SSH, enable lingering for the user
   (`loginctl enable-linger`), so the manager keeps running between logins.
@@ -45,8 +51,9 @@ Then:
    `"$BENCH" quiet status`. In the `probe` output:
    - `cpu_package_c` and `gpu.temperature_gpu` must be numbers: a temperature that cannot
      be read is null, and a lease then ends with exit 4 (no valid baseline, or the gate
-     aborts);
-   - `containers_running` must be a list (null means Docker cannot be asked);
+     aborts). With `sensors.gpu = "none"`, `gpu` is null and only `cpu_package_c` counts;
+   - `containers_running` must be a list (null means Docker cannot be asked; with
+     `containers.docker = false` it is always null);
    - `ollama_loaded` must not be null when `live.ollama_url` is set;
    - `platform.ac_online` and `platform.power_profile` must match `gate.require_ac` and
      `gate.power_profile`.
@@ -368,8 +375,10 @@ A benchmark that uses only the CPU.
 - **Options.** `--toggle cpu_turbo=off` for steadier clocks and `--toggle swappiness=N`
   (both need the root helper; restored at the end). README,
   [Root toggles](../README.md#root-toggles).
-- **The GPU checks still apply.** The tools need a readable NVIDIA GPU temperature: the
-  gate aborts without one and a baseline with missing GPU samples is invalid. The GPU is
+- **The GPU checks still apply on a machine with a GPU.** Unless the profile sets
+  `sensors.gpu = "none"` (a machine without an NVIDIA GPU, where every GPU check is
+  skipped), the tools need a readable NVIDIA GPU temperature: the gate aborts without one
+  and a baseline with missing GPU samples is invalid. The GPU is
   part of the baseline and the cool-down, a foreign GPU process or a busy GPU makes
   `ready` wait, and a foreign GPU process or GPU throttling in a window contaminates it.
   The lease holds the GPU lock, so GPU users wait for it to end; on a laptop with shared
