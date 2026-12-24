@@ -81,10 +81,12 @@ def beat(host: Host, rec: dict) -> None:
 
 
 def idle_for(host: Host, rec: dict) -> float:
-    """Seconds since the last token call (or since the lease was created)."""
+    """Seconds since the last token call, or since the lease was held (or created)."""
     hb = read_json(os.path.join(rec["dir"], "heartbeat.json"), {}) or {}
-    last = hb.get("at") or rec.get("created_epoch") or host.now()
-    return max(0.0, host.now() - float(last))
+    marks = [float(x) for x in (hb.get("at"), rec.get("running_epoch"))
+             if x is not None]
+    last = max(marks) if marks else float(rec.get("created_epoch") or host.now())
+    return max(0.0, host.now() - last)
 
 
 def add_unit(rec: dict, unit: str, kind: str) -> None:

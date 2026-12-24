@@ -585,6 +585,31 @@ def test_prepare_with_idle_ends_without_token_calls(m, prof, tmp_path, capsys):
     assert 600 < rec["ended_epoch"] - rec["running_epoch"] <= 600 + 2 * leases.POLL_S
 
 
+def test_idle_does_not_count_during_preparation(m, prof, tmp_path, capsys):
+    """A preparation longer than --idle (a slow cool-down, say) does not end the lease:
+    the dead-man counts --idle only from when the lease is held."""
+    rc, out = bench(m, tmp_path, capsys, "prepare", "--max", "24h", "--idle", "10m",
+                    "--owner-approved", "test owner, test time")
+    seen = {}
+
+    def tick(t):
+        rec = lease_rec(prof, out)
+        if rec.get("phase") not in leases.leasefile.HELD and "dm" not in seen \
+                and rec.get("phase") in ("baseline", "cool-down", "gate"):
+            m.t += 1200  # twice --idle, still preparing
+            seen["dm"] = supervise.manual_deadman(m, prof, out["token"], out["session"],
+                                                  rec["deadline"], log=lambda s: None)
+            seen["ended"] = lease_rec(prof, out).get("ended_at")
+    ticking(m)
+    inner = m.on_sleep
+    m.on_sleep = lambda t: (inner(t), tick(t))
+    unit_main(m, prof, tmp_path, out)
+    assert "dm" in seen and not seen["ended"], "ended whilst preparing"
+    rec = lease_rec(prof, out)
+    assert "--idle" in rec["end_reason"]
+    assert 600 < rec["ended_epoch"] - rec["running_epoch"] <= 600 + 2 * leases.POLL_S
+
+
 def test_token_calls_renew_the_idle_heartbeat(m, prof, tmp_path, capsys):
     rc, out = bench(m, tmp_path, capsys, "prepare", "--max", "24h", "--idle", "10m",
                        "--owner-approved", "test owner, test time")
